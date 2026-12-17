@@ -236,10 +236,78 @@
       background: var(--inset);
       border: 1px solid var(--border);
       color: var(--text);
+      transition: border-color 0.2s ease, background-color 0.2s ease, box-shadow 0.2s ease;
     }
     .notice.ok { border-color: rgba(34, 197, 94, 0.4); color: #86efac; }
     .notice.warn { border-color: rgba(245, 158, 11, 0.45); color: #fcd34d; }
     .notice.err { border-color: rgba(239, 68, 68, 0.45); color: #fca5a5; }
+    .notice.loading {
+      padding: 14px 16px;
+      background: linear-gradient(135deg, rgba(76, 110, 245, 0.14), rgba(21, 22, 27, 0.96));
+      border-color: rgba(92, 124, 250, 0.65);
+      box-shadow: 0 0 0 1px rgba(76, 110, 245, 0.18), 0 8px 24px rgba(13, 18, 42, 0.45);
+    }
+    .notice-row {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 12px;
+    }
+    .notice-main {
+      display: flex;
+      align-items: center;
+      gap: 10px;
+      min-width: 0;
+    }
+    .notice-title {
+      font-size: 14px;
+      font-weight: 600;
+      color: #f3f5fb;
+    }
+    .notice-meta {
+      font-size: 12px;
+      font-variant-numeric: tabular-nums;
+      color: #b5c4ff;
+      white-space: nowrap;
+      flex-shrink: 0;
+    }
+    .notice-detail {
+      margin-top: 6px;
+      font-size: 12px;
+      color: #b7c0d8;
+    }
+    .spinner {
+      width: 16px;
+      height: 16px;
+      border-radius: 999px;
+      border: 2px solid rgba(116, 143, 252, 0.25);
+      border-top-color: #748ffc;
+      animation: spin 0.75s linear infinite;
+      flex-shrink: 0;
+    }
+    .notice-bar-track {
+      margin-top: 10px;
+      height: 7px;
+      border-radius: 999px;
+      background: rgba(255, 255, 255, 0.08);
+      overflow: hidden;
+    }
+    .notice-bar-fill {
+      height: 100%;
+      width: 0%;
+      border-radius: 999px;
+      background: linear-gradient(90deg, #4c6ef5 0%, #748ffc 50%, #4c6ef5 100%);
+      background-size: 200% 100%;
+      animation: bar-shimmer 1.6s linear infinite;
+      transition: width 0.35s ease;
+    }
+    @keyframes spin {
+      to { transform: rotate(360deg); }
+    }
+    @keyframes bar-shimmer {
+      0% { background-position: 200% 0; }
+      100% { background-position: -200% 0; }
+    }
     .progress-wrap {
       display: none;
       flex-direction: column;
@@ -601,8 +669,101 @@
       return `${sec}s`;
     }
 
+    let launchTicker = null;
+    let launchState = null;
+
+    function stopLaunchTicker() {
+      if (launchTicker) {
+        clearInterval(launchTicker);
+        launchTicker = null;
+      }
+      launchState = null;
+    }
+
+    function renderLaunchNotice() {
+      if (!launchState) return;
+      const elapsedSec = Math.max(0, Math.floor((Date.now() - launchState.startedAt) / 1000));
+      const pct = Math.min(99, Math.round(launchState.displayPercent));
+      ui.globalNotice.className = "notice loading";
+      ui.globalNotice.replaceChildren();
+
+      const row = document.createElement("div");
+      row.className = "notice-row";
+
+      const main = document.createElement("div");
+      main.className = "notice-main";
+      const spin = document.createElement("span");
+      spin.className = "spinner";
+      const title = document.createElement("span");
+      title.className = "notice-title";
+      title.textContent = launchState.title;
+      main.append(spin, title);
+
+      const meta = document.createElement("span");
+      meta.className = "notice-meta";
+      meta.textContent = `${pct}% · 已用时 ${elapsedSec}s`;
+
+      row.append(main, meta);
+
+      const detail = document.createElement("div");
+      detail.className = "notice-detail";
+      detail.textContent = launchState.detail;
+
+      const track = document.createElement("div");
+      track.className = "notice-bar-track";
+      const fill = document.createElement("div");
+      fill.className = "notice-bar-fill";
+      fill.style.width = `${Math.max(4, launchState.displayPercent).toFixed(1)}%`;
+      track.append(fill);
+
+      ui.globalNotice.append(row, detail, track);
+    }
+
+    function setLaunchProgress(percent, title, detail) {
+      if (!launchState) {
+        launchState = {
+          startedAt: Date.now(),
+          targetPercent: percent,
+          displayPercent: percent,
+          title,
+          detail,
+        };
+        launchTicker = setInterval(() => {
+          if (!launchState) return;
+          // Gently creep up to +25% (capped at 94%) during slow model loads so the UI stays visibly alive.
+          const cap = Math.min(94, launchState.targetPercent + 25);
+          if (launchState.displayPercent < launchState.targetPercent) {
+            launchState.displayPercent = launchState.targetPercent;
+          } else if (launchState.displayPercent < cap) {
+            launchState.displayPercent = Math.min(cap, launchState.displayPercent + 0.4);
+          }
+          renderLaunchNotice();
+        }, 300);
+      } else {
+        launchState.targetPercent = Math.max(launchState.targetPercent, percent);
+        launchState.displayPercent = Math.max(launchState.displayPercent, percent);
+        if (title) launchState.title = title;
+        if (detail) launchState.detail = detail;
+      }
+      renderLaunchNotice();
+    }
+
     function setNotice(text, kind = "") {
+      stopLaunchTicker();
       ui.globalNotice.className = "notice" + (kind ? " " + kind : "");
+      if (kind === "loading") {
+        ui.globalNotice.replaceChildren();
+        const main = document.createElement("div");
+        main.className = "notice-main";
+        const spin = document.createElement("span");
+        spin.className = "spinner";
+        const span = document.createElement("span");
+        span.className = "notice-title";
+        span.textContent = text;
+        main.append(spin, span);
+        ui.globalNotice.append(main);
+        return;
+      }
       ui.globalNotice.textContent = text;
     }
 
@@ -709,14 +870,20 @@
 
     async function tryLaunch() {
       if (!invoke) return;
+      const prevBtnText = ui.launchBtn.textContent;
       setBusy(true);
-      setNotice("正在启动推理引擎与本地 WebUI（首次加载模型可能需要数秒）...");
+      ui.launchBtn.textContent = "正在启动...";
+      setLaunchProgress(8, "正在启动推理引擎与本地 WebUI", "首次加载模型可能需要数秒，正在准备环境...");
       try {
         const url = await invoke("launch_studio");
+        setLaunchProgress(100, "服务已就绪", `正在进入 ${url} ...`);
+        stopLaunchTicker();
         setNotice(`服务已就绪，正在进入 ${url} ...`, "ok");
         window.location.replace(url);
       } catch (err) {
+        stopLaunchTicker();
         setNotice(`启动失败：${String(err)}`, "err");
+        ui.launchBtn.textContent = prevBtnText;
         setBusy(false);
       }
     }
@@ -754,7 +921,7 @@
     ui.probeNetBtn.addEventListener("click", async () => {
       if (!invoke) return;
       setBusy(true);
-      setNotice("正在探测 GitHub Releases 与 HuggingFace / ModelScope 连通性...");
+      setNotice("正在探测 GitHub Releases 与 HuggingFace / ModelScope 连通性...", "loading");
       try {
         const res = await invoke("probe_network");
         setNotice(res.summary, "ok");
@@ -772,7 +939,7 @@
       ui.progressLog.textContent = "";
       ui.progressFill.style.width = "0%";
       setBusy(true);
-      setNotice("正在下载并校验官方推理引擎（支持断点续传与国内镜像回退）...");
+      setNotice("正在下载并校验官方推理引擎（支持断点续传与国内镜像回退）...", "loading");
       try {
         const st = await invoke("install_engine");
         renderState(st);
@@ -791,7 +958,7 @@
       ui.progressLog.textContent = "";
       ui.progressFill.style.width = "15%";
       setBusy(true);
-      setNotice("正在准备独立 Python 环境并下载核心模型（体量较大，请保持网络通畅）...");
+      setNotice("正在准备独立 Python 环境并下载核心模型（体量较大，请保持网络通畅）...", "loading");
       try {
         const st = await invoke("install_models", { precision: ui.precisionSelect.value });
         renderState(st);
@@ -880,6 +1047,12 @@
       }
 
       if (listen) {
+        await listen("launch-progress", (ev) => {
+          const p = ev.payload || {};
+          if (typeof p.percent === "number") {
+            setLaunchProgress(p.percent, p.title || "正在启动...", p.detail || "");
+          }
+        });
         await listen("installer-progress", (ev) => {
           const p = ev.payload || {};
           ui.progressWrap.classList.add("visible");

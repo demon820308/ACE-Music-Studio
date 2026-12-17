@@ -86,6 +86,20 @@ function showError(msg) {
   el.hidden = !msg;
 }
 
+let _toastTimer = null;
+function toast(msg, kind = "ok") {
+  let el = $("app-toast");
+  if (!el) {
+    el = document.createElement("div");
+    el.id = "app-toast";
+    document.body.appendChild(el);
+  }
+  el.textContent = msg;
+  el.className = `app-toast ${kind === "err" ? "err" : "ok"} show`;
+  clearTimeout(_toastTimer);
+  _toastTimer = setTimeout(() => el.classList.remove("show"), kind === "err" ? 4200 : 2400);
+}
+
 async function api(url, body, method, signal) {
   const opts = { method: method || (body !== undefined ? "POST" : "GET"), headers: {} };
   if (body !== undefined) {

@@ -40,6 +40,32 @@ AUDIO_TYPES = {
 TRANSCODE_FMTS = {"ogg", "m4a"}
 _audio_locks = {}
 _audio_locks_guard = threading.Lock()
+_ALIGN_PYTHON_CACHE = None
+
+
+def _find_align_python() -> str | None:
+    global _ALIGN_PYTHON_CACHE
+    if _ALIGN_PYTHON_CACHE is not None:
+        return _ALIGN_PYTHON_CACHE or None
+    runtime_dir = Path(os.environ.get("ACEMUSIC_RUNTIME_DIR", str(UI_DIR.parent / "runtime")))
+    candidates = [sys.executable]
+    if runtime_dir.is_dir():
+        for p in sorted(runtime_dir.glob("*/venv/Scripts/python.exe")) + sorted(runtime_dir.glob("*/venv/bin/python")):
+            candidates.append(str(p))
+    for py in candidates:
+        try:
+            r = subprocess.run(
+                [py, "-c", "import torch, torchaudio, pypinyin"],
+                capture_output=True,
+                timeout=10,
+            )
+            if r.returncode == 0:
+                _ALIGN_PYTHON_CACHE = py
+                return py
+        except Exception:
+            pass
+    _ALIGN_PYTHON_CACHE = ""
+    return None
 
 
 def _audio_stamp(vdir: Path) -> float:
@@ -339,12 +365,27 @@ class StudioHandler(SimpleHTTPRequestHandler):
         if not vdir.is_dir():
             return self._send_json(HTTPStatus.NOT_FOUND, {"error": "Session directory not found"})
         try:
-            if str(UI_DIR) not in sys.path:
-                sys.path.insert(0, str(UI_DIR))
-            from align_lyrics import align_lyrics_for_session
+            raw_lyrics = req.get("lyrics") or None
+            py = _find_align_python()
+            if py and py != sys.executable:
+                res = subprocess.run(
+                    [py, str(UI_DIR / "align_lyrics.py"), str(vdir), "--json"],
+                    input=json.dumps({"raw_lyrics": raw_lyrics}, ensure_ascii=False),
+                    text=True,
+                    capture_output=True,
+                    encoding="utf-8",
+                    timeout=180,
+                )
+                if res.returncode != 0:
+                    err_msg = (res.stderr or res.stdout or "").strip().splitlines()[-1:] or ["Alignment failed"]
+                    return self._send_json(HTTPStatus.INTERNAL_SERVER_ERROR, {"error": err_msg[0]})
+                lrc = json.loads(res.stdout).get("lrc", "")
+            else:
+                if str(UI_DIR) not in sys.path:
+                    sys.path.insert(0, str(UI_DIR))
+                from align_lyrics import align_lyrics_for_session
 
-            raw_lyrics = req.get("lyrics")
-            lrc = align_lyrics_for_session(vdir, raw_lyrics=raw_lyrics if raw_lyrics else None)
+                lrc = align_lyrics_for_session(vdir, raw_lyrics=raw_lyrics)
             (vdir / "lyrics.lrc").write_text(lrc, encoding="utf-8")
             return self._send_json(HTTPStatus.OK, {"id": sid, "lrc": lrc})
         except Exception as exc:

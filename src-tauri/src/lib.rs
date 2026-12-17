@@ -8,7 +8,7 @@ pub mod tray;
 use serde::{Deserialize, Serialize};
 use std::path::PathBuf;
 use std::sync::Mutex;
-use tauri::{AppHandle, Manager, State, WindowEvent};
+use tauri::{AppHandle, Emitter, Manager, State, WindowEvent};
 
 use config::{config_file_path, load_or_bootstrap_config, save_config_atomic, StudioConfig};
 use diagnostics::{CacheStats, CleanCacheResult};
@@ -272,12 +272,21 @@ async fn export_diagnostics(state: State<'_, AppState>) -> Result<String, String
 }
 
 #[tauri::command]
-async fn launch_studio(app: AppHandle, state: State<'_, AppState>) -> Result<String, String> {
-    let cfg = state.config.lock().unwrap().clone();
+async fn launch_studio(app: AppHandle, _state: State<'_, AppState>) -> Result<String, String> {
+    let cfg = _state.config.lock().unwrap().clone();
     tauri::async_runtime::spawn_blocking(move || {
         let app_state = app.state::<AppState>();
         let mut sup = app_state.supervisor.lock().unwrap();
-        sup.start_services(&cfg)
+        sup.start_services(&cfg, |percent, title, detail| {
+            let _ = app.emit(
+                "launch-progress",
+                serde_json::json!({
+                    "percent": percent,
+                    "title": title,
+                    "detail": detail,
+                }),
+            );
+        })
     })
     .await
     .map_err(|e| format!("启动服务任务异常：{e}"))?

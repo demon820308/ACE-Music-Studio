@@ -205,11 +205,16 @@ if __name__ == "__main__":
     import sys
 
     if len(sys.argv) < 2:
-        print("Usage: python align_lyrics.py <version_dir>", file=sys.stderr)
+        print("Usage: python align_lyrics.py <version_dir> [--json]", file=sys.stderr)
         sys.exit(1)
     vdir = Path(sys.argv[1])
-    lrc = align_lyrics_for_session(vdir)
-    out_path = vdir / "lyrics.lrc"
-    out_path.write_text(lrc, encoding="utf-8")
-    print(f"Saved {out_path} ({len(lrc.splitlines())} lines)")
-    print(lrc)
+    if "--json" in sys.argv[2:]:
+        payload = json.loads(sys.stdin.read() or "{}")
+        lrc = align_lyrics_for_session(vdir, raw_lyrics=payload.get("raw_lyrics") or None)
+        print(json.dumps({"lrc": lrc}, ensure_ascii=False))
+    else:
+        lrc = align_lyrics_for_session(vdir)
+        out_path = vdir / "lyrics.lrc"
+        out_path.write_text(lrc, encoding="utf-8")
+        print(f"Saved {out_path} ({len(lrc.splitlines())} lines)")
+        print(lrc)

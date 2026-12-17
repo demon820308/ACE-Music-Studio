@@ -94,13 +94,19 @@ impl ServiceSupervisor {
             .unwrap_or(false)
     }
 
-    pub fn start_services(&mut self, cfg: &StudioConfig) -> Result<String, String> {
+    pub fn start_services(
+        &mut self,
+        cfg: &StudioConfig,
+        mut on_progress: impl FnMut(u8, &str, &str),
+    ) -> Result<String, String> {
         if self.is_ui_alive() {
             if let Some(url) = &self.running_ui_url {
+                on_progress(100, "工作台已在后台运行", "正在直接进入 ACE Music Studio...");
                 return Ok(url.clone());
             }
         }
 
+        on_progress(10, "检查运行环境", "正在校验推理引擎、Python 运行时与模型目录...");
         let check = Self::inspect(cfg);
         if !check.missing_items.is_empty() {
             return Err(check.missing_items.join("；"));
@@ -118,6 +124,11 @@ impl ServiceSupervisor {
 
         // 1. Start ACE-Music inference daemon if backend port is not already listening.
         if !tcp_port_open(cfg.backend_port) {
+            on_progress(
+                25,
+                "正在启动推理引擎并加载模型",
+                "首次将模型权重加载到显存/内存可能需要 10~30 秒，请耐心等待...",
+            );
             let mut engine_cmd = Command::new(&engine_path);
             engine_cmd
                 .arg("service")
@@ -141,10 +152,12 @@ impl ServiceSupervisor {
                 return Err(format!("推理引擎启动返回非零退出码：{status}"));
             }
         }
+        on_progress(65, "推理引擎已就绪", "正在准备本地扩展与 WebUI 服务...");
 
         // 2. Register SheetSage2 extension if installed and ready.
         let sheetsage_dir = models_dir.join("sheetsage2");
         if sheetsage_dir.join("ready").is_file() {
+            on_progress(75, "正在挂载 SheetSage2 扩展", "正在向推理引擎注册扒谱能力...");
             let mut reg_cmd = Command::new(&engine_path);
             reg_cmd.arg("sheetsage2").arg(&sheetsage_dir);
             reg_cmd.env("ACEMUSIC_HOST", cfg.backend_url());
@@ -159,6 +172,11 @@ impl ServiceSupervisor {
 
         // 3. Start ui/server.py under cross-platform process tree supervision.
         if !tcp_port_open(cfg.ui_port) {
+            on_progress(
+                85,
+                "正在启动本地 WebUI 服务",
+                &format!("正在监听端口 {} 并等待工作台页面就绪...", cfg.ui_port),
+            );
             let mut ui_cmd = Command::new(&python_path);
             ui_cmd.arg(&ui_server_path);
             apply_portable_env(&mut ui_cmd, &data_dir, &out_dir, cfg);
@@ -174,6 +192,7 @@ impl ServiceSupervisor {
             }
         }
 
+        on_progress(100, "全部服务已就绪", "正在进入 ACE Music Studio 工作台...");
         let url = cfg.ui_url();
         self.running_ui_url = Some(url.clone());
         Ok(url)
