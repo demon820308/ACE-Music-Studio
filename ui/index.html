@@ -37,27 +37,28 @@
         <button type="button" class="rail-btn" id="btn-settings-open" title="系统设置">
           <span class="rail-ico"><svg width="16" height="16" viewBox="0 0 24 24" fill="currentColor"><path d="M19.14 12.94c.04-.31.06-.63.06-.94s-.02-.63-.06-.94l2.03-1.58a.5.5 0 0 0 .12-.64l-1.92-3.32a.5.5 0 0 0-.6-.22l-2.39.96a7.2 7.2 0 0 0-1.63-.94l-.36-2.54a.5.5 0 0 0-.49-.42h-3.84a.5.5 0 0 0-.49.42l-.36 2.54c-.58.23-1.13.55-1.63.94l-2.39-.96a.5.5 0 0 0-.6.22L2.7 8.84a.5.5 0 0 0 .12.64l2.03 1.58c-.04.31-.06.63-.06.94s.02.63.06.94L2.82 14.52a.5.5 0 0 0-.12.64l1.92 3.32c.13.22.39.3.6.22l2.39-.96c.5.39 1.05.71 1.63.94l.36 2.54c.04.24.25.42.49.42h3.84c.24 0 .45-.18.49-.42l.36-2.54c.58-.23 1.13-.55 1.63-.94l2.39.96c.22.08.47 0 .6-.22l1.92-3.32a.5.5 0 0 0-.12-.64l-2.03-1.58ZM12 15.5a3.5 3.5 0 1 1 0-7 3.5 3.5 0 0 1 0 7Z"/></svg></span><span class="rail-lbl">系统设置</span>
         </button>
-        <a class="rail-btn" data-backend-link href="http://127.0.0.1:23765/" target="_blank" rel="noopener" title="原版 UI">
-          <span class="rail-ico"><svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><path d="M7 17 17 7"/><path d="M8 7h9v9"/></svg></span><span class="rail-lbl">原版 UI</span>
-        </a>
       </nav>
 
-      <div class="rail-status">
-        <div class="status-row">
-          <span><span class="dot" id="dot-service"></span><span class="rail-lbl">服务</span></span>
-          <span id="txt-service" class="muted rail-lbl">检查中</span>
-        </div>
-        <div class="status-row">
-          <span><span class="dot" id="dot-cover"></span><span class="rail-lbl">扒谱</span></span>
-          <span id="txt-cover" class="muted rail-lbl">检查中</span>
-        </div>
-        <div class="status-device rail-lbl" id="txt-device">V1 Flash 8-bit</div>
-        <div class="rail-status-actions">
-          <button type="button" class="mini-pill" id="btn-wake-model" title="唤醒/加载模型">唤醒</button>
-          <button type="button" class="mini-pill" id="btn-model-open" title="切换模型或量化">模型</button>
-        </div>
-      </div>
+      <button type="button" class="rail-status-pill" id="btn-status-pill" title="引擎状态" aria-haspopup="true" aria-expanded="false">
+        <span class="dot" id="dot-overall"></span>
+        <span class="rail-lbl" id="txt-overall">检查中</span>
+      </button>
     </aside>
+
+    <div class="status-popover" id="status-popover" role="dialog" aria-label="引擎状态详情">
+      <div class="status-row">
+        <span><span class="dot" id="dot-service"></span>服务</span>
+        <span id="txt-service" class="muted">检查中</span>
+      </div>
+      <div class="status-row">
+        <span><span class="dot" id="dot-cover"></span>扒谱</span>
+        <span id="txt-cover" class="muted">检查中</span>
+      </div>
+      <div class="status-device" id="txt-device">V1 Flash 8-bit</div>
+      <div class="rail-status-actions">
+        <button type="button" class="mini-pill" id="btn-wake-model" title="唤醒/加载模型">唤醒模型</button>
+      </div>
+    </div>
 
     <div class="app-main">
       <div class="panes">
@@ -65,88 +66,230 @@
     <section class="panel create-panel">
       <div class="create-top">
         <div class="seg-tabs" role="tablist">
-          <button type="button" class="seg-tab active" data-mode="create">自定义</button>
+          <button type="button" class="seg-tab active" data-mode="inspire">灵感</button>
           <button type="button" class="seg-tab" data-mode="cover">翻唱</button>
+          <button type="button" class="seg-tab" data-mode="create">自定义</button>
         </div>
         <div class="create-top-tools">
-          <button type="button" class="icon-chip" id="btn-random-prompt" title="随机灵感提示词"><svg width="14" height="14" viewBox="0 0 24 24" fill="currentColor"><path d="M19 3H5a2 2 0 0 0-2 2v14a2 2 0 0 0 2 2h14a2 2 0 0 0 2-2V5a2 2 0 0 0-2-2ZM8.5 9.5a1.5 1.5 0 1 1 0-3 1.5 1.5 0 0 1 0 3Zm0 8a1.5 1.5 0 1 1 0-3 1.5 1.5 0 0 1 0 3Zm3.5-4a1.5 1.5 0 1 1 0-3 1.5 1.5 0 0 1 0 3Zm3.5-4a1.5 1.5 0 1 1 0-3 1.5 1.5 0 0 1 0 3Zm0 8a1.5 1.5 0 1 1 0-3 1.5 1.5 0 0 1 0 3Z"/></svg></button>
-          <button type="button" class="icon-chip" id="btn-prompt-save" title="保存当前提示词"><svg width="14" height="14" viewBox="0 0 24 24" fill="currentColor"><path d="M6 3h12a2 2 0 0 1 2 2v16l-8-4-8 4V5a2 2 0 0 1 2-2Z"/></svg></button>
-          <span class="model-pill" id="model-pill">V1 Flash 8-bit</span>
+          <button type="button" class="model-pill top-save-pill" id="btn-prompt-save" title="保存当前提示词到词库"><svg width="12" height="12" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true"><path d="M6 3h12a2 2 0 0 1 2 2v16l-8-4-8 4V5a2 2 0 0 1 2-2Z"/></svg><span>保存提示词</span></button>
+          <button type="button" class="model-pill" id="model-pill" title="切换模型或量化">V1 Flash 8-bit</button>
         </div>
       </div>
 
       <div class="create-scroll">
         <div class="error-banner" id="error-banner" hidden></div>
 
-        <!-- Slim Top Quick Bar -->
-        <div class="quick-bar">
-          <button type="button" class="quick-bar-btn" id="quick-cover">
-            <svg width="13" height="13" viewBox="0 0 24 24" fill="currentColor"><path d="M12 14a3 3 0 0 0 3-3V6a3 3 0 0 0-6 0v5a3 3 0 0 0 3 3Zm5-3a1 1 0 1 1 2 0 7 7 0 0 1-6 6.92V21h3a1 1 0 1 1 0 2H8a1 1 0 1 1 0-2h3v-3.08A7 7 0 0 1 5 11a1 1 0 1 1 2 0 5 5 0 0 0 10 0Z"/></svg>
-            <span>音频 / 翻唱</span>
-          </button>
-          <button type="button" class="quick-bar-btn" id="quick-inst">
-            <svg width="13" height="13" viewBox="0 0 24 24" fill="currentColor"><path d="M4 4h16a2 2 0 0 1 2 2v12a2 2 0 0 1-2 2H4a2 2 0 0 1-2-2V6a2 2 0 0 1 2-2Zm0 2v12h3.5v-5h-1V6H4Zm4.5 0v7h-1v5h3v-5h-1V6h-1Zm3 0v7h-1v5h3v-5h-1V6h-1Zm3 0v7h-1v5H20V6h-5.5Z"/></svg>
-            <span>纯音乐 / 伴奏</span>
-          </button>
+        <!-- Inspiration Mode (Online-parity minimal prompt box) -->
+        <div class="inspire-wrap" id="inspire-section">
+          <div class="inspire-box" id="inspire-box">
+            <div class="inspire-input-wrap">
+              <textarea id="inspire-prompt" rows="7" aria-label="描述你脑海中的音乐"></textarea>
+              <div class="inspire-hint" id="inspire-hint">
+                <span id="inspire-hint-text">一首葡萄牙语演唱的 bossa nova 情歌，在慵懒的午后</span>
+                <kbd class="kbd-tag">Tab</kbd>
+              </div>
+              <div class="lyrics-ai-skeleton" id="inspire-ai-skeleton" hidden>
+                <div class="skeleton-bar" style="width:62%;"></div>
+                <div class="skeleton-bar" style="width:84%;"></div>
+                <div class="skeleton-bar" style="width:48%;"></div>
+              </div>
+            </div>
+            <div class="inspire-toolbar">
+              <div class="inspire-tools-left">
+                <div class="inspire-add-anchor">
+                  <button type="button" class="inspire-icon-btn" id="btn-inspire-upload" title="添加参考音频、乐谱或图片/视频"><svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round"><path d="M12 5v14M5 12h14"/></svg></button>
+                  <div class="audio-add-menu inspire-add-menu" id="inspire-add-menu" hidden>
+                    <button type="button" class="ctx-item" data-inspire-add="library"><span>浏览</span></button>
+                    <button type="button" class="ctx-item" data-inspire-add="file"><span>音频文件</span></button>
+                    <button type="button" class="ctx-item" data-inspire-add="score"><span>乐谱</span></button>
+                    <button type="button" class="ctx-item" data-inspire-add="media"><span>图片或视频</span></button>
+                  </div>
+                </div>
+                <button type="button" class="inspire-icon-btn" id="btn-inspire-record" title="录下你的灵感"><svg width="14" height="14" viewBox="0 0 24 24" fill="currentColor"><path d="M12 14a3 3 0 0 0 3-3V6a3 3 0 0 0-6 0v5a3 3 0 0 0 3 3Zm5-3a1 1 0 1 1 2 0 7 7 0 0 1-6 6.92V21h3a1 1 0 1 1 0 2H8a1 1 0 1 1 0-2h3v-3.08A7 7 0 0 1 5 11a1 1 0 1 1 2 0 5 5 0 0 0 10 0Z"/></svg></button>
+                <button type="button" class="inspire-icon-btn" id="btn-inspire-keyboard" title="用键盘弹奏 / 录制 MIDI"><svg width="14" height="14" viewBox="0 0 24 24" fill="currentColor"><path d="M4 4h16a2 2 0 0 1 2 2v12a2 2 0 0 1-2 2H4a2 2 0 0 1-2-2V6a2 2 0 0 1 2-2Zm0 2v12h3.5v-5h-1V6H4Zm4.5 0v7h-1v5h3v-5h-1V6h-1Zm3 0v7h-1v5h3v-5h-1V6h-1Zm3 0v7h-1v5H20V6h-5.5Z"/></svg></button>
+                <button type="button" class="inspire-icon-btn" id="btn-inspire-inst" title="纯音乐开关（无需写词直接生成伴奏）"><svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><path d="M9 18V5l12-2v13"/><circle cx="6" cy="18" r="3"/><circle cx="18" cy="16" r="3"/></svg></button>
+              </div>
+              <button type="button" class="lyrics-ai-fab inspire-ai-fab" id="inspire-llm-pill" title="AI 写词">
+                <svg width="16" height="16" viewBox="0 0 24 24" fill="currentColor"><path d="M12 2l2.1 6.4L20.5 10.5l-6.4 2.1L12 19l-2.1-6.4L3.5 10.5l6.4-2.1L12 2z"/><circle cx="19" cy="5" r="1.4"/><circle cx="5" cy="18" r="1.2"/></svg>
+              </button>
+            </div>
+            <div class="box-resize-handle" data-resize-target="inspire-prompt" data-tooltip="拖动调整大小"></div>
+          </div>
+          <div class="inspire-quick-grid" id="inspire-chips">
+            <button type="button" class="inspire-quick-card" data-inspire-act="record">
+              <svg width="16" height="16" viewBox="0 0 24 24" fill="currentColor"><path d="M12 14a3 3 0 0 0 3-3V6a3 3 0 0 0-6 0v5a3 3 0 0 0 3 3Zm5-3a1 1 0 1 1 2 0 7 7 0 0 1-6 6.92V21h3a1 1 0 1 1 0 2H8a1 1 0 1 1 0-2h3v-3.08A7 7 0 0 1 5 11a1 1 0 1 1 2 0 5 5 0 0 0 10 0Z"/></svg>
+              <span>录下你的灵感</span>
+            </button>
+            <button type="button" class="inspire-quick-card" data-inspire-act="keyboard">
+              <svg width="16" height="16" viewBox="0 0 24 24" fill="currentColor"><path d="M4 4h16a2 2 0 0 1 2 2v12a2 2 0 0 1-2 2H4a2 2 0 0 1-2-2V6a2 2 0 0 1 2-2Zm0 2v12h3.5v-5h-1V6H4Zm4.5 0v7h-1v5h3v-5h-1V6h-1Zm3 0v7h-1v5h3v-5h-1V6h-1Zm3 0v7h-1v5H20V6h-5.5Z"/></svg>
+              <span>用键盘弹奏</span>
+            </button>
+            <button type="button" class="inspire-quick-card" data-inspire-act="cover">
+              <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><circle cx="12" cy="12" r="9"/><path d="M9 15V9l6-1.5V14"/><circle cx="7.5" cy="15.5" r="1.5"/><circle cx="13.5" cy="14" r="1.5"/></svg>
+              <span>翻唱一首歌</span>
+            </button>
+            <button type="button" class="inspire-quick-card" data-inspire-act="mashup">
+              <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><rect x="3" y="5" width="11" height="14" rx="2"/><path d="M14 7h4a2 2 0 0 1 2 2v10a2 2 0 0 1-2 2H9"/><path d="M8 13V9l3-1v3"/></svg>
+              <span>做一首混搭</span>
+            </button>
+            <button type="button" class="inspire-quick-card" data-inspire-act="media">
+              <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><rect x="3" y="4" width="18" height="16" rx="3"/><circle cx="9" cy="10" r="1.5"/><path d="m21 15-5-4-4 3-3-2-6 5"/></svg>
+              <span>为图片/视频配歌</span>
+            </button>
+            <button type="button" class="inspire-quick-card" data-inspire-act="score">
+              <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><path d="M3 6h9M3 10h9M3 14h6"/><path d="M15 17V6l6-1.5V15"/><circle cx="13.5" cy="17.5" r="1.5"/><circle cx="19.5" cy="15.5" r="1.5"/></svg>
+              <span>唱出乐谱</span>
+            </button>
+          </div>
         </div>
 
-        <!-- Unified Composer Box -->
-        <div class="composer-box" id="composer-box">
-          <!-- Cover Reference Area (shown in cover mode or when reference set) -->
+        <!-- Slim Top Quick Bar (shown in Custom mode, online 2-column layout + audio dropdown) -->
+        <div class="quick-bar-anchor" id="quick-bar" hidden>
+          <div class="quick-bar">
+            <button type="button" class="quick-bar-btn" id="quick-cover">
+              <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round"><path d="M12 5v14M5 12h14"/></svg>
+              <span>音频</span>
+            </button>
+            <button type="button" class="quick-bar-btn" id="quick-songwriting">
+              <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><path d="M9 18V5l12-2v13"/><circle cx="6" cy="18" r="3"/><circle cx="18" cy="16" r="3"/></svg>
+              <span>写歌助手</span>
+            </button>
+            <button type="button" class="quick-bar-btn" id="quick-inst">
+              <svg width="13" height="13" viewBox="0 0 24 24" fill="currentColor"><path d="M4 4h16a2 2 0 0 1 2 2v12a2 2 0 0 1-2 2H4a2 2 0 0 1-2-2V6a2 2 0 0 1 2-2Zm0 2v12h3.5v-5h-1V6H4Zm4.5 0v7h-1v5h3v-5h-1V6h-1Zm3 0v7h-1v5h3v-5h-1V6h-1Zm3 0v7h-1v5H20V6h-5.5Z"/></svg>
+              <span>纯音乐 / 伴奏</span>
+            </button>
+          </div>
+          <div class="audio-add-menu" id="audio-add-menu" hidden>
+            <button type="button" class="ctx-item" data-audio-src="library"><span>从作品库选择</span></button>
+            <button type="button" class="ctx-item" data-audio-src="file"><span>音频文件</span></button>
+            <button type="button" class="ctx-item" data-audio-src="score"><span>乐谱</span></button>
+            <button type="button" class="ctx-item" data-audio-src="record"><span>录音</span></button>
+          </div>
+        </div>
+
+        <!-- Unified Composer Box (Cover & Custom modes) -->
+        <div class="composer-box" id="composer-box" hidden>
+          <!-- Cover Reference Area (shown in cover mode or when reference set in custom mode) -->
           <div id="cover-section" hidden>
-            <input type="file" id="cover-file-input" accept="audio/*,.mp3,.wav,.flac,.m4a,.ogg" hidden>
+            <input type="file" id="cover-file-input" accept="audio/*,.mp3,.wav,.flac,.m4a,.ogg,.webm" hidden>
             <div class="dropzone" id="cover-dropzone">
               拖入本地音频 / 右侧歌曲，或点击上传参考音频
             </div>
-            <div class="ref-chip-row" id="ref-active" hidden>
-              <span class="ref-chip">
-                <span class="ref-chip-title" id="ref-title">—</span>
-                <button type="button" class="chip-x" id="ref-clear" title="移除"><svg width="11" height="11" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5" stroke-linecap="round"><path d="M18 6 6 18M6 6l12 12"/></svg></button>
-              </span>
-              <span class="ref-status" id="ref-status">扒谱中...</span>
-              <div class="inline-row" id="ref-shift-row" hidden>
-                <label for="ref-shift">移调</label>
-                <select id="ref-shift">
-                  <option value="0">保持原调</option>
-                  <option value="o1">女声翻唱男歌 (+1 八度)</option>
-                  <option value="o-1">男声翻唱女歌 (-1 八度)</option>
-                  <option value="s2">升 2 半音</option>
-                  <option value="s-2">降 2 半音</option>
-                  <option value="s5">升 5 半音</option>
-                  <option value="s-5">降 5 半音</option>
-                </select>
+            <div class="ref-audio-card" id="ref-active" hidden>
+              <div class="ref-audio-head">
+                <div class="inline-field">
+                  <span class="ref-audio-label" id="ref-mode-label">音频 · 翻唱</span>
+                  <button type="button" class="mini-tag" id="btn-ref-mashup" title="选择两首歌做混搭">切换混搭</button>
+                </div>
+                <div class="ref-audio-head-right">
+                  <div class="inline-row ref-shift-compact" id="ref-shift-row" hidden>
+                    <select id="ref-shift" title="翻唱移调">
+                      <option value="0">原调翻唱</option>
+                      <option value="o1">女声翻唱男歌 (+1 八度)</option>
+                      <option value="o-1">男声翻唱女歌 (-1 八度)</option>
+                      <option value="s2">升 2 半音</option>
+                      <option value="s-2">降 2 半音</option>
+                      <option value="s5">升 5 半音</option>
+                      <option value="s-5">降 5 半音</option>
+                    </select>
+                  </div>
+                  <button type="button" class="ref-trash-btn" id="ref-clear" title="移除参考音频">
+                    <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M3 6h18"/><path d="M8 6V4h8v2"/><path d="M19 6l-1 14H6L5 6"/><path d="M10 11v6M14 11v6"/></svg>
+                  </button>
+                </div>
+              </div>
+              <div class="mashup-chips-row" id="mashup-chips-row" hidden></div>
+              <div class="ref-audio-body">
+                <div class="ref-audio-main">
+                  <img class="ref-audio-cover" id="ref-cover" src="/logo.jpg" alt="">
+                  <div class="ref-audio-meta">
+                    <div class="ref-audio-title" id="ref-title">—</div>
+                    <div class="ref-audio-sub" id="ref-status">扒谱中...</div>
+                  </div>
+                  <button type="button" class="ref-edit-btn" id="btn-ref-edit-melody" data-tooltip="编辑旋律" disabled>
+                    <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><path d="M12 20h9"/><path d="M16.5 3.5a2.1 2.1 0 0 1 3 3L7 19l-4 1 1-4Z"/></svg>
+                    <span>编辑</span>
+                  </button>
+                </div>
+                <div class="ref-wave-bars" id="ref-wave" aria-hidden="true"></div>
               </div>
             </div>
           </div>
 
           <!-- Lyrics / Structure -->
-          <div class="composer-section">
+          <div class="composer-section" id="lyrics-section">
             <div class="section-head">
-              <span>歌词与结构</span>
-              <div class="mini-tags" id="lyric-tags">
-                <button type="button" class="mini-tag" data-insert="[Intro]">Intro</button>
-                <button type="button" class="mini-tag" data-insert="[Verse]">Verse</button>
-                <button type="button" class="mini-tag" data-insert="[Chorus]">Chorus</button>
-                <button type="button" class="mini-tag" data-insert="[Bridge]">Bridge</button>
-                <button type="button" class="mini-tag" data-insert="[Outro]">Outro</button>
-                <button type="button" class="mini-tag" data-insert="[Instrumental]">纯音乐</button>
+              <span id="lyrics-section-title">歌词与结构</span>
+              <div class="head-links">
+                <span id="cover-lyrics-tools" class="head-links" hidden>
+                  <button type="button" class="link-btn" id="btn-clear-keep-tags" title="清空原歌词内容，只保留 [Verse] / [Chorus] 等段落骨架方便填词">保留段落清空原词</button>
+                  <button type="button" class="link-btn" id="btn-restore-ref-lyrics" hidden title="重新填入参考歌曲的原始歌词">回填原词</button>
+                </span>
+                <button type="button" class="icon-mini-btn" id="btn-lyrics-undo" hidden title="撤销上次歌词修改">
+                  <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M9 14 4 9l5-5"/><path d="M4 9h10.5a5.5 5.5 0 0 1 5.5 5.5a5.5 5.5 0 0 1-5.5 5.5H11"/></svg>
+                </button>
+                <button type="button" class="icon-mini-btn" id="btn-lyrics-redo" hidden title="重做歌词修改">
+                  <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="m15 14 5-5-5-5"/><path d="M20 9H9.5A5.5 5.5 0 0 0 4 14.5A5.5 5.5 0 0 0 9.5 20H13"/></svg>
+                </button>
               </div>
             </div>
-            <textarea id="lyrics" rows="8" placeholder="输入歌词，点击上方标签插入段落；留空或 [Instrumental] 生成纯音乐"></textarea>
+            <div class="mini-tags" id="lyric-tags">
+              <button type="button" class="mini-tag" data-insert="[Intro]">Intro</button>
+              <button type="button" class="mini-tag" data-insert="[Verse]">Verse</button>
+              <button type="button" class="mini-tag" data-insert="[Chorus]">Chorus</button>
+              <button type="button" class="mini-tag" data-insert="[Bridge]">Bridge</button>
+              <button type="button" class="mini-tag" data-insert="[Outro]">Outro</button>
+              <button type="button" class="mini-tag" data-insert="[Instrumental]">纯音乐</button>
+            </div>
+            <div class="lyrics-editor-wrap">
+              <textarea id="lyrics" rows="8" placeholder="输入歌词，点击上方标签插入段落；留空或 [Instrumental] 生成纯音乐"></textarea>
+              <div class="lyrics-ai-skeleton" id="lyrics-ai-skeleton" hidden>
+                <div class="skeleton-bar" style="width:62%;"></div>
+                <div class="skeleton-bar" style="width:84%;"></div>
+                <div class="skeleton-bar" style="width:48%;"></div>
+              </div>
+              <button type="button" class="lyrics-ai-fab" id="btn-lyrics-ai" title="AI 灵感写词">
+                <svg width="16" height="16" viewBox="0 0 24 24" fill="currentColor"><path d="M12 2l2.1 6.4L20.5 10.5l-6.4 2.1L12 19l-2.1-6.4L3.5 10.5l6.4-2.1L12 2z"/><circle cx="19" cy="5" r="1.4"/><circle cx="5" cy="18" r="1.2"/></svg>
+              </button>
+            </div>
+            <div class="lyrics-ai-bar" id="lyrics-ai-bar" hidden>
+              <div class="lyrics-ai-chips">
+                <button type="button" class="lyrics-ai-chip" data-prompt="一首多年后回望家乡的歌">一首多年后回望家乡的歌</button>
+                <button type="button" class="lyrics-ai-chip" data-prompt="一首关于一只统治全家的猫的搞笑歌">一首关于一只统治全家的猫的搞笑歌</button>
+                <button type="button" class="lyrics-ai-chip" data-prompt="一首以自由收尾的温柔分手歌">一首以自由收尾的温柔分手歌</button>
+              </div>
+              <div class="lyrics-ai-input-row">
+                <input type="text" id="lyrics-ai-prompt" placeholder="一首给糟糕周一打气的歌" autocomplete="off">
+                <button type="button" class="lyrics-ai-send" id="btn-lyrics-ai-send" title="AI 生成歌词">
+                  <svg class="icon-send" width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round"><path d="M12 19V5"/><path d="m5 12 7-7 7 7"/></svg>
+                  <svg class="icon-stop" width="11" height="11" viewBox="0 0 24 24" fill="currentColor"><rect x="4" y="4" width="16" height="16" rx="2.5"/></svg>
+                </button>
+              </div>
+            </div>
+            <div class="muted cover-lyrics-hint" id="cover-lyrics-hint" hidden>歌词将按参考曲旋律演唱，尽量让段落和每句字数贴近原曲结构效果最佳</div>
+            <div class="box-resize-handle" data-resize-target="lyrics" data-tooltip="拖动调整大小"></div>
           </div>
 
-          <!-- Style / Caption -->
-          <div class="composer-section">
+          <!-- Style / Caption (always visible in both Cover and Custom modes) -->
+          <div class="composer-section" id="style-section">
             <div class="section-head">
-              <span>风格描述 (Style)</span>
+              <div class="style-head-left">
+                <span>风格描述 (Style)</span>
+                <span class="style-lock-badge" id="cover-style-badge" hidden>已自动填入原曲风格</span>
+              </div>
               <div class="head-links">
+                <button type="button" class="link-btn" id="btn-analyze-ref-style" hidden title="使用已配置的 AI 音频模型反推这首外部参考歌的风格并填入下方">AI 反推风格</button>
+                <label class="style-lock-toggle" id="cover-lock-wrap" hidden title="锁定后保护原曲风格不被误改，只需改歌词即可原风翻唱；取消勾选即可自由改风格">
+                  <input type="checkbox" id="cover-lock-style">
+                  <span>锁定原风</span>
+                </label>
                 <input type="file" id="inputs-file" accept=".json,application/json" hidden>
                 <button type="button" class="link-btn" id="btn-import-inputs" title="导入表单 JSON">导入</button>
                 <button type="button" class="link-btn" id="btn-export-inputs" title="导出当前输入 JSON">导出</button>
                 <button type="button" class="link-btn" id="btn-reset-form">清空</button>
               </div>
             </div>
-            <textarea id="caption" rows="2" placeholder="例如：古风史诗, 管弦乐, 悲壮苍凉, 二胡, 古筝, 电影配乐"></textarea>
+            <textarea id="caption" rows="3" placeholder="例如：古风史诗, 管弦乐, 悲壮苍凉, 二胡, 古筝, 电影配乐"></textarea>
             <div class="mini-tags" id="style-chips">
               <button type="button" class="mini-tag" data-tag="古风史诗">古风史诗</button>
               <button type="button" class="mini-tag" data-tag="流行抒情">流行抒情</button>
@@ -157,6 +300,7 @@
               <button type="button" class="mini-tag" data-tag="R&B">R&amp;B</button>
               <button type="button" class="mini-tag" data-tag="纯音乐">纯音乐</button>
             </div>
+            <div class="box-resize-handle" data-resize-target="caption" data-tooltip="拖动调整大小"></div>
           </div>
         </div>
 
@@ -180,35 +324,44 @@
             <button type="button" class="btn-sub" id="btn-resume" hidden>继续</button>
             <button type="button" class="btn-sub danger" id="btn-stop" hidden>停止</button>
           </div>
-          <div class="output-mode-row">
-            <label class="radio-pill"><input type="radio" name="output_mode" value="both" checked><span>音频+乐谱</span></label>
-            <label class="radio-pill"><input type="radio" name="output_mode" value="audio"><span>仅音频</span></label>
-            <label class="radio-pill"><input type="radio" name="output_mode" value="score"><span>仅乐谱</span></label>
-            <label class="radio-pill" style="margin-left:auto;"><input type="checkbox" id="streaming" checked><span>流式</span></label>
+          <div class="output-mode-row" id="output-mode-row">
+            <div id="yue2-plan" hidden style="display:flex;gap:6px;flex-wrap:wrap;">
+              <label class="radio-pill"><input type="radio" name="yue2_cot" value="full" checked><span>旋律+和弦</span></label>
+              <label class="radio-pill"><input type="radio" name="yue2_cot" value="melody"><span>仅旋律</span></label>
+              <label class="radio-pill"><input type="radio" name="yue2_cot" value="off" id="yue2-direct"><span>无 ABC</span></label>
+            </div>
+            <div id="output-choice-group" style="display:flex;gap:6px;flex-wrap:wrap;">
+              <label class="radio-pill"><input type="radio" name="output_mode" value="both" checked><span>音频+乐谱</span></label>
+              <label class="radio-pill"><input type="radio" name="output_mode" value="audio"><span>仅音频</span></label>
+              <label class="radio-pill"><input type="radio" name="output_mode" value="score"><span>仅乐谱</span></label>
+            </div>
+            <label class="radio-pill" id="streaming-choice" style="margin-left:auto;"><input type="checkbox" id="streaming" checked><span>流式</span></label>
           </div>
         </div>
 
         <!-- Plan Editor (100% parity with original #plan-editor) -->
         <details class="adv-box" id="plan-editor">
           <summary>
-            <span>音乐规划 (Plan)</span>
-            <span class="muted">语言 · 时长 · BPM · 调性 · 拍号</span>
+            <span id="plan-title">音乐规划 (Plan)</span>
+            <span class="muted" id="plan-subtitle">语言 · 时长 · BPM · 调性 · 拍号</span>
           </summary>
           <div class="adv-body">
-            <div class="field">
-              <div class="section-head">
-                <label for="plan_caption" style="margin:0;">Plan 规划描述</label>
-                <div class="head-links">
-                  <button type="button" class="link-btn" id="btn-plan-preview">预览规划</button>
-                  <button type="button" class="link-btn" id="btn-plan-clear">清空</button>
+            <div id="plan-flash-fields">
+              <div class="field">
+                <div class="section-head">
+                  <label for="plan_caption" style="margin:0;">Plan 规划描述</label>
+                  <div class="head-links">
+                    <button type="button" class="link-btn" id="btn-plan-preview">预览规划</button>
+                    <button type="button" class="link-btn" id="btn-plan-clear">清空</button>
+                  </div>
                 </div>
+                <textarea id="plan_caption" rows="2" placeholder="留空由模型自行规划结构与配器"></textarea>
               </div>
-              <textarea id="plan_caption" rows="2" placeholder="留空由模型自行规划结构与配器"></textarea>
+              <label class="switch-line">
+                <span>将规划描述作为提示词 (plan_caption_prompt)</span>
+                <input type="checkbox" id="plan_caption_prompt">
+              </label>
             </div>
-            <label class="switch-line">
-              <span>将规划描述作为提示词 (plan_caption_prompt)</span>
-              <input type="checkbox" id="plan_caption_prompt">
-            </label>
             <div class="grid-2">
               <div class="field">
                 <label for="language">语言</label>
@@ -220,7 +373,7 @@
                   <option value="ko">韩语 (ko)</option>
                 </select>
               </div>
-              <div class="field">
+              <div class="field" id="field-timesignature">
                 <label for="timesignature">拍号 (Time Sig)</label>
                 <input type="text" id="timesignature" placeholder="如 4/4, 3/4, 6/8">
               </div>
@@ -232,11 +385,11 @@
                 <label for="max_duration">最大时长 (秒)</label>
                 <input type="number" id="max_duration" min="0.08" max="600" step="0.01" placeholder="自动">
               </div>
-              <div class="field">
+              <div class="field" id="field-bpm">
                 <label for="bpm">BPM</label>
                 <input type="number" id="bpm" min="0.08" max="300" step="any" placeholder="自动">
               </div>
-              <div class="field">
+              <div class="field" id="field-keyscale">
                 <label for="keyscale">调性</label>
                 <input type="text" id="keyscale" placeholder="如 F minor">
               </div>
@@ -247,8 +400,8 @@
         <!-- Full Generation & Sampling Settings (100% parity with original #flash-sampling) -->
         <details class="adv-box" id="sampling-box">
           <summary>
-            <span>采样与推理参数</span>
-            <span class="muted">Seed · 并发 · Sampler · 15 项采样超参</span>
+            <span id="sampling-title">采样与推理参数</span>
+            <span class="muted" id="sampling-subtitle">Seed · 并发 · Sampler · 15 项采样超参</span>
           </summary>
           <div class="adv-body">
             <div class="grid-2">
@@ -256,11 +409,11 @@
                 <label for="seed">Seed (-1 随机)</label>
                 <input type="number" id="seed" min="-1" value="-1">
               </div>
-              <div class="field">
+              <div class="field flash-only-field">
                 <label for="concurrency">并发数 (1-4)</label>
                 <input type="number" id="concurrency" min="1" max="4" step="1" value="1">
               </div>
-              <div class="field">
+              <div class="field flash-only-field">
                 <label for="sampler">采样器 (Sampler)</label>
                 <select id="sampler">
                   <option value="midpoint">Midpoint</option>
@@ -268,15 +421,15 @@
                   <option value="euler16">Euler</option>
                 </select>
               </div>
-              <div class="field">
+              <div class="field flash-only-field">
                 <label for="steps">推理步数 (Steps)</label>
                 <input type="number" id="steps" min="1" max="100" step="1" value="16">
               </div>
-              <div class="field">
+              <div class="field flash-only-field">
                 <label for="cfg_scale">CFG Scale</label>
                 <input type="number" id="cfg_scale" min="1" max="20" step="0.1" value="1">
               </div>
-              <div class="field">
+              <div class="field flash-only-field">
                 <label for="redo">流式重做窗口 (Redo)</label>
                 <select id="redo">
                   <option value="16">16 帧</option>
@@ -284,19 +437,19 @@
                   <option value="12">12 帧</option>
                 </select>
               </div>
-              <div class="field">
+              <div class="field flash-only-field">
                 <label for="score_batch">乐谱批次 (Score Batch)</label>
                 <select id="score_batch">
                   <option value="4">4 小节</option>
                   <option value="8">8 小节</option>
                 </select>
               </div>
-              <div class="field" style="display:flex;align-items:flex-end;">
+              <div class="field flash-only-field" style="display:flex;align-items:flex-end;">
                 <button type="button" class="pill-btn sm" id="btn-sampling-reset" style="width:100%;">重置采样参数</button>
               </div>
             </div>
 
-            <div class="sampling-table">
+            <div class="sampling-table" id="sampling-table">
               <div class="st-head"><span>阶段</span><span>Temp</span><span>TopK</span><span>TopP</span><span>Pen</span><span>Win</span></div>
               <div class="st-row">
                 <span>Plan</span>
@@ -527,7 +680,7 @@
             </div>
           </div>
 
-          <details class="detail-adv">
+          <details class="detail-adv" id="retake-panel">
             <summary><span>局部重绘 (Retake)</span><span class="muted">从指定秒数续写</span></summary>
             <div class="detail-adv-body">
               <div class="grid-2">
@@ -648,103 +801,245 @@
     </div>
   </div>
 
-  <div class="modal-backdrop" id="modal-model">
-    <div class="modal-card">
-      <div class="modal-head">
-        <h3>模型与量化</h3>
-        <button type="button" class="circle-btn modal-close" aria-label="关闭"><svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round"><path d="M18 6 6 18M6 6l12 12"/></svg></button>
-      </div>
-      <div class="modal-body">
-        <div class="field">
-          <label for="weight-bits">Flash 量化精度</label>
-          <select id="weight-bits">
-            <option value="8">8-bit (推荐)</option>
-            <option value="4">4-bit (省显存)</option>
-            <option value="16">16-bit (高精度)</option>
-          </select>
-        </div>
-        <div class="field">
-          <label>已安装模型</label>
-          <div id="installed-models-list" class="installed-list">加载中...</div>
-        </div>
-        <div class="muted" id="model-modal-status"></div>
-      </div>
-      <div class="modal-foot">
-        <button type="button" class="pill-btn" id="btn-model-wake2">唤醒模型</button>
-        <button type="button" class="pill-btn primary" id="btn-model-init">应用精度并初始化</button>
-      </div>
-    </div>
-  </div>
-
   <div class="modal-backdrop" id="modal-settings">
-    <div class="modal-card">
+    <div class="modal-card settings-modal-card">
       <div class="modal-head">
-        <h3>系统设置</h3>
+        <h3>设置</h3>
         <button type="button" class="circle-btn modal-close" aria-label="关闭"><svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round"><path d="M18 6 6 18M6 6l12 12"/></svg></button>
       </div>
       <div class="modal-body">
-        <div class="runtime-card">
-          <div class="section-head">
-            <span>运行态信息 (Runtime)</span>
-            <button type="button" class="link-btn" id="btn-runtime-refresh">刷新</button>
+        <details class="runtime-card runtime-details" id="runtime-details">
+          <summary>
+            <span>运行环境与硬件</span>
+            <span id="runtime-summary" class="muted">读取中...</span>
+          </summary>
+          <div class="runtime-body">
+            <div id="runtime-info" class="muted" style="font-size:11px;line-height:1.6;">读取中...</div>
+            <div style="display:flex;gap:8px;justify-content:flex-end;">
+              <button type="button" class="link-btn" id="btn-runtime-wake">唤醒模型</button>
+              <button type="button" class="link-btn" id="btn-runtime-refresh">刷新</button>
+            </div>
           </div>
-          <div id="runtime-info" class="muted" style="font-size:11px;line-height:1.6;">读取中...</div>
-        </div>
+        </details>
+
+        <div class="settings-section-title">模型运行方式</div>
+
         <div class="field">
-          <label for="cfg-models-dir">模型目录</label>
-          <input type="text" id="cfg-models-dir">
+          <label>生成模型</label>
+          <div class="model-cards" id="cfg-model-cards">
+            <label class="model-card">
+              <input type="radio" name="cfg-model" value="flash" checked>
+              <span class="mc-title">V1 Flash</span>
+              <span class="mc-badge" data-installed-badge="flash">检测中</span>
+            </label>
+            <label class="model-card">
+              <input type="radio" name="cfg-model" value="yue2">
+              <span class="mc-title">YuE2</span>
+              <span class="mc-badge" data-installed-badge="yue2">检测中</span>
+            </label>
+            <label class="model-card">
+              <input type="radio" name="cfg-model" value="ace-step-1.5">
+              <span class="mc-title">ACE-Step 1.5</span>
+              <span class="mc-badge" data-installed-badge="ace-step-1.5">检测中</span>
+            </label>
+            <label class="model-card">
+              <input type="radio" name="cfg-model" value="ace-step-1.0">
+              <span class="mc-title">ACE-Step 1.0</span>
+              <span class="mc-badge" data-installed-badge="ace-step-1.0">检测中</span>
+            </label>
+          </div>
+          <div class="muted" id="cfg-model-hint" style="font-size:11px;line-height:1.5;">Flash：综合首选，风格均衡、指令遵循强。YuE2：中文流行首选。</div>
         </div>
-        <div class="field">
-          <label for="cfg-audio-dir">作品输出目录</label>
-          <input type="text" id="cfg-audio-dir">
-        </div>
-        <hr class="pop-sep">
-        <div class="grid-2">
+
+        <div id="cfg-step15-box" class="grid-2" hidden>
           <div class="field">
-            <label for="cfg-precision">启动精度 (Precision)</label>
-            <select id="cfg-precision">
-              <option value="">自动</option>
-              <option value="8">8-bit</option>
-              <option value="4">4-bit</option>
-              <option value="16">16-bit</option>
+            <label for="cfg-step-lm">ACE-Step LM</label>
+            <select id="cfg-step-lm">
+              <option value="0.6B">0.6B</option>
+              <option value="4B" selected>4B</option>
             </select>
           </div>
           <div class="field">
-            <label for="cfg-staged">分阶段加载 (Staged)</label>
-            <select id="cfg-staged">
-              <option value="">自动</option>
-              <option value="true">开启</option>
-              <option value="false">关闭</option>
+            <label for="cfg-step-vae">VAE</label>
+            <select id="cfg-step-vae">
+              <option value="official" selected>官方</option>
+              <option value="scragvae">ScragVAE（社区）</option>
+            </select>
+          </div>
+          <div class="field">
+            <label for="cfg-step-size">DiT 规模</label>
+            <select id="cfg-step-size">
+              <option value="2B">2B</option>
+              <option value="4B" selected>4B (XL)</option>
+            </select>
+          </div>
+          <div class="field">
+            <label for="cfg-step-variant">DiT 变体</label>
+            <select id="cfg-step-variant">
+              <option value="sft" selected>SFT</option>
+              <option value="turbo">Turbo</option>
             </select>
           </div>
         </div>
-        <label class="switch-line">
-          <span>低显存模式 (Low VRAM)</span>
-          <input type="checkbox" id="cfg-low-vram">
-        </label>
-        <div class="grid-2">
+
+        <div id="cfg-flash-box" style="display:flex;flex-direction:column;gap:10px;">
+          <div id="cfg-gpu-line" class="muted" style="font-size:11.5px;"></div>
+
           <div class="field">
-            <label for="cfg-audio-vram">Audio VRAM 上限 (GiB)</label>
-            <input type="number" id="cfg-audio-vram" step="0.5" min="1" max="48" placeholder="例如 4.5">
+            <label for="cfg-loop-depth">核心循环次数</label>
+            <select id="cfg-loop-depth">
+              <option value="1">1</option>
+              <option value="2" selected>2</option>
+              <option value="3">3</option>
+            </select>
           </div>
-          <div class="field" style="display:flex;flex-direction:column;justify-content:flex-end;gap:6px;">
-            <label class="switch-line"><span>Split Vocab</span><input type="checkbox" id="cfg-split-vocab"></label>
-            <label class="switch-line"><span>Decoder Half</span><input type="checkbox" id="cfg-decoder-half"></label>
+
+          <div id="cfg-launch-modes" class="launch-modes">
+            <label class="launch-radio">
+              <input type="radio" name="cfg-launch-mode" value="auto" checked>
+              <div>
+                <div class="lr-title">使用推荐配置</div>
+                <div class="muted lr-sub" id="cfg-recommended-summary">自动匹配当前硬件</div>
+              </div>
+            </label>
+            <label class="launch-radio">
+              <input type="radio" name="cfg-launch-mode" value="manual">
+              <div>
+                <div class="lr-title">自己选择</div>
+              </div>
+            </label>
           </div>
-          <div class="field">
-            <label for="cfg-gpu-util">vLLM GPU 利用率</label>
-            <input type="number" id="cfg-gpu-util" step="0.05" min="0.1" max="0.98" placeholder="例如 0.85">
-          </div>
-          <div class="field">
-            <label for="cfg-kv-mib">KV Cache (MiB)</label>
-            <input type="number" id="cfg-kv-mib" step="64" min="128" placeholder="自动">
-          </div>
+
+          <fieldset id="cfg-manual-fieldset" class="launch-fieldset" disabled>
+            <div class="grid-2">
+              <div class="field" id="cfg-precision-wrap">
+                <label for="cfg-precision">语言模型</label>
+                <select id="cfg-precision">
+                  <option value="">推荐</option>
+                  <option value="bf16">BF16</option>
+                  <option value="mxfp8">MXFP8</option>
+                  <option value="fp8">FP8</option>
+                  <option value="int8">INT8</option>
+                  <option value="int4">INT4</option>
+                </select>
+              </div>
+              <div class="field">
+                <label for="cfg-staged">生成方式</label>
+                <select id="cfg-staged">
+                  <option value="false">流式：边生成边听</option>
+                  <option value="true">分阶段：先写完整首，再渲染</option>
+                </select>
+              </div>
+            </div>
+            <label class="switch-line" id="cfg-low-vram-wrap">
+              <span>低显存模式：显卡上一次只放一个音频模型</span>
+              <input type="checkbox" id="cfg-low-vram">
+            </label>
+            <div class="grid-2" id="cfg-audio-vram-row">
+              <div class="field">
+                <label for="cfg-audio-vram">低显存模式下音频模型的显存上限 (GiB)</label>
+                <input type="number" id="cfg-audio-vram" step="0.5" min="1" max="48" placeholder="例如 4.0">
+              </div>
+              <div class="field" style="display:flex;flex-direction:column;justify-content:flex-end;gap:6px;">
+                <label class="switch-line" id="cfg-split-vocab-wrap"><span>词表拆分 (Split Vocab)</span><input type="checkbox" id="cfg-split-vocab"></label>
+                <label class="switch-line" id="cfg-decoder-half-wrap"><span>半精度解码器 (Decoder Half)</span><input type="checkbox" id="cfg-decoder-half"></label>
+              </div>
+            </div>
+            <div class="grid-2" id="cfg-vllm-row">
+              <div class="field">
+                <label for="cfg-gpu-util">vLLM GPU 利用率</label>
+                <input type="number" id="cfg-gpu-util" step="0.05" min="0.05" max="0.98" placeholder="推荐">
+              </div>
+              <div class="field">
+                <label for="cfg-kv-mib">KV Cache (MiB)</label>
+                <input type="number" id="cfg-kv-mib" step="64" min="64" placeholder="推荐">
+              </div>
+            </div>
+          </fieldset>
         </div>
+
+        <details class="runtime-card runtime-details" id="llm-settings-details">
+          <summary>
+            <span>AI 辅助模型（灵感写词 / 风格反推）</span>
+            <span class="muted" id="llm-settings-summary">未配置</span>
+          </summary>
+          <div class="runtime-body llm-settings-body">
+            <div class="muted" style="font-size:11px;line-height:1.5;">
+              支持多配置切换：本地 Ollama、OpenAI 兼容端点（DeepSeek / 硅基流动 / 中转等）与 Anthropic 格式。独立保存，无需重启音乐引擎。
+            </div>
+            <div class="llm-profile-list" id="llm-profile-list"></div>
+            <div class="llm-test-banner" id="llm-test-result" hidden></div>
+            <div class="llm-form" id="llm-form" hidden>
+              <div class="llm-form-head">
+                <span id="llm-form-title" style="font-weight:600;">添加模型配置</span>
+                <button type="button" class="link-btn" id="btn-llm-cancel">取消</button>
+              </div>
+              <div class="grid-2">
+                <div class="field">
+                  <label for="llm-name">配置名称</label>
+                  <input type="text" id="llm-name" placeholder="例如：本地 Ollama / DeepSeek">
+                </div>
+                <div class="field">
+                  <label for="llm-provider">接口格式</label>
+                  <select id="llm-provider">
+                    <option value="ollama">本地 Ollama</option>
+                    <option value="openai">OpenAI 兼容格式</option>
+                    <option value="anthropic">Anthropic 格式</option>
+                  </select>
+                </div>
+              </div>
+              <div class="field">
+                <label for="llm-base-url">Base URL（自定义端点）</label>
+                <input type="text" id="llm-base-url" placeholder="http://127.0.0.1:11434/v1">
+              </div>
+              <div class="grid-2">
+                <div class="field">
+                  <label for="llm-api-key" id="llm-api-key-label">API Key（Ollama 可留空）</label>
+                  <input type="password" id="llm-api-key" placeholder="sk-... 或留空" autocomplete="off">
+                </div>
+                <div class="field">
+                  <div class="section-head" style="margin-bottom:4px;">
+                    <label for="llm-model" style="margin:0;">Model 名称</label>
+                    <button type="button" class="link-btn" id="btn-llm-fetch-models">刷新列表</button>
+                  </div>
+                  <select id="llm-model-select" hidden></select>
+                  <input type="text" id="llm-model" autocomplete="off" placeholder="选择或输入模型名">
+                  <div class="llm-models-err" id="llm-models-error" hidden></div>
+                </div>
+              </div>
+              <div class="llm-form-actions">
+                <button type="button" class="pill-btn sm" id="btn-llm-test">测试连接</button>
+                <button type="button" class="pill-btn sm primary" id="btn-llm-save">保存并启用</button>
+              </div>
+            </div>
+            <div style="display:flex;justify-content:flex-end;">
+              <button type="button" class="pill-btn sm" id="btn-llm-add">+ 添加模型配置（Ollama / OpenAI / Anthropic）</button>
+            </div>
+          </div>
+        </details>
+
+        <details class="runtime-card runtime-details">
+          <summary>
+            <span>目录与存储</span>
+            <span class="muted">模型 / 输出路径</span>
+          </summary>
+          <div class="runtime-body">
+            <div class="field">
+              <label for="cfg-models-dir">模型目录</label>
+              <input type="text" id="cfg-models-dir">
+            </div>
+            <div class="field">
+              <label for="cfg-audio-dir">作品输出目录</label>
+              <input type="text" id="cfg-audio-dir">
+            </div>
+          </div>
+        </details>
+
         <div class="muted" id="settings-status"></div>
       </div>
-      <div class="modal-foot">
+      <div class="modal-foot settings-modal-foot">
         <button type="button" class="pill-btn danger-soft" id="btn-stop-service">停止后台服务</button>
-        <button type="button" class="pill-btn primary" id="btn-settings-save">保存配置</button>
+        <button type="button" class="pill-btn primary" id="btn-settings-save">保存并重启服务</button>
       </div>
     </div>
   </div>
@@ -791,7 +1086,8 @@
           </div>
         </div>
         <div class="score-canvas-wrap" id="roll-view" hidden>
-          <canvas id="score-canvas"></canvas>
+          <div id="score-melody-host" class="me-host-fill"></div>
+          <canvas id="score-canvas" hidden></canvas>
         </div>
         <div class="source-wrap" id="source-view" hidden>
           <textarea id="abc-source" class="abc-editor" placeholder="ABC 乐谱源码..."></textarea>
@@ -803,6 +1099,13 @@
           <span>下载</span>
         </button>
       </div>
+    </div>
+  </div>
+
+  <!-- Standalone Piano Roll Melody Editor Modal (online parity) -->
+  <div class="modal-backdrop" id="modal-melody">
+    <div class="modal-card melody-modal-card" id="melody-modal-card">
+      <div id="ref-melody-host" class="me-host-fill"></div>
     </div>
   </div>
 
@@ -858,6 +1161,199 @@
       <div class="modal-foot">
         <button type="button" class="pill-btn" id="dlg-cancel">取消</button>
         <button type="button" class="pill-btn primary" id="dlg-ok">确定</button>
+      </div>
+    </div>
+  </div>
+
+  <!-- Microphone Recording Modal (Online parity studio recorder) -->
+  <div class="modal-backdrop" id="modal-record">
+    <div class="modal-card studio-rec-card" style="width:min(94vw,620px);">
+      <div class="studio-rec-stage">
+        <button type="button" class="circle-btn modal-close studio-rec-close" aria-label="关闭"><svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round"><path d="M18 6 6 18M6 6l12 12"/></svg></button>
+        <div class="studio-rec-prompt" id="record-status">按 <kbd class="kbd-tag">R</kbd> 开始</div>
+        <div class="record-timer" id="record-timer" hidden>00:00</div>
+        <audio id="record-preview" controls hidden style="width:min(100%,380px);height:34px;margin-top:8px;"></audio>
+      </div>
+      <div class="studio-rec-dock">
+        <div class="led-meter" id="rec-meter-l" aria-hidden="true"></div>
+        <div class="studio-rec-controls">
+          <select id="rec-device-select" class="studio-pill-select" title="选择麦克风输入设备">
+            <option value="">默认麦克风</option>
+          </select>
+          <button type="button" class="rec-orb-btn" id="btn-rec-toggle" title="开始 / 停止录音 (R)">
+            <span class="rec-orb-core"></span>
+          </button>
+          <div class="studio-rec-right-tools">
+            <button type="button" class="circle-btn" id="btn-rec-monitor" title="监听（听到自己的声音），请戴耳机">
+              <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><path d="M3 18v-6a9 9 0 0 1 18 0v6"/><path d="M21 19a2 2 0 0 1-2 2h-1a2 2 0 0 1-2-2v-3a2 2 0 0 1 2-2h3ZM3 19a2 2 0 0 0 2 2h1a2 2 0 0 0 2-2v-3a2 2 0 0 0-2-2H3Z"/></svg>
+            </button>
+            <button type="button" class="circle-btn" id="btn-rec-reset" title="重新开始">
+              <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.1" stroke-linecap="round"><path d="M3 12a9 9 0 1 0 3-6.7L3 8"/><path d="M3 3v5h5"/></svg>
+            </button>
+            <button type="button" class="pill-btn primary sm" id="btn-rec-use" hidden>使用并翻唱</button>
+          </div>
+        </div>
+        <div class="led-meter" id="rec-meter-r" aria-hidden="true"></div>
+      </div>
+    </div>
+  </div>
+
+  <!-- Lightweight Virtual Keyboard & MIDI Recorder Modal (Online parity) -->
+  <div class="modal-backdrop" id="modal-keyboard-record">
+    <div class="modal-card studio-rec-card" style="width:min(95vw,660px);">
+      <div class="studio-rec-stage">
+        <button type="button" class="circle-btn modal-close studio-rec-close" aria-label="关闭"><svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round"><path d="M18 6 6 18M6 6l12 12"/></svg></button>
+        <div class="studio-rec-prompt" id="kb-rec-status">按 <kbd class="kbd-tag">R</kbd> 开始</div>
+        <div class="record-timer" id="kb-rec-timer" hidden>00:00</div>
+        <div class="muted" id="kb-rec-notes-info" style="font-size:12px;margin-top:6px;">支持电脑键盘弹奏或连接 MIDI 键盘</div>
+      </div>
+      <div class="studio-kb-dock">
+        <div class="led-meter" id="kb-meter-l" aria-hidden="true"></div>
+        <div class="studio-kb-center">
+          <div class="kb-piano-wrap" id="kb-piano-wrap">
+            <div class="kb-whites">
+              <button type="button" class="kb-wkey kb-oct-key" data-kb-shift="-1" title="降八度 (Z)"><span>-OCT</span><span>Z</span></button>
+              <button type="button" class="kb-wkey" data-kb-key="a" data-semi="0"><span>A</span></button>
+              <button type="button" class="kb-wkey" data-kb-key="s" data-semi="2"><span>S</span></button>
+              <button type="button" class="kb-wkey" data-kb-key="d" data-semi="4"><span>D</span></button>
+              <button type="button" class="kb-wkey" data-kb-key="f" data-semi="5"><span>F</span></button>
+              <button type="button" class="kb-wkey" data-kb-key="g" data-semi="7"><span>G</span></button>
+              <button type="button" class="kb-wkey" data-kb-key="h" data-semi="9"><span>H</span></button>
+              <button type="button" class="kb-wkey" data-kb-key="j" data-semi="11"><span>J</span></button>
+              <button type="button" class="kb-wkey" data-kb-key="k" data-semi="12"><span>K</span></button>
+              <button type="button" class="kb-wkey" data-kb-key="l" data-semi="14"><span>L</span></button>
+              <button type="button" class="kb-wkey" data-kb-key=";" data-semi="16"><span>;</span></button>
+              <button type="button" class="kb-wkey kb-oct-key" data-kb-shift="1" title="升八度 (X)"><span>+OCT</span><span>X</span></button>
+            </div>
+            <div class="kb-blacks">
+              <button type="button" class="kb-bkey" style="left:calc(100%/12 * 1.55)" data-kb-key="w" data-semi="1"><span>W</span></button>
+              <button type="button" class="kb-bkey" style="left:calc(100%/12 * 2.55)" data-kb-key="e" data-semi="3"><span>E</span></button>
+              <button type="button" class="kb-bkey" style="left:calc(100%/12 * 4.55)" data-kb-key="t" data-semi="6"><span>T</span></button>
+              <button type="button" class="kb-bkey" style="left:calc(100%/12 * 5.55)" data-kb-key="y" data-semi="8"><span>Y</span></button>
+              <button type="button" class="kb-bkey" style="left:calc(100%/12 * 6.55)" data-kb-key="u" data-semi="10"><span>U</span></button>
+              <button type="button" class="kb-bkey" style="left:calc(100%/12 * 8.55)" data-kb-key="o" data-semi="13"><span>O</span></button>
+              <button type="button" class="kb-bkey" style="left:calc(100%/12 * 9.55)" data-kb-key="p" data-semi="15"><span>P</span></button>
+            </div>
+          </div>
+          <div class="kb-toolbar">
+            <div class="kb-oct-pill">
+              <button type="button" id="kb-oct-down" aria-label="降低八度">−</button>
+              <span id="kb-oct-val">4</span>
+              <button type="button" id="kb-oct-up" aria-label="升高八度">+</button>
+            </div>
+            <div class="kb-midi-pill" id="kb-midi-status">未找到 MIDI 设备</div>
+            <button type="button" class="rec-orb-btn sm" id="btn-kb-rec" title="开始 / 停止录制 (R)"><span class="rec-orb-core"></span></button>
+            <div class="kb-toolbar-right">
+              <button type="button" class="circle-btn" id="btn-kb-play" title="试听已录旋律" hidden><svg width="13" height="13" viewBox="0 0 24 24" fill="currentColor"><path d="M8 5.14v13.72a1 1 0 0 0 1.52.85l11-6.86a1 1 0 0 0 0-1.7l-11-6.86a1 1 0 0 0-1.52.85Z"/></svg></button>
+              <button type="button" class="circle-btn" id="btn-kb-reset" title="重新开始"><svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.1" stroke-linecap="round"><path d="M3 12a9 9 0 1 0 3-6.7L3 8"/><path d="M3 3v5h5"/></svg></button>
+              <button type="button" class="pill-btn primary sm" id="btn-kb-use" hidden>使用旋律</button>
+            </div>
+          </div>
+        </div>
+        <div class="led-meter" id="kb-meter-r" aria-hidden="true"></div>
+      </div>
+    </div>
+  </div>
+
+  <!-- Rich Library Song Picker Modal (Cover single-select & Mashup multi-select) -->
+  <div class="modal-backdrop" id="modal-pick-song">
+    <div class="modal-card" style="width:min(94vw,560px);">
+      <div class="modal-head">
+        <h3 id="pick-song-title">选择要翻唱的歌曲</h3>
+        <button type="button" class="circle-btn modal-close" aria-label="关闭"><svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round"><path d="M18 6 6 18M6 6l12 12"/></svg></button>
+      </div>
+      <div class="modal-body" style="gap:10px;">
+        <div class="pick-song-toolbar">
+          <input type="text" id="pick-song-search" class="pick-song-search" placeholder="搜索曲名或风格...">
+          <div class="pick-song-filters" id="pick-song-filters">
+            <button type="button" class="mini-tag active" data-pick-filter="all">全部</button>
+            <button type="button" class="mini-tag" data-pick-filter="liked">已喜欢</button>
+            <button type="button" class="mini-tag" data-pick-filter="inspire">原创</button>
+            <button type="button" class="mini-tag" data-pick-filter="cover">翻唱</button>
+            <button type="button" class="mini-tag" data-pick-filter="upload">上传</button>
+          </div>
+        </div>
+        <button type="button" class="pick-upload-card" id="pick-song-upload-btn">
+          <span class="pick-upload-ico"><svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><path d="M12 16V4m0 0-4 4m4-4 4 4M4 17v2a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2v-2"/></svg></span>
+          <span class="pick-upload-txt"><strong>上传音频</strong><span class="muted">电脑中的音频文件</span></span>
+        </button>
+        <div class="pick-song-list" id="pick-song-list"></div>
+      </div>
+      <div class="modal-foot" id="pick-song-foot" hidden>
+        <span class="muted" id="pick-song-count-hint" style="font-size:12px;margin-right:auto;">选择 2 首歌曲进行混搭</span>
+        <button type="button" class="pill-btn primary" id="btn-pick-confirm" disabled>完成 (0/2)</button>
+      </div>
+    </div>
+  </div>
+
+  <!-- Score Upload Modal (Sing a Score: MusicXML / MIDI) -->
+  <div class="modal-backdrop" id="modal-score-upload">
+    <div class="modal-card studio-upload-modal" style="width:min(92vw,460px);">
+      <button type="button" class="circle-btn modal-close studio-rec-close" aria-label="关闭"><svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round"><path d="M18 6 6 18M6 6l12 12"/></svg></button>
+      <div class="studio-upload-head">
+        <h3>把你的乐谱<br>变成一首歌</h3>
+      </div>
+      <input type="file" id="score-upload-input" accept=".musicxml,.xml,.mxl,.mid,.midi,.abc" hidden>
+      <div class="studio-drop-card" id="score-upload-dropzone" tabindex="0">
+        <p>把 MusicXML 或 MIDI 文件拖到这里</p>
+        <span class="muted">或</span>
+        <span class="studio-browse-link">点击浏览</span>
+      </div>
+    </div>
+  </div>
+
+  <!-- Image / Video to Song Modal (Online parity) -->
+  <div class="modal-backdrop" id="modal-media-song">
+    <div class="modal-card studio-upload-modal" style="width:min(92vw,460px);">
+      <button type="button" class="circle-btn modal-close studio-rec-close" aria-label="关闭"><svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round"><path d="M18 6 6 18M6 6l12 12"/></svg></button>
+      <div class="studio-upload-head">
+        <h3>做一首歌给<br><span id="media-theme-word">自拍</span></h3>
+        <p class="muted">上传你的图片或视频，通过已配置的视觉 LLM 生成专属歌曲。</p>
+      </div>
+      <input type="file" id="media-upload-input" accept="image/*,video/*" multiple hidden>
+      <div class="studio-drop-card" id="media-upload-dropzone" tabindex="0">
+        <p id="media-upload-status">把视频或图片拖到这里</p>
+        <span class="muted">或</span>
+        <span class="studio-browse-link">点击浏览</span>
+      </div>
+    </div>
+  </div>
+
+  <!-- Songwriting Helper Modal (Chords + Melody guide, online parity) -->
+  <div class="modal-backdrop" id="modal-songwriting-helper">
+    <div class="modal-card" style="width:min(94vw,560px);">
+      <div class="modal-head">
+        <h3>写歌助手 · 和弦进行</h3>
+        <button type="button" class="circle-btn modal-close" aria-label="关闭"><svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round"><path d="M18 6 6 18M6 6l12 12"/></svg></button>
+      </div>
+      <div class="modal-body" style="gap:12px;">
+        <div class="sw-row">
+          <div class="pick-song-filters" id="sw-mood-tags">
+            <button type="button" class="mini-tag active" data-sw-mood="pop">流行</button>
+            <button type="button" class="mini-tag" data-sw-mood="energetic">燃</button>
+            <button type="button" class="mini-tag" data-sw-mood="epic">史诗</button>
+            <button type="button" class="mini-tag" data-sw-mood="lofi">Lo-fi</button>
+            <button type="button" class="mini-tag" data-sw-mood="romantic">浪漫</button>
+          </div>
+          <div class="pick-song-filters" id="sw-bars-tags">
+            <button type="button" class="mini-tag" data-sw-bars="2">2 小节</button>
+            <button type="button" class="mini-tag active" data-sw-bars="4">4 小节</button>
+            <button type="button" class="mini-tag" data-sw-bars="8">8 小节</button>
+          </div>
+        </div>
+        <div class="sw-slider-row">
+          <span class="muted" style="font-size:11.5px;">和弦大胆程度：保守</span>
+          <input type="range" id="sw-boldness" min="0" max="2" step="1" value="1" style="flex:1;accent-color:var(--main);">
+          <span class="muted" style="font-size:11.5px;">大胆</span>
+          <button type="button" class="pill-btn sm" id="btn-sw-shuffle">换一组和弦</button>
+        </div>
+        <div class="sw-chord-slots" id="sw-chord-slots"></div>
+        <div class="muted" style="font-size:11px;">点击和弦卡片试听，点击「切换」可更换和弦级数；支持导出为 ABC 伴奏参考或进入旋律编辑。</div>
+      </div>
+      <div class="modal-foot">
+        <button type="button" class="pill-btn" id="btn-sw-play">播放和弦</button>
+        <button type="button" class="pill-btn" id="btn-sw-melody" style="margin-right:auto;">写旋律</button>
+        <button type="button" class="pill-btn primary" id="btn-sw-apply">应用和弦</button>
       </div>
     </div>
   </div>

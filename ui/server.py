@@ -2,6 +2,7 @@
 
 from http import HTTPStatus
 from http.server import SimpleHTTPRequestHandler, ThreadingHTTPServer
+import io
 import json
 import os
 from pathlib import Path
@@ -12,8 +13,14 @@ import sys
 import threading
 import urllib.error
 import urllib.request
+import xml.etree.ElementTree as ET
+import zipfile
 
 UI_DIR = Path(__file__).resolve().parent
+if str(UI_DIR) not in sys.path:
+    sys.path.insert(0, str(UI_DIR))
+import llm_assistant
+
 OUT_DIR = Path(os.environ.get("ACEMUSIC_OUT_DIR", str(UI_DIR.parent / "output")))
 BACKEND_URL = os.environ.get("ACEMUSIC_BACKEND_URL", "http://127.0.0.1:23765").rstrip("/")
 UI_HOST = os.environ.get("ACEMUSIC_UI_HOST", "127.0.0.1")
@@ -248,15 +255,76 @@ class StudioHandler(SimpleHTTPRequestHandler):
         self.wfile.write(payload)
 
     def _enrich_session_detail(self, sid: str, raw: bytes) -> bytes:
-        lrc_file = OUT_DIR / "versions" / sid / "lyrics.lrc"
-        if not lrc_file.is_file():
+        vdir = OUT_DIR / "versions" / sid
+        lrc_file = vdir / "lyrics.lrc"
+        style_cache = llm_assistant.read_style_cache(vdir)
+        if not lrc_file.is_file() and not style_cache:
             return raw
         try:
             data = json.loads(raw.decode("utf-8"))
-            data["studio_lrc"] = lrc_file.read_text(encoding="utf-8")
+            if lrc_file.is_file():
+                data["studio_lrc"] = lrc_file.read_text(encoding="utf-8")
+            if style_cache:
+                data["studio_style_cache"] = style_cache
             return json.dumps(data, ensure_ascii=False).encode("utf-8")
         except Exception:
             return raw
+
+    def _read_json_body(self):
+        length = int(self.headers.get("Content-Length") or 0)
+        return json.loads(self.rfile.read(length).decode("utf-8")) if length > 0 else {}
+
+    def _handle_llm_post(self, path_only: str):
+        try:
+            req = self._read_json_body()
+        except Exception:
+            return self._send_json(HTTPStatus.BAD_REQUEST, {"error": "Invalid JSON body"})
+        try:
+            if path_only == "/api/studio/llm/config/save":
+                return self._send_json(HTTPStatus.OK, llm_assistant.save_profile(OUT_DIR, req))
+            if path_only == "/api/studio/llm/config/activate":
+                return self._send_json(HTTPStatus.OK, llm_assistant.activate_profile(OUT_DIR, str(req.get("id") or "")))
+            if path_only == "/api/studio/llm/config/delete":
+                return self._send_json(HTTPStatus.OK, llm_assistant.delete_profile(OUT_DIR, str(req.get("id") or "")))
+            if path_only == "/api/studio/llm/models":
+                models = llm_assistant.fetch_models(OUT_DIR, req)
+                return self._send_json(HTTPStatus.OK, {"ok": True, "models": models})
+            if path_only == "/api/studio/llm/test":
+                return self._send_json(HTTPStatus.OK, llm_assistant.test_profile(OUT_DIR, req))
+            if path_only == "/api/studio/llm/inspire":
+                res = llm_assistant.expand_inspiration(
+                    OUT_DIR,
+                    str(req.get("prompt") or ""),
+                    bool(req.get("instrumental")),
+                    str(req.get("language") or ""),
+                    str(req.get("styleHint") or ""),
+                    str(req.get("existingLyrics") or ""),
+                )
+                return self._send_json(HTTPStatus.OK, res)
+            if path_only == "/api/studio/llm/analyze-audio":
+                sid = str(req.get("id") or "").strip()
+                if not re.fullmatch(r"[A-Za-z0-9_-]{4,64}", sid):
+                    return self._send_json(HTTPStatus.BAD_REQUEST, {"error": "无效的会话 ID"})
+                vdir = OUT_DIR / "versions" / sid
+                if not vdir.is_dir():
+                    return self._send_json(HTTPStatus.NOT_FOUND, {"error": "未找到音频目录"})
+                audio_path = self._ensure_upstream_audio(sid, "mp3")
+                if not audio_path or not audio_path.is_file():
+                    return self._send_json(HTTPStatus.NOT_FOUND, {"error": "无法获取参考音频文件"})
+                res = llm_assistant.analyze_audio_style(OUT_DIR, sid, audio_path)
+                return self._send_json(HTTPStatus.OK, res)
+            if path_only == "/api/studio/llm/analyze-media":
+                res = llm_assistant.analyze_media_for_song(
+                    OUT_DIR,
+                    req.get("images") or [],
+                    str(req.get("hint") or ""),
+                )
+                return self._send_json(HTTPStatus.OK, res)
+            return self._send_json(HTTPStatus.NOT_FOUND, {"error": "Unknown LLM endpoint"})
+        except ValueError as e:
+            return self._send_json(HTTPStatus.BAD_REQUEST, {"ok": False, "error": str(e)})
+        except Exception as e:
+            return self._send_json(HTTPStatus.BAD_GATEWAY, {"ok": False, "error": str(e)})
 
     def _handle_align_lyrics(self):
         try:
@@ -339,6 +407,27 @@ class StudioHandler(SimpleHTTPRequestHandler):
             return self._send_json(HTTPStatus.OK, {"id": sid, "stems": stems})
         except Exception as exc:
             return self._send_json(HTTPStatus.INTERNAL_SERVER_ERROR, {"error": str(exc)})
+
+    def _handle_extract_mxl(self):
+        length = int(self.headers.get("Content-Length") or 0)
+        if length <= 0 or length > 20 * 1024 * 1024:
+            return self._send_json(HTTPStatus.BAD_REQUEST, {"error": "无效的 MXL 文件大小"})
+        raw = self.rfile.read(length)
+        try:
+            with zipfile.ZipFile(io.BytesIO(raw)) as zf:
+                target = None
+                if "META-INF/container.xml" in zf.namelist():
+                    root = ET.fromstring(zf.read("META-INF/container.xml"))
+                    rf = root.find(".//{*}rootfile")
+                    if rf is not None and rf.attrib.get("full-path") in zf.namelist():
+                        target = rf.attrib["full-path"]
+                if not target:
+                    target = next((n for n in zf.namelist() if n.lower().endswith((".musicxml", ".xml")) and not n.startswith("META-INF/")), None)
+                if not target:
+                    return self._send_json(HTTPStatus.BAD_REQUEST, {"error": "MXL 压缩包中未找到 MusicXML 文件"})
+                return self._send_json(HTTPStatus.OK, {"xml": zf.read(target).decode("utf-8", errors="replace")})
+        except Exception as e:
+            return self._send_json(HTTPStatus.BAD_REQUEST, {"error": f"MXL 解压失败: {e}"})
 
     def _enrich_sessions_payload(self, raw: bytes) -> bytes:
         try:
@@ -429,6 +518,8 @@ class StudioHandler(SimpleHTTPRequestHandler):
             if not vdir.is_dir():
                 return self._send_json(HTTPStatus.NOT_FOUND, {"error": "Session directory not found"})
             return self._send_json(HTTPStatus.OK, {"id": stem_list_m[1], "stems": self._cached_stems(vdir)})
+        if self.path.split("?", 1)[0] == "/api/studio/llm/config":
+            return self._send_json(HTTPStatus.OK, llm_assistant.get_masked_config(OUT_DIR))
         if self._should_proxy():
             return self._proxy()
         if self.path == "/" or self.path.startswith("/?"):
@@ -437,12 +528,16 @@ class StudioHandler(SimpleHTTPRequestHandler):
 
     def do_POST(self):
         path_only = self.path.split("?", 1)[0]
+        if path_only.startswith("/api/studio/llm/"):
+            return self._handle_llm_post(path_only)
         if path_only == "/api/studio/align-lyrics":
             return self._handle_align_lyrics()
         if path_only == "/api/studio/save-lyrics":
             return self._handle_save_lyrics()
         if path_only == "/api/studio/stems":
             return self._handle_extract_stems()
+        if path_only == "/api/studio/extract-mxl":
+            return self._handle_extract_mxl()
         return self._proxy() if self._should_proxy() else self.send_error(HTTPStatus.NOT_FOUND)
 
     def do_PUT(self):

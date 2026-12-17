@@ -14,9 +14,10 @@
         "title": "ACE Music Studio",
         "width": 1280,
         "height": 840,
-        "minWidth": 960,
-        "minHeight": 640,
-        "center": true
+        "minWidth": 1280,
+        "minHeight": 840,
+        "center": true,
+        "dragDropEnabled": false
       }
     ],
     "security": {

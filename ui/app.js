@@ -1,9 +1,14 @@
 import { Score } from "/score.js";
+import { MelodyEditor } from "/melody-editor.js";
+import { parseMidiToAbc, parseMusicXmlToAbc } from "/score-import.js";
 
 const $ = (id) => document.getElementById(id);
 
 const state = {
-  mode: "create",
+  mode: "inspire",
+  inspireInst: false,
+  coverLockStyle: false,
+  llmConfig: { activeProfileId: "", profiles: [] },
   search: "",
   workspace: "default",
   playlist: "",
@@ -30,6 +35,7 @@ const state = {
   promptSource: "examples",
   promptExamples: [],
   promptMine: [],
+  modelInfo: null,
 };
 
 const SONG_DRAG_TYPE = "application/x-acemusic-song";
@@ -80,48 +86,233 @@ function showError(msg) {
   el.hidden = !msg;
 }
 
-async function api(url, body, method) {
+async function api(url, body, method, signal) {
   const opts = { method: method || (body !== undefined ? "POST" : "GET"), headers: {} };
   if (body !== undefined) {
     opts.headers["Content-Type"] = "application/json";
     opts.body = JSON.stringify(body);
   }
+  if (signal) opts.signal = signal;
   const res = await fetch(url, opts);
   const data = await res.json().catch(() => ({}));
   if (!res.ok) throw new Error(data.error || `请求失败 (${res.status})`);
   return data;
 }
 
+const MODEL_LABELS = {
+  flash: "V1 Flash",
+  yue2: "YuE2",
+  "ace-step-1.5": "ACE-Step 1.5",
+  "ace-step-1.0": "ACE-Step 1.0",
+};
+
+const WHOLE_SONG_MODELS = new Set(["ace-step-1.5", "yue2", "ace-step-1.0", "audiocpp"]);
+const activeModel = (info = state.modelInfo) => info?.model || "flash";
+const isWholeSongModel = (model = activeModel()) => WHOLE_SONG_MODELS.has(model);
+function supportsStreaming(info = state.modelInfo) {
+  if (!info?.model || info.model === "flash") return true;
+  return ["audiocpp", "ace-step-1.5"].includes(info.model) && info.streaming === true;
+}
+const supportsReference = (model = activeModel()) => !["ace-step-1.0", "audiocpp"].includes(model);
+
+function syncYue2CoverState() {
+  const group = $("yue2-plan");
+  const direct = $("yue2-direct");
+  if (!group || !direct) return;
+  const cover = activeModel() === "yue2" && state.mode !== "inspire" && Boolean(state.reference);
+  const checked = document.querySelector('input[name="yue2_cot"]:checked');
+  if (cover && !direct.disabled) {
+    group.dataset.original = checked?.value || "full";
+    if (checked?.value === "off") {
+      const mel = document.querySelector('input[name="yue2_cot"][value="melody"]');
+      if (mel) mel.checked = true;
+    }
+  } else if (!cover && direct.disabled && group.dataset.original) {
+    const prev = document.querySelector(`input[name="yue2_cot"][value="${group.dataset.original}"]`);
+    if (prev) prev.checked = true;
+  }
+  direct.disabled = cover;
+}
+
+function syncRetakeVisibility() {
+  const recordedModel = state.activeDetail?.options?.model;
+  const planOnly = state.activeDetail?.options?.music === false;
+  const hide = isWholeSongModel() || WHOLE_SONG_MODELS.has(recordedModel) || planOnly;
+  if ($("retake-panel")) $("retake-panel").hidden = hide;
+  if ($("btn-score-retake")) $("btn-score-retake").hidden = hide;
+}
+
+function syncModelFormUI(info) {
+  const model = activeModel(info);
+  const whole = isWholeSongModel(model);
+  const isYue2 = model === "yue2";
+  const isStep10 = model === "ace-step-1.0";
+  const canStream = supportsStreaming(info);
+  const canRef = supportsReference(model);
+
+  if (whole) {
+    const audioRadio = document.querySelector('input[name="output_mode"][value="audio"]');
+    if (audioRadio) audioRadio.checked = true;
+    if ($("streaming").dataset.model !== model) $("streaming").checked = false;
+  } else if ($("streaming").dataset.model) {
+    $("streaming").checked = true;
+  }
+  $("streaming").dataset.model = whole ? model : "";
+
+  if ($("yue2-plan")) $("yue2-plan").hidden = !isYue2;
+  if ($("output-choice-group")) $("output-choice-group").hidden = whole;
+  if ($("streaming-choice")) $("streaming-choice").hidden = !canStream;
+  if ($("output-mode-row")) $("output-mode-row").hidden = !canStream && !isYue2 && whole;
+
+  const coverTab = document.querySelector('.seg-tab[data-mode="cover"]');
+  if (coverTab) coverTab.hidden = !canRef;
+  if ($("quick-cover")) $("quick-cover").hidden = !canRef;
+  if (!canRef && state.mode === "cover") {
+    clearReference();
+    setMode("create");
+  }
+
+  if ($("plan-flash-fields")) $("plan-flash-fields").hidden = whole;
+  if ($("plan-title")) $("plan-title").textContent = whole ? "时长与语言" : "音乐规划 (Plan)";
+  const hideTheory = isYue2 || isStep10 || model === "audiocpp";
+  if ($("plan-subtitle")) {
+    $("plan-subtitle").textContent = !whole ? "语言 · 时长 · BPM · 调性 · 拍号" : (hideTheory ? "语言 · 时长" : "语言 · 时长 · BPM · 调性 · 拍号");
+  }
+  for (const [fieldId, inputId] of [["field-bpm", "bpm"], ["field-keyscale", "keyscale"], ["field-timesignature", "timesignature"]]) {
+    if ($(fieldId)) $(fieldId).hidden = hideTheory;
+    if ($(inputId)) $(inputId).disabled = hideTheory;
+  }
+
+  for (const input of [$("duration"), $("max_duration")]) {
+    if (!input) continue;
+    input.min = isYue2 ? "1" : (whole ? "10" : "0.08");
+    input.max = isStep10 ? "240" : (isYue2 ? "360" : "600");
+    input.step = whole ? "1" : "0.01";
+  }
+  if ($("duration")) {
+    if (whole) $("duration").min = "-1";
+    $("duration").placeholder = whole ? "-1 · 自动" : "自动";
+  }
+
+  document.querySelectorAll(".flash-only-field").forEach((el) => { el.hidden = whole; });
+  if ($("sampling-table")) $("sampling-table").hidden = whole;
+  if ($("sampling-title")) $("sampling-title").textContent = whole ? "随机种子 (Seed)" : "采样与推理参数";
+  if ($("sampling-subtitle")) $("sampling-subtitle").textContent = whole ? "固定种子复现结果" : "Seed · 并发 · Sampler · 15 项采样超参";
+
+  syncYue2CoverState();
+  syncRetakeVisibility();
+}
+
 // --- Service & Cover Health ---
 async function refreshStatus() {
+  let serviceState = "err";
+  let serviceLabel = "服务未连接";
   try {
     const info = await api("/api/info");
-    $("dot-service").className = `dot ${info.readiness === "ready" ? "ok" : "warn"}`;
-    $("txt-service").textContent = info.readiness === "ready" ? "就绪" : (info.readiness || "启动中");
-    $("txt-device").textContent = `V1 Flash ${info.flash_precision || ""} · ${info.audio_device || ""}`.trim();
-    $("model-pill").textContent = `V1 Flash ${info.flash_precision || ""}`.trim();
+    state.modelInfo = info;
+    const modelName = MODEL_LABELS[info.model || "flash"] || info.model || "V1 Flash";
+    const prec = (!info.model || info.model === "flash") && info.flash_precision ? ` ${info.flash_precision}` : "";
+    const isReady = info.readiness === "ready";
+    serviceState = isReady ? "ok" : "warn";
+    serviceLabel = isReady ? "引擎就绪" : (info.readiness === "idle" ? "模型待唤醒" : (info.readiness || "启动中"));
+    $("dot-service").className = `dot ${serviceState}`;
+    $("txt-service").textContent = isReady ? "就绪" : (info.readiness || "启动中");
+    $("txt-device").textContent = `${modelName}${prec} · ${info.audio_device || ""}`.trim();
+    $("model-pill").textContent = `${modelName}${prec}`.trim();
+    syncModelFormUI(info);
   } catch {
     $("dot-service").className = "dot err";
     $("txt-service").textContent = "未连接";
   }
+  let coverReady = false;
   try {
     const cov = await api("/api/cover");
-    $("dot-cover").className = `dot ${cov.ready ? "ok" : "warn"}`;
-    $("txt-cover").textContent = cov.ready ? `就绪 (${cov.device})` : "未就绪";
-    $("txt-cover").title = cov.ready ? "" : (cov.error || "未安装或未就绪");
+    coverReady = !!cov.ready;
+    $("dot-cover").className = `dot ${coverReady ? "ok" : "warn"}`;
+    $("txt-cover").textContent = coverReady ? `就绪 (${cov.device})` : "未就绪";
+    $("txt-cover").title = coverReady ? "" : (cov.error || "未安装或未就绪");
   } catch {
     $("dot-cover").className = "dot err";
     $("txt-cover").textContent = "不可用";
   }
+  const overallState = serviceState !== "ok" ? serviceState : (coverReady ? "ok" : "warn");
+  const overallText = serviceState !== "ok" ? serviceLabel : (coverReady ? "引擎就绪" : "扒谱未就绪");
+  $("dot-overall").className = `dot ${overallState}`;
+  $("txt-overall").textContent = overallText;
+  $("btn-status-pill").title = `引擎状态：${overallText}（点击查看详情）`;
 }
 
 // --- Mode & Composer ---
+function syncCoverStyleUI() {
+  const ref = state.reference;
+  const hasRef = state.mode !== "inspire" && Boolean(ref);
+  const locked = hasRef && state.coverLockStyle;
+
+  if ($("style-section")) {
+    $("style-section").hidden = false;
+    $("style-section").classList.toggle("is-locked", locked);
+  }
+  if ($("caption")) $("caption").readOnly = locked;
+  if ($("cover-lock-wrap")) $("cover-lock-wrap").hidden = !hasRef;
+  if ($("cover-lock-style")) $("cover-lock-style").checked = locked;
+  if ($("cover-lyrics-tools")) $("cover-lyrics-tools").hidden = !hasRef;
+  if ($("cover-lyrics-hint")) $("cover-lyrics-hint").hidden = !hasRef;
+  if ($("btn-restore-ref-lyrics")) $("btn-restore-ref-lyrics").hidden = !ref?.origLyrics;
+  if ($("lyrics-section-title")) $("lyrics-section-title").textContent = hasRef ? "歌词与结构 (翻唱)" : "歌词与结构";
+  if ($("lyrics")) {
+    $("lyrics").placeholder = hasRef
+      ? "在此输入歌词。歌词将按参考曲旋律演唱；点上方「保留段落清空原词」可按原曲结构快速填新词"
+      : "输入歌词，点击上方标签插入段落；留空或 [Instrumental] 生成纯音乐";
+  }
+
+  const badge = $("cover-style-badge");
+  const analyzeBtn = $("btn-analyze-ref-style");
+  if (!hasRef) {
+    if (badge) badge.hidden = true;
+    if (analyzeBtn) analyzeBtn.hidden = true;
+    return;
+  }
+  if (badge) {
+    badge.hidden = false;
+    if (locked) {
+      badge.textContent = ref.styleSource === "direct" ? "已锁定原声参考" : "已锁定原曲风格";
+    } else if (ref.styleSource === "library") {
+      badge.textContent = "已填入原曲风格";
+    } else if (ref.styleSource === "cache") {
+      badge.textContent = "已填入 AI 反推风格";
+    } else if (ref.direct || activeModel() === "ace-step-1.5") {
+      badge.textContent = "原声波形参考";
+    } else {
+      badge.textContent = "外部参考音频";
+    }
+  }
+  if (analyzeBtn) {
+    const canAnalyze = ref.styleSource === "external" || ref.styleSource === "cache";
+    analyzeBtn.hidden = !canAnalyze || locked;
+    analyzeBtn.textContent = ref.styleSource === "cache" ? "重新反推" : "AI 反推风格";
+  }
+}
+
 function setMode(mode) {
+  if (mode === "cover" && !supportsReference()) {
+    showError(`${MODEL_LABELS[activeModel()] || activeModel()} 不支持翻唱参考音频`);
+    mode = "create";
+  }
   state.mode = mode;
   document.querySelectorAll(".seg-tab[data-mode]").forEach((b) => {
     b.classList.toggle("active", b.dataset.mode === mode);
   });
-  $("cover-section").hidden = mode !== "cover";
+  const isInspire = mode === "inspire";
+  const isCover = mode === "cover";
+  const isCreate = mode === "create";
+  if ($("inspire-section")) $("inspire-section").hidden = !isInspire;
+  if ($("quick-bar")) $("quick-bar").hidden = !isCreate;
+  if ($("composer-box")) $("composer-box").hidden = isInspire;
+  if ($("cover-section")) $("cover-section").hidden = !(isCover || (isCreate && Boolean(state.reference)));
+  if ($("plan-editor")) $("plan-editor").hidden = isInspire;
+  if ($("sampling-box")) $("sampling-box").hidden = isInspire;
+  syncCoverStyleUI();
+  syncYue2CoverState();
   syncIdleProgress();
 }
 
@@ -129,13 +320,280 @@ document.querySelectorAll(".seg-tab[data-mode]").forEach((b) => {
   b.onclick = () => setMode(b.dataset.mode);
 });
 
-$("quick-cover").onclick = () => setMode("cover");
+function closeAudioAddMenu() {
+  if ($("audio-add-menu")) $("audio-add-menu").hidden = true;
+}
+const pickModalState = {
+  mode: "cover", // "cover" | "mashup"
+  filter: "all",
+  selectedIds: [],
+  maxSelect: 2,
+  previewAudio: new Audio(),
+  previewId: null,
+};
+
+function stopPickPreview() {
+  pickModalState.previewAudio.pause();
+  pickModalState.previewAudio.src = "";
+  pickModalState.previewId = null;
+}
+
+function updatePickConfirmBtn() {
+  const foot = $("pick-song-foot");
+  const btn = $("btn-pick-confirm");
+  const isMashup = pickModalState.mode === "mashup";
+  if (foot) foot.hidden = !isMashup;
+  if (btn) {
+    const n = pickModalState.selectedIds.length;
+    btn.disabled = n < 2;
+    btn.textContent = `完成 (${n}/${pickModalState.maxSelect})`;
+  }
+  if ($("pick-song-upload-btn")) {
+    $("pick-song-upload-btn").disabled = isMashup && pickModalState.selectedIds.length >= pickModalState.maxSelect;
+  }
+}
+
+function renderPickSongList(filterText = $("pick-song-search")?.value || "") {
+  const list = $("pick-song-list");
+  if (!list) return;
+  const q = filterText.trim().toLowerCase();
+  const f = pickModalState.filter;
+  const isMashup = pickModalState.mode === "mashup";
+  const rows = (state.sessions || []).filter((s) => {
+    if (f === "liked" && (s.rating || 0) <= 0) return false;
+    if (f === "inspire" && s.source !== "inspire") return false;
+    if (f === "cover" && s.source !== "cover") return false;
+    if (f === "upload" && s.source !== "upload") return false;
+    if (!q) return true;
+    return `${s.title || ""} ${s.caption || ""}`.toLowerCase().includes(q);
+  });
+  list.innerHTML = "";
+  if (!rows.length) {
+    const empty = document.createElement("div");
+    empty.className = "muted";
+    empty.style.cssText = "padding:18px 8px;text-align:center;font-size:12px;";
+    empty.textContent = "没有找到可选作品";
+    list.appendChild(empty);
+    updatePickConfirmBtn();
+    return;
+  }
+  for (const s of rows.slice(0, 80)) {
+    const isSel = pickModalState.selectedIds.includes(s.id);
+    const isDisabled = isMashup && !isSel && pickModalState.selectedIds.length >= pickModalState.maxSelect;
+    const row = document.createElement("div");
+    row.className = `pick-song-item${isSel ? " selected" : ""}${isDisabled ? " disabled" : ""}`;
+
+    const thumb = document.createElement("div");
+    thumb.className = "pick-song-thumb";
+    const img = document.createElement("img");
+    img.src = `/api/sessions/${s.id}/cover`;
+    img.alt = "";
+    img.onerror = () => { img.src = "/logo.jpg"; };
+    thumb.appendChild(img);
+    if (s.seconds) {
+      const dur = document.createElement("span");
+      dur.className = "pick-song-dur";
+      dur.textContent = fmtTime(s.seconds);
+      thumb.appendChild(dur);
+    }
+
+    const info = document.createElement("div");
+    info.className = "pick-song-info";
+    const titleRow = document.createElement("div");
+    titleRow.className = "pick-song-title-row";
+    const name = document.createElement("span");
+    name.className = "pick-song-name";
+    name.textContent = s.title || "未命名作品";
+    const badge = document.createElement("span");
+    badge.className = "pick-song-badge";
+    badge.textContent = SOURCE_LABEL[s.source] || "作品";
+    titleRow.append(name, badge);
+    const cap = document.createElement("div");
+    cap.className = "pick-song-cap";
+    cap.textContent = s.caption || "暂无风格描述";
+    info.append(titleRow, cap);
+
+    const actions = document.createElement("div");
+    actions.className = "pick-song-actions";
+    const playBtn = document.createElement("button");
+    playBtn.type = "button";
+    playBtn.className = "circle-btn sm";
+    playBtn.title = "试听";
+    playBtn.innerHTML = pickModalState.previewId === s.id
+      ? '<svg width="11" height="11" viewBox="0 0 24 24" fill="currentColor"><rect x="6" y="5" width="4" height="14"/><rect x="14" y="5" width="4" height="14"/></svg>'
+      : '<svg width="11" height="11" viewBox="0 0 24 24" fill="currentColor"><path d="M8 5.14v13.72a1 1 0 0 0 1.52.85l11-6.86a1 1 0 0 0 0-1.7l-11-6.86a1 1 0 0 0-1.52.85Z"/></svg>';
+    playBtn.onclick = (e) => {
+      e.stopPropagation();
+      if (pickModalState.previewId === s.id) {
+        stopPickPreview();
+      } else {
+        pickModalState.previewId = s.id;
+        pickModalState.previewAudio.src = `/api/sessions/${s.id}/mp3`;
+        pickModalState.previewAudio.play().catch(() => {});
+      }
+      renderPickSongList();
+    };
+
+    const pickBtn = document.createElement("button");
+    pickBtn.type = "button";
+    pickBtn.className = `pill-btn sm${isSel ? " primary" : ""}`;
+    pickBtn.disabled = isDisabled;
+    pickBtn.textContent = isMashup ? (isSel ? "已选" : "选择") : "选择";
+    const toggleSelect = () => {
+      if (isDisabled) return;
+      if (isMashup) {
+        const idx = pickModalState.selectedIds.indexOf(s.id);
+        if (idx >= 0) pickModalState.selectedIds.splice(idx, 1);
+        else if (pickModalState.selectedIds.length < pickModalState.maxSelect) pickModalState.selectedIds.push(s.id);
+        renderPickSongList();
+      } else {
+        stopPickPreview();
+        closeAllModals();
+        setReference({ id: s.id, title: s.title, seconds: s.seconds }, state.mode === "create" ? "create" : "cover");
+      }
+    };
+    pickBtn.onclick = (e) => { e.stopPropagation(); toggleSelect(); };
+    row.onclick = toggleSelect;
+    actions.append(playBtn, pickBtn);
+    row.append(thumb, info, actions);
+    list.appendChild(row);
+  }
+  updatePickConfirmBtn();
+}
+
+function openPickSongModal(mode = "cover", initialIds = []) {
+  pickModalState.mode = mode === "mashup" ? "mashup" : "cover";
+  pickModalState.filter = "all";
+  pickModalState.selectedIds = [...initialIds];
+  if ($("pick-song-title")) {
+    $("pick-song-title").textContent = pickModalState.mode === "mashup" ? "选择要混搭的歌曲" : "选择要翻唱的歌曲";
+  }
+  document.querySelectorAll("#pick-song-filters [data-pick-filter]").forEach((b) => {
+    b.classList.toggle("active", b.dataset.pickFilter === "all");
+  });
+  if ($("pick-song-search")) $("pick-song-search").value = "";
+  renderPickSongList("");
+  openModal("modal-pick-song");
+  $("pick-song-search")?.focus();
+}
+if ($("pick-song-search")) {
+  $("pick-song-search").addEventListener("input", (e) => renderPickSongList(e.target.value));
+}
+if ($("pick-song-filters")) {
+  $("pick-song-filters").onclick = (e) => {
+    const btn = e.target.closest("[data-pick-filter]");
+    if (!btn) return;
+    pickModalState.filter = btn.dataset.pickFilter;
+    document.querySelectorAll("#pick-song-filters [data-pick-filter]").forEach((b) => {
+      b.classList.toggle("active", b === btn);
+    });
+    renderPickSongList();
+  };
+}
+if ($("pick-song-upload-btn")) {
+  $("pick-song-upload-btn").onclick = () => {
+    closeAllModals();
+    $("cover-file-input")?.click();
+  };
+}
+if ($("btn-pick-confirm")) {
+  $("btn-pick-confirm").onclick = () => {
+    if (pickModalState.selectedIds.length < 2) return;
+    const picked = pickModalState.selectedIds
+      .map((id) => (state.sessions || []).find((s) => s.id === id))
+      .filter(Boolean);
+    closeAllModals();
+    if (typeof applyMashupSelection === "function") {
+      applyMashupSelection(picked);
+    }
+  };
+}
+
+$("quick-cover").onclick = (e) => {
+  e.stopPropagation();
+  if (!supportsReference()) {
+    showError(`${MODEL_LABELS[activeModel()] || activeModel()} 不支持翻唱参考音频`);
+    return;
+  }
+  const menu = $("audio-add-menu");
+  if (menu) menu.hidden = !menu.hidden;
+};
+if ($("audio-add-menu")) {
+  $("audio-add-menu").onclick = (e) => {
+    const btn = e.target.closest("[data-audio-src]");
+    if (!btn) return;
+    closeAudioAddMenu();
+    const src = btn.dataset.audioSrc;
+    if (src === "library") openPickSongModal("cover");
+    else if (src === "file") $("cover-file-input").click();
+    else if (src === "score") openScoreUploadModal();
+    else if (src === "record") openRecordModal();
+  };
+}
+document.addEventListener("click", (e) => {
+  if ($("audio-add-menu") && !$("audio-add-menu").hidden && !e.target.closest("#quick-bar")) {
+    closeAudioAddMenu();
+  }
+});
 $("quick-inst").onclick = () => {
   const ta = $("lyrics");
   if (!ta.value.includes("[Instrumental]")) {
     ta.value = ta.value.trim() ? `${ta.value.trim()}\n[Instrumental]` : "[Instrumental]";
   }
   ta.focus();
+};
+
+$("cover-lock-style").onchange = (e) => {
+  state.coverLockStyle = e.target.checked;
+  if (state.coverLockStyle && state.reference?.origCaption && !$("caption").value.trim()) {
+    $("caption").value = state.reference.origCaption;
+    syncStyleChips();
+  }
+  syncCoverStyleUI();
+};
+
+$("btn-clear-keep-tags").onclick = () => {
+  const src = $("lyrics").value.trim() || state.reference?.origLyrics || "";
+  const tags = src.split(/\r?\n/).map((l) => l.trim()).filter((l) => /^\[[^\]]+\]$/.test(l));
+  $("lyrics").value = tags.length
+    ? `${tags.join("\n\n\n")}\n`
+    : "[Verse 1]\n\n\n[Chorus]\n\n\n[Verse 2]\n\n\n[Chorus]\n\n\n[Outro]\n";
+  $("lyrics").focus();
+};
+$("btn-restore-ref-lyrics").onclick = () => {
+  if (state.reference?.origLyrics) {
+    $("lyrics").value = state.reference.origLyrics;
+    $("lyrics").focus();
+  }
+};
+
+$("btn-analyze-ref-style").onclick = async () => {
+  const ref = state.reference;
+  if (!ref?.id) return;
+  const btn = $("btn-analyze-ref-style");
+  const prevText = btn.textContent;
+  btn.disabled = true;
+  btn.textContent = "AI 分析中...";
+  showError("");
+  try {
+    const res = await api("/api/studio/llm/analyze-audio", { id: ref.id });
+    if (state.reference !== ref) return;
+    ref.origCaption = res.caption || "";
+    ref.styleSummary = res.summary || res.caption?.slice(0, 60) || "";
+    ref.styleSource = "cache";
+    if (res.bpm && !ref.origBpm) ref.origBpm = res.bpm;
+    if (res.keyscale && !ref.origKeyscale) ref.origKeyscale = res.keyscale;
+    if (ref.origCaption) {
+      $("caption").value = ref.origCaption;
+      syncStyleChips();
+    }
+    syncCoverStyleUI();
+  } catch (err) {
+    showError(err.message);
+  } finally {
+    btn.disabled = false;
+    btn.textContent = prevText;
+  }
 };
 
 $("style-chips").onclick = (e) => {
@@ -189,15 +647,81 @@ $("btn-reset-form").onclick = () => {
 };
 
 // --- Reference / Cover ---
+function renderRefCardVisuals(ref) {
+  const coverEl = $("ref-cover");
+  const waveEl = $("ref-wave");
+  const editBtn = $("btn-ref-edit-melody");
+  if (!ref) {
+    if (editBtn) editBtn.disabled = true;
+    return;
+  }
+  if (coverEl) {
+    const src = ref.id ? `/api/sessions/${ref.id}/cover` : "/logo.jpg";
+    coverEl.onerror = () => { coverEl.onerror = null; coverEl.src = "/logo.jpg"; };
+    coverEl.src = src;
+  }
+  if (waveEl) {
+    const bars = makeWaveBars(ref.id || ref.title || "ref", 78);
+    waveEl.innerHTML = bars.map((v) => `<span class="ref-wave-bar" style="height:${Math.round(v * 100)}%"></span>`).join("");
+  }
+  if (editBtn) {
+    const canEdit = Boolean(!ref.direct && ref.abc);
+    editBtn.disabled = !canEdit;
+    editBtn.dataset.tooltip = ref.direct
+      ? "当前模型直传原音频，不支持旋律编辑"
+      : (ref.abc ? "编辑旋律" : "等待扒谱完成后可编辑旋律");
+  }
+}
+
 function clearReference() {
   state.reference = null;
+  state.mashupRefs = [];
+  if (typeof renderMashupChips === "function") renderMashupChips();
   $("ref-active").hidden = true;
   $("ref-shift-row").hidden = true;
   $("cover-dropzone").hidden = false;
   $("ref-shift").value = "0";
+  renderRefCardVisuals(null);
+  if (state.mode === "create") $("cover-section").hidden = true;
+  syncCoverStyleUI();
+  syncYue2CoverState();
   syncIdleProgress();
 }
 $("ref-clear").onclick = clearReference;
+
+async function hydrateReferenceMetadata(ref) {
+  if (!ref?.id) return;
+  const detail = await api(`/api/sessions/${ref.id}`).catch(() => null);
+  if (state.reference !== ref || !detail) return;
+  const opts = detail.options || {};
+  const cache = detail.studio_style_cache || {};
+  ref.origLyrics = (opts.lyrics || "").trim();
+  ref.origPlanCaption = (opts.plan_caption || "").trim();
+  ref.origLanguage = (opts.language || "").trim();
+  ref.origBpm = opts.bpm || cache.bpm || null;
+  ref.origKeyscale = (opts.keyscale || cache.keyscale || "").trim();
+  ref.origTimesig = (opts.timesignature || "").trim();
+  if ((opts.caption || "").trim()) {
+    ref.origCaption = opts.caption.trim();
+    ref.styleSource = "library";
+  } else if ((cache.caption || "").trim()) {
+    ref.origCaption = cache.caption.trim();
+    ref.styleSummary = (cache.summary || "").trim();
+    ref.styleSource = "cache";
+  } else if (ref.direct || activeModel() === "ace-step-1.5") {
+    ref.styleSource = "direct";
+  } else {
+    ref.styleSource = "external";
+  }
+  if (ref.origCaption) {
+    $("caption").value = ref.origCaption;
+    syncStyleChips();
+  }
+  if (ref.origLyrics && !$("lyrics").value.trim()) {
+    $("lyrics").value = ref.origLyrics;
+  }
+  syncCoverStyleUI();
+}
 
 function scoreReference(ref) {
   if (ref.scorePromise && ref.status === "scoring") return ref.scorePromise;
@@ -208,7 +732,7 @@ function scoreReference(ref) {
     const elapsed = Math.floor((Date.now() - startedAt) / 1000);
     const secTxt = elapsed > 0 ? ` ${elapsed}s` : "";
     $("ref-status").textContent = `SheetSage2 扒谱中...${secTxt}`;
-    if (state.mode === "cover" || state.isRunning) {
+    if (state.mode !== "inspire" || state.isRunning) {
       $("progress-wrap").hidden = false;
       setProgress("SheetSage2 正在扒谱...", null, null, secTxt.trim());
     }
@@ -229,13 +753,8 @@ function scoreReference(ref) {
         ? `已有乐谱 · ${sec}s`
         : `扒谱完成 (${scored.transcribe_seconds ?? "?"}s) · ${sec}s`;
       $("ref-shift-row").hidden = false;
-
-      if (!$("lyrics").value.trim()) {
-        const detail = await api(`/api/sessions/${ref.id}`).catch(() => null);
-        if (state.reference === ref && detail?.options?.lyrics && !$("lyrics").value.trim()) {
-          $("lyrics").value = detail.options.lyrics;
-        }
-      }
+      renderRefCardVisuals(ref);
+      syncCoverStyleUI();
       return ref.abc;
     } catch (err) {
       if (state.reference !== ref) return null;
@@ -250,15 +769,50 @@ function scoreReference(ref) {
   return ref.scorePromise;
 }
 
-async function setReference(song) {
-  setMode("cover");
-  const ref = { id: song.id, title: song.title || "未命名音频", abc: null, seconds: song.seconds || 0, status: "scoring", scorePromise: null };
+async function setReference(song, targetMode = "cover") {
+  if (!supportsReference()) {
+    showError(`${MODEL_LABELS[activeModel()] || activeModel()} 不支持翻唱参考音频`);
+    return;
+  }
+  const direct = activeModel() === "ace-step-1.5";
+  const ref = {
+    id: song.id,
+    title: song.title || "未命名音频",
+    abc: null,
+    direct,
+    seconds: song.seconds || 0,
+    status: direct ? "ready" : "scoring",
+    scorePromise: null,
+    origCaption: "",
+    origPlanCaption: "",
+    origLyrics: "",
+    origLanguage: "",
+    origBpm: null,
+    origKeyscale: "",
+    origTimesig: "",
+    styleSource: direct ? "direct" : "external",
+    styleSummary: "",
+  };
   state.reference = ref;
+  state.coverLockStyle = false;
+  setMode(targetMode);
+  $("cover-section").hidden = false;
   $("cover-dropzone").hidden = true;
   $("ref-active").hidden = false;
   $("ref-title").textContent = ref.title;
   $("ref-shift-row").hidden = true;
+  renderRefCardVisuals(ref);
   showError("");
+  syncCoverStyleUI();
+
+  hydrateReferenceMetadata(ref);
+
+  if (direct) {
+    const sec = ref.seconds ? ` · ${Math.round(ref.seconds)}s` : "";
+    $("ref-status").textContent = `源音频参考就绪${sec}`;
+    syncIdleProgress();
+    return;
+  }
 
   try {
     await scoreReference(ref);
@@ -309,16 +863,38 @@ async function uploadAudioFile(file, useAsCover = false) {
     return;
   }
 
-  setMode("cover");
-  const ref = { id: null, title: file.name, abc: null, seconds: 0, status: "uploading", scorePromise: null, readyPromise: null };
+  const targetMode = state.mode === "create" ? "create" : "cover";
+  state.coverLockStyle = false;
+  setMode(targetMode);
+  const ref = {
+    id: null,
+    title: file.name,
+    abc: null,
+    seconds: 0,
+    status: "uploading",
+    scorePromise: null,
+    readyPromise: null,
+    origCaption: "",
+    origPlanCaption: "",
+    origLyrics: "",
+    origLanguage: "",
+    origBpm: null,
+    origKeyscale: "",
+    origTimesig: "",
+    styleSource: activeModel() === "ace-step-1.5" ? "direct" : "external",
+    styleSummary: "",
+  };
   state.reference = ref;
+  $("cover-section").hidden = false;
   $("cover-dropzone").hidden = true;
   $("ref-active").hidden = false;
   $("ref-title").textContent = ref.title;
   $("ref-status").textContent = "正在上传音频...";
   $("ref-shift-row").hidden = true;
+  renderRefCardVisuals(ref);
   $("progress-wrap").hidden = false;
   setProgress("正在上传参考音频...", null, null, "");
+  syncCoverStyleUI();
   syncGenerateButton();
 
   ref.readyPromise = (async () => {
@@ -327,7 +903,7 @@ async function uploadAudioFile(file, useAsCover = false) {
         if (state.reference !== ref) return;
         const pct = Math.min(100, Math.floor((100 * loaded) / total));
         $("ref-status").textContent = `上传中 ${pct}%`;
-        if (state.mode === "cover" || state.isRunning) {
+        if (state.mode !== "inspire" || state.isRunning) {
           $("progress-wrap").hidden = false;
           setProgress("正在上传参考音频...", loaded, total);
         }
@@ -337,7 +913,19 @@ async function uploadAudioFile(file, useAsCover = false) {
       ref.title = data.song?.title || file.name;
       ref.seconds = data.song?.seconds || 0;
       $("ref-title").textContent = ref.title;
+      renderRefCardVisuals(ref);
       loadLibrary();
+      hydrateReferenceMetadata(ref);
+      if (activeModel() === "ace-step-1.5") {
+        ref.direct = true;
+        ref.status = "ready";
+        ref.styleSource = "direct";
+        const sec = ref.seconds ? ` · ${Math.round(ref.seconds)}s` : "";
+        $("ref-status").textContent = `源音频参考就绪${sec}`;
+        $("ref-shift-row").hidden = true;
+        syncCoverStyleUI();
+        return ref.id;
+      }
       return await scoreReference(ref);
     } catch (err) {
       if (state.reference === ref && ref.status === "uploading") {
@@ -358,7 +946,8 @@ async function uploadAudioFile(file, useAsCover = false) {
 }
 
 const dropzone = $("cover-dropzone");
-const composerBox = $("composer-box");
+const createPanel = document.querySelector(".create-panel");
+let draggingSong = null;
 window.addEventListener("dragover", (e) => e.preventDefault());
 window.addEventListener("drop", (e) => e.preventDefault());
 
@@ -371,30 +960,85 @@ $("cover-file-input").onchange = (e) => {
 
 function handleCoverDragOver(e) {
   e.preventDefault();
+  if (e.dataTransfer) e.dataTransfer.dropEffect = "copy";
   dropzone.classList.add("dragover");
+  createPanel?.classList.add("dragover");
 }
 function handleCoverDragLeave(e) {
-  if (!e.currentTarget.contains(e.relatedTarget)) dropzone.classList.remove("dragover");
+  if (!e.currentTarget.contains(e.relatedTarget)) {
+    dropzone.classList.remove("dragover");
+    createPanel?.classList.remove("dragover");
+  }
 }
 function handleCoverDrop(e) {
   e.preventDefault();
+  e.stopPropagation();
   dropzone.classList.remove("dragover");
+  createPanel?.classList.remove("dragover");
   const songRaw = e.dataTransfer?.getData(SONG_DRAG_TYPE);
-  if (songRaw) {
-    try {
-      setReference(JSON.parse(songRaw));
-      return;
-    } catch {}
+  const droppedSong = songRaw ? (() => { try { return JSON.parse(songRaw); } catch { return null; } })() : draggingSong;
+  draggingSong = null;
+  if (droppedSong?.id) {
+    setReference(droppedSong, state.mode === "create" ? "create" : "cover");
+    return;
   }
   const f = e.dataTransfer?.files?.[0];
   if (f) uploadAudioFile(f, true).catch((err) => showError(err.message));
 }
 
-for (const target of [dropzone, composerBox]) {
-  target.addEventListener("dragover", handleCoverDragOver);
-  target.addEventListener("dragleave", handleCoverDragLeave);
-  target.addEventListener("drop", handleCoverDrop);
+if (createPanel) {
+  createPanel.addEventListener("dragover", handleCoverDragOver);
+  createPanel.addEventListener("dragleave", handleCoverDragLeave);
+  createPanel.addEventListener("drop", handleCoverDrop);
 }
+
+// Pointer-based drag for library songs (works reliably in Tauri WebView2 & all browsers)
+const songDrag = { song: null, startX: 0, startY: 0, active: false, ghost: null, suppressClickUntil: 0 };
+function isPointInPanel(x, y) {
+  if (!createPanel) return false;
+  const r = createPanel.getBoundingClientRect();
+  return x >= r.left && x <= r.right && y >= r.top && y <= r.bottom;
+}
+function endSongPointerDrag(dropX, dropY, shouldDrop) {
+  if (songDrag.ghost) { songDrag.ghost.remove(); songDrag.ghost = null; }
+  dropzone.classList.remove("dragover");
+  createPanel?.classList.remove("dragover");
+  document.body.classList.remove("is-dragging-song");
+  const { song, active } = songDrag;
+  songDrag.song = null;
+  songDrag.active = false;
+  if (active) {
+    songDrag.suppressClickUntil = Date.now() + 250;
+    if (shouldDrop && song && isPointInPanel(dropX, dropY)) {
+      setReference(song, state.mode === "create" ? "create" : "cover");
+    }
+  }
+}
+window.addEventListener("pointermove", (e) => {
+  if (!songDrag.song) return;
+  if (!songDrag.active) {
+    if (Math.hypot(e.clientX - songDrag.startX, e.clientY - songDrag.startY) < 8) return;
+    songDrag.active = true;
+    document.body.classList.add("is-dragging-song");
+    const ghost = document.createElement("div");
+    ghost.className = "song-drag-ghost";
+    ghost.textContent = `拖入翻唱：${songDrag.song.title || "未命名作品"}`;
+    document.body.appendChild(ghost);
+    songDrag.ghost = ghost;
+  }
+  if (songDrag.ghost) {
+    songDrag.ghost.style.transform = `translate(${e.clientX + 14}px, ${e.clientY + 14}px)`;
+  }
+  const over = isPointInPanel(e.clientX, e.clientY);
+  dropzone.classList.toggle("dragover", over);
+  createPanel?.classList.toggle("dragover", over);
+});
+window.addEventListener("pointerup", (e) => {
+  if (songDrag.song) endSongPointerDrag(e.clientX, e.clientY, true);
+});
+window.addEventListener("pointercancel", () => {
+  if (songDrag.song) endSongPointerDrag(0, 0, false);
+});
 
 $("btn-lib-upload").onclick = () => $("lib-upload-input").click();
 $("lib-upload-input").onchange = (e) => {
@@ -598,16 +1242,22 @@ function renderLibrary() {
     const src = s.source || "generated";
     const row = document.createElement("div");
     row.className = `song-item${s.id === state.activeId ? " active" : ""}${s.id === state.playingId ? " playing" : ""}`;
-    row.draggable = true;
-    row.ondragstart = (e) => {
-      e.dataTransfer.effectAllowed = "copy";
-      e.dataTransfer.setData(SONG_DRAG_TYPE, JSON.stringify({ id: s.id, title: s.title, seconds: s.seconds }));
+    row.onpointerdown = (e) => {
+      if (e.button !== 0 || e.target.closest("button, a, input, select, .play-overlay")) return;
+      songDrag.song = { id: s.id, title: s.title, seconds: s.seconds };
+      songDrag.startX = e.clientX;
+      songDrag.startY = e.clientY;
+      songDrag.active = false;
     };
-    row.onclick = () => openDetail(s.id, false);
+    row.onclick = () => {
+      if (Date.now() < songDrag.suppressClickUntil) return;
+      openDetail(s.id, false);
+    };
 
     const coverWrap = document.createElement("div");
     coverWrap.className = "cover-wrap";
     const img = document.createElement("img");
+    img.draggable = false;
     img.src = s.cover || "/logo.jpg";
     img.onerror = () => { img.src = "/logo.jpg"; };
     const dur = document.createElement("span");
@@ -807,7 +1457,9 @@ $("song-ctx-menu")?.addEventListener("click", async (e) => {
     await openDetail(song.id, false);
     $("btn-score-open").click();
   } else if (action === "cover") {
-    setReference({ id: song.id, title: song.title, seconds: song.seconds });
+    setReference({ id: song.id, title: song.title, seconds: song.seconds }, "cover");
+  } else if (action === "custom-cover") {
+    setReference({ id: song.id, title: song.title, seconds: song.seconds }, "create");
   } else if (action === "reuse") {
     await openDetail(song.id, false);
     $("btn-reuse-inputs").click();
@@ -844,6 +1496,7 @@ async function openDetail(id, autoplay = false) {
   try {
     const detail = await api(`/api/sessions/${id}`);
     state.activeDetail = detail;
+    syncRetakeVisibility();
     const song = detail.song || {};
     const opts = detail.options || {};
     $("detail-panel").classList.add("open");
@@ -1011,7 +1664,10 @@ async function openDetail(id, autoplay = false) {
         playSession(id, song.title, cap || src);
       }
     };
-    $("detail-cover-btn").onclick = () => setReference({ id, title: song.title, seconds: song.seconds });
+    $("detail-cover-btn").onclick = () => setReference({ id, title: song.title, seconds: song.seconds }, "cover");
+    if ($("detail-custom-cover-btn")) {
+      $("detail-custom-cover-btn").onclick = () => setReference({ id, title: song.title, seconds: song.seconds }, "create");
+    }
     $("btn-detail-stems").onclick = () => {
       $("detail-create-menu")?.classList.remove("open");
       openStemsModal(song);
@@ -1676,60 +2332,170 @@ $("btn-sampling-reset").onclick = () => {
   document.querySelectorAll("[data-samp]").forEach((el) => { el.value = ""; });
 };
 
-$("btn-generate").onclick = async () => {
-  showError("");
+function buildGeneratePayload(info, mode, ref, override = null) {
+  const model = activeModel(info);
+  const whole = isWholeSongModel(model);
+  const isYue2 = model === "yue2";
+  const isStep10 = model === "ace-step-1.0";
+  const hideTheory = isYue2 || isStep10 || model === "audiocpp";
   const outMode = document.querySelector('input[name="output_mode"]:checked')?.value || "both";
+  const useRef = mode !== "inspire" && Boolean(ref);
+  const lockCover = useRef && state.coverLockStyle;
+
+  let captionVal = override?.caption ?? $("caption").value;
+  if (useRef && !captionVal.trim()) {
+    if (ref.origCaption) captionVal = ref.origCaption;
+    else if (ref.direct || model === "ace-step-1.5") {
+      captionVal = "Preserve the original arrangement, instrumentation, mood, and vocal style of the reference song.";
+    }
+  }
+  const lyricsVal = override?.lyrics ?? $("lyrics").value;
+
   const payload = {
-    caption: $("caption").value,
-    lyrics: $("lyrics").value,
-    streaming: $("streaming").checked,
-    abc: outMode !== "audio",
-    music: outMode !== "score",
+    caption: captionVal,
+    lyrics: lyricsVal,
+    streaming: supportsStreaming(info) && $("streaming").checked,
+    abc: whole ? false : outMode !== "audio",
+    music: whole ? true : outMode !== "score",
     workspace: state.workspace || "default",
     batch: Math.max(1, Math.min(8, Number($("batch").value) || 1)),
-    concurrency: Math.max(1, Math.min(4, Number($("concurrency").value) || 1)),
-    sampler: $("sampler").value || "midpoint",
-    steps: Number($("steps").value) || 16,
-    cfg_scale: Number($("cfg_scale").value) || 1,
-    redo: Number($("redo").value) || 16,
-    score_batch: Number($("score_batch").value) || 4,
   };
-  if ($("language").value) payload.language = $("language").value;
+
+  const langVal = override?.language ?? ($("language").value || (lockCover ? ref.origLanguage : ""));
+  if (langVal) payload.language = langVal;
   if ($("duration").value) payload.duration = Number($("duration").value);
   if ($("max_duration").value) payload.max_duration = Number($("max_duration").value);
-  if ($("bpm").value) payload.bpm = Number($("bpm").value);
-  if ($("keyscale").value.trim()) payload.keyscale = $("keyscale").value.trim();
-  if ($("timesignature").value.trim()) payload.timesignature = $("timesignature").value.trim();
   const seedVal = Number($("seed").value);
   if ($("seed").value !== "" && Number.isFinite(seedVal) && seedVal >= 0) payload.seed = seedVal;
-  if ($("plan_caption").value.trim()) payload.plan_caption = $("plan_caption").value.trim();
-  if ($("plan_caption_prompt").checked) payload.plan_caption_prompt = true;
 
-  const samp = {};
-  document.querySelectorAll("[data-samp]").forEach((el) => {
-    if (el.value === "") return;
-    const [stage, key] = el.dataset.samp.split(".");
-    samp[stage] ??= {};
-    samp[stage][key] = Number(el.value);
-  });
-  if (Object.keys(samp).length) payload.sampling = samp;
+  if (!hideTheory) {
+    const bpmVal = override?.bpm ?? ($("bpm").value ? Number($("bpm").value) : (lockCover && ref.origBpm ? Number(ref.origBpm) : null));
+    const keyVal = override?.keyscale ?? ($("keyscale").value.trim() || (lockCover ? ref.origKeyscale : ""));
+    const tsVal = $("timesignature").value.trim() || (lockCover ? ref.origTimesig : "");
+    if (bpmVal) payload.bpm = bpmVal;
+    if (keyVal) payload.keyscale = keyVal;
+    if (tsVal) payload.timesignature = tsVal;
+  }
 
+  if (isYue2) {
+    let cot = document.querySelector('input[name="yue2_cot"]:checked')?.value || "full";
+    if (useRef && cot === "off") cot = "melody";
+    payload.yue2_cot = cot;
+  }
+
+  if (!whole) {
+    payload.concurrency = Math.max(1, Math.min(4, Number($("concurrency").value) || 1));
+    payload.sampler = $("sampler").value || "midpoint";
+    payload.steps = Number($("steps").value) || 16;
+    payload.cfg_scale = Number($("cfg_scale").value) || 1;
+    payload.redo = Number($("redo").value) || 16;
+    payload.score_batch = Number($("score_batch").value) || 4;
+    const planCap = $("plan_caption").value.trim() || (lockCover ? ref.origPlanCaption : "");
+    if (planCap) payload.plan_caption = planCap;
+    if ($("plan_caption_prompt").checked) payload.plan_caption_prompt = true;
+
+    const samp = {};
+    document.querySelectorAll("[data-samp]").forEach((el) => {
+      if (el.value === "") return;
+      const [stage, key] = el.dataset.samp.split(".");
+      samp[stage] ??= {};
+      samp[stage][key] = Number(el.value);
+    });
+    if (Object.keys(samp).length) payload.sampling = samp;
+  }
+
+  if (useRef) {
+    if (ref.direct || model === "ace-step-1.5") {
+      payload.reference_id = ref.id;
+      payload.abc = false;
+      payload.music = true;
+    } else if (ref.abc) {
+      payload.score = ref.abc;
+      payload.abc = true;
+      payload.music = true;
+      const shift = $("ref-shift").value;
+      const amt = Number(shift.slice(1)) || 0;
+      if (shift[0] === "o" && amt) payload.score_octaves = amt;
+      if (shift[0] === "s" && amt) payload.score_semitones = amt;
+      if (!payload.duration && ref.seconds) {
+        payload.duration = isYue2
+          ? Math.min(360, Math.max(1, Math.ceil(ref.seconds)))
+          : Math.round(ref.seconds * 100) / 100;
+      }
+    }
+  }
+  return payload;
+}
+
+$("btn-generate").onclick = async () => {
+  showError("");
+  const model = activeModel();
   const genToken = ++state.pendingGenToken;
-  setRunningUI(true);
+  let inspireOverride = null;
 
-  if (state.mode === "cover") {
+  if (state.mode === "inspire") {
+    const idea = ($("inspire-prompt").value || "").trim();
+    if (!idea) {
+      showError("请先描述你想创作的音乐灵感（或按 Tab 采纳示例）");
+      $("inspire-prompt").focus();
+      return;
+    }
+    const hasLlm = Boolean(state.llmConfig?.activeProfileId);
+    if (!hasLlm && !state.inspireInst) {
+      showError("未配置 AI 写词模型：请点输入框右下角「未配置 AI 写词」添加本地 Ollama / API，或点左下角钢琴图标直接生成纯音乐");
+      return;
+    }
+    setRunningUI(true);
+    if (hasLlm) {
+      try {
+        let expanded = state.inspireExpanded?.text === idea ? state.inspireExpanded.data : null;
+        if (!expanded) {
+          setProgress("AI 正在构思歌词与风格...", null, null, "");
+          expanded = await api("/api/studio/llm/inspire", {
+            prompt: idea,
+            instrumental: state.inspireInst,
+          });
+        }
+        if (genToken !== state.pendingGenToken || !state.isRunning) return;
+        inspireOverride = expanded;
+        $("caption").value = expanded.caption || idea;
+        $("lyrics").value = expanded.lyrics || (state.inspireInst ? "[Instrumental]" : "");
+        syncStyleChips();
+      } catch (err) {
+        if (genToken === state.pendingGenToken) {
+          setRunningUI(false);
+          showError(err.message);
+        }
+        return;
+      }
+    } else {
+      inspireOverride = { caption: idea, lyrics: "[Instrumental]" };
+    }
+  } else {
+    setRunningUI(true);
+  }
+
+  const needsRef = state.mode === "cover" || (state.mode === "create" && Boolean(state.reference));
+  if (needsRef) {
+    if (!supportsReference(model)) {
+      setRunningUI(false);
+      showError(`${MODEL_LABELS[model] || model} 不支持翻唱参考音频`);
+      return;
+    }
     const ref = state.reference;
     if (!ref) {
       setRunningUI(false);
-      showError("请先上传参考音频或从作品库拖入/点击“翻唱”");
+      showError("请先上传参考音频或从作品库拖入/点击「原风翻唱」");
       return;
     }
+    const direct = Boolean(ref.direct || model === "ace-step-1.5");
     try {
-      if (!ref.abc) {
-        if (ref.status === "uploading" && ref.readyPromise) {
-          setProgress("正在上传参考音频...", null, null, "");
-          await ref.readyPromise;
-        } else if (ref.status === "scoring" && ref.scorePromise) {
+      if (ref.status === "uploading" && ref.readyPromise) {
+        setProgress("正在上传参考音频...", null, null, "");
+        await ref.readyPromise;
+      }
+      if (!direct && !ref.abc) {
+        if (ref.status === "scoring" && ref.scorePromise) {
           setProgress("SheetSage2 正在扒谱...", null, null, "");
           await ref.scorePromise;
         } else if (ref.id) {
@@ -1743,23 +2509,17 @@ $("btn-generate").onclick = async () => {
       }
       return;
     }
-    if (genToken !== state.pendingGenToken || !state.isRunning || state.reference !== ref || !ref.abc) {
+    const refReady = direct ? Boolean(ref.id) : Boolean(ref.abc);
+    if (genToken !== state.pendingGenToken || !state.isRunning || state.reference !== ref || !refReady) {
       if (genToken === state.pendingGenToken && state.isRunning) {
         setRunningUI(false);
-        if (!ref.abc) showError("扒谱未完成，请重新选择参考音频");
+        if (!refReady) showError(direct ? "参考音频尚未上传完成" : "扒谱未完成，请重新选择参考音频");
       }
       return;
     }
-    payload.score = ref.abc;
-    const shift = $("ref-shift").value;
-    const amt = Number(shift.slice(1)) || 0;
-    if (shift[0] === "o" && amt) payload.score_octaves = amt;
-    if (shift[0] === "s" && amt) payload.score_semitones = amt;
-    if (!payload.duration && ref.seconds) {
-      payload.duration = Math.round(ref.seconds * 100) / 100;
-    }
   }
 
+  const payload = buildGeneratePayload(state.modelInfo, state.mode, needsRef ? state.reference : null, inspireOverride);
   try {
     setProgress("正在提交任务...", null, null, "");
     const version = await api("/api/sessions", payload);
@@ -1825,6 +2585,11 @@ function openModal(id) { $(id)?.classList.add("open"); }
 function closeAllModals() {
   document.querySelectorAll(".modal-backdrop.open").forEach((m) => m.classList.remove("open"));
   if (typeof stemsAudio !== "undefined" && stemsAudio) stemsAudio.pause();
+  if (typeof refMelodyEditor !== "undefined" && refMelodyEditor) refMelodyEditor.stop();
+  if (typeof scoreMelodyEditor !== "undefined" && scoreMelodyEditor) scoreMelodyEditor.stop();
+  if (typeof stopPickPreview === "function") stopPickPreview();
+  if (typeof stopRecorderStream === "function") stopRecorderStream();
+  if (typeof stopKbRecorder === "function") stopKbRecorder();
 }
 document.querySelectorAll(".modal-close").forEach((b) => { b.onclick = closeAllModals; });
 document.querySelectorAll(".modal-backdrop").forEach((m) => {
@@ -2185,20 +2950,8 @@ for (const fid of ["prompt-search", "prompt-collection", "prompt-language", "pro
   $(fid).onchange = renderPromptList;
 }
 
-$("btn-random-prompt").onclick = async () => {
-  await ensurePromptsLoaded();
-  const pool = getFilteredPrompts();
-  const fallback = state.promptExamples.length ? state.promptExamples : state.promptMine;
-  const list = pool.length ? pool : fallback;
-  if (!list.length) return;
-  const pick = list[Math.floor(Math.random() * list.length)];
-  $("caption").value = pick.caption || "";
-  $("lyrics").value = pick.lyrics || "";
-  syncStyleChips();
-};
-
 $("btn-prompt-save").onclick = async () => {
-  const cap = $("caption").value.trim();
+  const cap = $("caption").value.trim() || (state.mode === "inspire" ? ($("inspire-prompt").value || "").trim() : "");
   if (!cap && !$("lyrics").value.trim()) return;
   const name = await showDialog({ title: "保存提示词", message: "为当前提示词起个名字：", inputDefault: cap.slice(0, 24) || "我的提示词" });
   if (!name) return;
@@ -2244,6 +2997,7 @@ $("inputs-file").onchange = async (e) => {
 };
 
 $("btn-plan-preview").onclick = async () => {
+  if (isWholeSongModel() || (state.mode === "cover" && state.reference)) return;
   showError("");
   try {
     setRunningUI(true);
@@ -2266,48 +3020,41 @@ $("btn-plan-preview").onclick = async () => {
   }
 };
 
-// --- Rail: Wake, Model Switch, LoRA, Settings ---
+// --- Rail: Status Popover, Wake, LoRA, Unified Settings ---
+function setStatusPopoverOpen(open) {
+  const pop = $("status-popover");
+  const btn = $("btn-status-pill");
+  if (open) {
+    const r = btn.getBoundingClientRect();
+    pop.style.left = `${Math.max(12, r.left)}px`;
+    pop.style.bottom = `${window.innerHeight - r.top + 8}px`;
+  }
+  pop.classList.toggle("open", open);
+  btn.setAttribute("aria-expanded", String(open));
+}
+$("btn-status-pill").onclick = (e) => {
+  e.stopPropagation();
+  setStatusPopoverOpen(!$("status-popover").classList.contains("open"));
+};
+document.addEventListener("click", (e) => {
+  const pop = $("status-popover");
+  if (pop.classList.contains("open") && !pop.contains(e.target) && !$("btn-status-pill").contains(e.target)) {
+    setStatusPopoverOpen(false);
+  }
+});
+document.addEventListener("keydown", (e) => {
+  if (e.key === "Escape" && $("status-popover").classList.contains("open")) {
+    setStatusPopoverOpen(false);
+  }
+});
+
 $("btn-wake-model").onclick = async () => {
   try {
     await api("/api/model/wake", {});
     refreshStatus();
   } catch (err) { showError(err.message); }
 };
-$("btn-model-wake2").onclick = () => $("btn-wake-model").click();
-
-$("btn-model-open").onclick = async () => {
-  openModal("modal-model");
-  $("model-modal-status").textContent = "";
-  try {
-    const [info, installed] = await Promise.all([api("/api/info"), api("/api/models/installed")]);
-    if (info.flash_precision) {
-      $("weight-bits").value = String(parseInt(info.flash_precision, 10) || 8);
-    }
-    const list = $("installed-models-list");
-    list.replaceChildren();
-    const entries = [
-      ["ACE Music V1 Flash", installed.flash],
-      ["YuE 2", installed.yue2],
-      ["ACE-Step 1.0", installed.step10],
-      ...(installed.step15 || []).map((x) => [`ACE-Step 1.5 (${x})`, true]),
-    ];
-    for (const [name, ok] of entries) {
-      const row = document.createElement("div");
-      row.className = "installed-row";
-      row.innerHTML = `<span>${name}</span><span class="muted">${ok ? "已安装" : "未安装"}</span>`;
-      list.append(row);
-    }
-  } catch (err) { $("model-modal-status").textContent = err.message; }
-};
-
-$("btn-model-init").onclick = async () => {
-  try {
-    $("model-modal-status").textContent = "正在初始化模型...";
-    await api("/api/model/initialize", { weight_bits: Number($("weight-bits").value) });
-    $("model-modal-status").textContent = "初始化指令已发送";
-    refreshStatus();
-  } catch (err) { $("model-modal-status").textContent = err.message; }
-};
+$("btn-runtime-wake").onclick = () => $("btn-wake-model").click();
 
 $("btn-lora-open").onclick = async () => {
   openModal("modal-lora");
@@ -2338,74 +3085,283 @@ async function applyLora(unload) {
 $("btn-lora-apply").onclick = () => applyLora(false);
 $("btn-lora-remove").onclick = () => applyLora(true);
 
+const LAUNCH_SWITCH_LABELS = {
+  low_vram: "低显存模式",
+  split_vocab: "词表拆分",
+  decoder_half: "半精度解码器",
+};
+let launchPlanCache = null;
+
+function pickPrimaryGpu(gpus = []) {
+  return gpus.find((g) => ["nvidia", "apple", "amd", "musa"].includes(g.vendor)) || gpus[0] || null;
+}
+function selectedSettingsModel() {
+  return document.querySelector('input[name="cfg-model"]:checked')?.value || "flash";
+}
+function selectedLaunchMode() {
+  return document.querySelector('input[name="cfg-launch-mode"]:checked')?.value || "auto";
+}
+function fillManualFields(choices) {
+  $("cfg-precision").value = choices.precision ?? "";
+  $("cfg-staged").value = String(Boolean(choices.staged));
+  $("cfg-low-vram").checked = Boolean(choices.low_vram);
+  $("cfg-split-vocab").checked = Boolean(choices.split_vocab);
+  $("cfg-decoder-half").checked = Boolean(choices.decoder_half);
+  $("cfg-audio-vram").value = choices.audio_vram_gib ?? "";
+  $("cfg-gpu-util").value = choices.gpu_memory_utilization ?? "";
+  $("cfg-kv-mib").value = choices.kv_cache_memory_bytes ? String(choices.kv_cache_memory_bytes / (1024 * 1024)) : "";
+  $("cfg-audio-vram").disabled = !$("cfg-low-vram").checked;
+}
+function syncLaunchModeUI() {
+  const isManual = selectedLaunchMode() === "manual";
+  if (!isManual && launchPlanCache?.recommended) {
+    fillManualFields({
+      ...launchPlanCache.recommended,
+      precision: "",
+      gpu_memory_utilization: null,
+      kv_cache_memory_bytes: null,
+    });
+  }
+  $("cfg-manual-fieldset").disabled = !isManual;
+  if (isManual) $("cfg-audio-vram").disabled = !$("cfg-low-vram").checked;
+}
+function syncModelSectionUI() {
+  const model = selectedSettingsModel();
+  $("cfg-step15-box").hidden = model !== "ace-step-1.5";
+  $("cfg-flash-box").hidden = model !== "flash";
+}
+
+function renderRuntimeSummary(info, launch) {
+  const gpu = pickPrimaryGpu(launch?.hardware?.gpus);
+  const appliedPrec = (launch?.applied?.precision || info?.flash_precision || "").toUpperCase();
+  const modelName = MODEL_LABELS[info?.model || launch?.model || "flash"] || info?.model || "V1 Flash";
+  $("runtime-summary").textContent = [gpu?.name, appliedPrec || modelName].filter(Boolean).join(" · ") || "—";
+  $("runtime-info").textContent = [
+    `状态: ${info?.readiness || "—"}`,
+    `模型: ${modelName}${info?.flash_precision ? ` (${info.flash_precision})` : ""}`,
+    info?.loop_depth ? `循环: ×${info.loop_depth}` : null,
+    `设备: ${info?.audio_device || "—"}`,
+    info?.lora?.name ? `LoRA: ${info.lora.name} × ${info.lora.scale}` : null,
+  ].filter(Boolean).join(" · ");
+}
+
 async function refreshRuntimeInfo() {
   try {
     const info = await api("/api/info");
-    $("runtime-info").textContent = [
-      `状态: ${info.readiness || "—"}`,
-      `模型: ${info.model || "flash"} (${info.flash_precision || "—"})`,
-      `设备: ${info.audio_device || "—"}`,
-      info.lora?.name ? `LoRA: ${info.lora.name} × ${info.lora.scale}` : null,
-    ].filter(Boolean).join(" · ");
+    renderRuntimeSummary(info, launchPlanCache);
   } catch (err) {
     $("runtime-info").textContent = err.message;
   }
 }
 $("btn-runtime-refresh").onclick = refreshRuntimeInfo;
 
-$("btn-settings-open").onclick = async () => {
+function renderInstalledBadges(installed) {
+  const map = {
+    flash: Boolean(installed?.flash),
+    yue2: Boolean(installed?.yue2),
+    "ace-step-1.5": Array.isArray(installed?.step15) && installed.step15.length > 0,
+    "ace-step-1.0": Boolean(installed?.step10),
+  };
+  for (const el of document.querySelectorAll("[data-installed-badge]")) {
+    const ok = map[el.dataset.installedBadge];
+    el.textContent = ok ? "已安装" : "未安装";
+    el.classList.toggle("ok", ok);
+  }
+}
+
+function buildLaunchPayload() {
+  if (!launchPlanCache) return undefined;
+  const depthEl = $("cfg-loop-depth");
+  const loop_depth = depthEl.disabled ? launchPlanCache.saved?.loop_depth : Number(depthEl.value);
+  const shared = { ...(loop_depth ? { loop_depth } : {}) };
+  const modelLocked = launchPlanCache.model_source === "cli";
+  const model = selectedSettingsModel();
+
+  if (!modelLocked && model) {
+    shared.model = model;
+    if (model === "yue2" || model === "ace-step-1.0") {
+      return { mode: "auto", ...(launchPlanCache.saved || {}), ...shared };
+    }
+    if (model === "ace-step-1.5") {
+      const size = $("cfg-step-size").value;
+      const variant = $("cfg-step-variant").value;
+      return {
+        mode: "auto",
+        ...(launchPlanCache.saved || {}),
+        ...shared,
+        step_lm: $("cfg-step-lm").value,
+        step_vae: $("cfg-step-vae").value,
+        step_dit: (size === "4B" ? "xl-" : "") + variant,
+      };
+    }
+  }
+
+  if (!launchPlanCache.recommended) {
+    return { ...(launchPlanCache.saved || {}), mode: launchPlanCache.mode || "auto", ...shared };
+  }
+  const chosen = selectedLaunchMode();
+  if (chosen !== "manual") return { mode: chosen, ...shared };
+
+  const manual = { mode: "manual", ...shared, staged: $("cfg-staged").value === "true" };
+  for (const key of ["with_drafter", "compile_audio"]) {
+    if (typeof launchPlanCache.saved?.[key] === "boolean") manual[key] = launchPlanCache.saved[key];
+  }
+  if (launchPlanCache.recommended.runtime === "mlx") return manual;
+
+  const precision = $("cfg-precision").value;
+  const budget = Number($("cfg-audio-vram").value);
+  const share = Number($("cfg-gpu-util").value);
+  const cache = Number($("cfg-kv-mib").value);
+  return {
+    ...manual,
+    ...(precision ? { precision } : {}),
+    low_vram: $("cfg-low-vram").checked,
+    split_vocab: $("cfg-split-vocab").checked,
+    decoder_half: $("cfg-decoder-half").checked,
+    ...($("cfg-low-vram").checked && budget > 0 ? { audio_vram_gib: budget } : {}),
+    ...(share > 0 ? { gpu_memory_utilization: share } : {}),
+    ...(cache > 0 ? { kv_cache_memory_bytes: Math.round(cache * 1024 * 1024) } : {}),
+  };
+}
+
+function waitForServiceRestart() {
+  const timer = setInterval(async () => {
+    try {
+      const res = await fetch("/api/settings");
+      if (!res.ok) return;
+      const data = await res.json();
+      if (!data?.models) return;
+      clearInterval(timer);
+      window.location.reload();
+    } catch { /* service restarting */ }
+  }, 1500);
+}
+
+async function openSettingsModal(expandLlm = false) {
   openModal("modal-settings");
   $("settings-status").textContent = "";
-  refreshRuntimeInfo();
+  $("btn-settings-save").disabled = false;
+  if ($("llm-settings-details")) $("llm-settings-details").open = Boolean(expandLlm);
+  loadLlmConfig();
   try {
-    const [cfg, launch] = await Promise.all([api("/api/settings"), api("/api/launch")]);
+    const [cfg, launch, info, installed] = await Promise.all([
+      api("/api/settings"),
+      api("/api/launch"),
+      api("/api/info").catch(() => null),
+      api("/api/models/installed").catch(() => null),
+    ]);
+    launchPlanCache = launch;
+    renderRuntimeSummary(info, launch);
+    renderInstalledBadges(installed);
+
     $("cfg-models-dir").value = cfg.models || "";
     $("cfg-audio-dir").value = cfg.audio || "";
-    const saved = launch.saved || {};
-    $("cfg-precision").value = saved.precision ? String(saved.precision) : "";
-    $("cfg-staged").value = saved.staged === undefined ? "" : String(saved.staged);
-    $("cfg-low-vram").checked = Boolean(saved.low_vram);
-    $("cfg-audio-vram").value = saved.audio_vram_gib ?? "";
-    $("cfg-audio-vram").disabled = !$("cfg-low-vram").checked;
-    $("cfg-split-vocab").checked = Boolean(saved.split_vocab);
-    $("cfg-decoder-half").checked = Boolean(saved.decoder_half);
-    $("cfg-gpu-util").value = saved.gpu_memory_utilization ?? "";
-    $("cfg-kv-mib").value = saved.kv_cache_memory_bytes ? Math.round(saved.kv_cache_memory_bytes / (1024 * 1024)) : "";
-  } catch (err) { $("settings-status").textContent = err.message; }
-};
+
+    const curModel = launch.model || "flash";
+    const modelLocked = launch.model_source === "cli";
+    for (const radio of document.querySelectorAll('input[name="cfg-model"]')) {
+      radio.checked = radio.value === curModel;
+      radio.disabled = modelLocked;
+    }
+    const dit = launch.step_dit || launch.saved?.step_dit || "xl-sft";
+    $("cfg-step-lm").value = launch.step_lm || launch.saved?.step_lm || "4B";
+    $("cfg-step-vae").value = launch.step_vae || launch.saved?.step_vae || "official";
+    $("cfg-step-size").value = dit.startsWith("xl-") ? "4B" : "2B";
+    $("cfg-step-variant").value = dit.endsWith("turbo") ? "turbo" : "sft";
+    for (const el of $("cfg-step15-box").querySelectorAll("select")) el.disabled = modelLocked;
+    $("cfg-model-hint").textContent = modelLocked
+      ? "当前以命令行参数固定了模型，需修改启动参数后切换。"
+      : "Flash：综合首选，风格均衡、指令遵循强。YuE2：中文流行首选。";
+
+    $("cfg-loop-depth").value = String(launch.loop_depth ?? 2);
+    $("cfg-loop-depth").disabled = ["cli", "env"].includes(launch.loop_depth_source);
+
+    const plan = launch.recommended;
+    const gpu = pickPrimaryGpu(launch.hardware?.gpus);
+    $("cfg-gpu-line").textContent = gpu?.total_bytes
+      ? `${gpu.name} · ${(gpu.total_bytes / 1024 ** 3).toFixed(1)} GiB`
+      : (gpu?.name || "");
+
+    const hasRec = Boolean(plan);
+    $("cfg-launch-modes").hidden = !hasRec;
+    $("cfg-manual-fieldset").hidden = !hasRec;
+
+    if (plan) {
+      const mlx = plan.runtime === "mlx";
+      const recParts = [
+        ...(mlx ? [] : [String(plan.precision || "").toUpperCase()]),
+        plan.staged ? "分阶段" : "流式",
+        ...Object.entries(LAUNCH_SWITCH_LABELS).filter(([k]) => plan[k]).map(([, label]) => label),
+      ].filter(Boolean);
+      $("cfg-recommended-summary").textContent = recParts.join(" · ");
+      $("cfg-precision").options[0].textContent = plan.precision
+        ? `推荐 (${String(plan.precision).toUpperCase()})`
+        : "推荐";
+      $("cfg-gpu-util").placeholder = plan.gpu_memory_utilization ? String(plan.gpu_memory_utilization) : "推荐";
+      $("cfg-kv-mib").placeholder = plan.kv_cache_memory_bytes ? String(plan.kv_cache_memory_bytes / (1024 * 1024)) : "推荐";
+
+      $("cfg-precision-wrap").hidden = mlx;
+      $("cfg-low-vram-wrap").hidden = mlx;
+      $("cfg-audio-vram-row").hidden = mlx;
+      $("cfg-vllm-row").hidden = mlx;
+
+      const mode = launch.mode === "manual" ? "manual" : "auto";
+      document.querySelector(`input[name="cfg-launch-mode"][value="${mode}"]`).checked = true;
+      const saved = launch.saved || {};
+      fillManualFields(mode === "manual"
+        ? {
+            ...plan,
+            ...saved,
+            precision: saved.precision ?? "",
+            gpu_memory_utilization: saved.gpu_memory_utilization ?? "",
+            kv_cache_memory_bytes: saved.kv_cache_memory_bytes ?? null,
+          }
+        : { ...plan, precision: "", gpu_memory_utilization: null, kv_cache_memory_bytes: null });
+      syncLaunchModeUI();
+    }
+    syncModelSectionUI();
+  } catch (err) {
+    $("settings-status").textContent = err.message;
+  }
+}
+
+$("btn-settings-open").onclick = openSettingsModal;
+$("model-pill").onclick = openSettingsModal;
+for (const radio of document.querySelectorAll('input[name="cfg-model"]')) {
+  radio.onchange = syncModelSectionUI;
+}
+for (const radio of document.querySelectorAll('input[name="cfg-launch-mode"]')) {
+  radio.onchange = syncLaunchModeUI;
+}
 $("cfg-low-vram").onchange = () => {
   $("cfg-audio-vram").disabled = !$("cfg-low-vram").checked;
 };
-$("btn-settings-save").onclick = async () => {
-  try {
-    const launch = await api("/api/launch").catch(() => ({ saved: {} }));
-    const nextLaunch = {
-      mode: "auto",
-      ...(launch.saved || {}),
-      low_vram: $("cfg-low-vram").checked,
-      split_vocab: $("cfg-split-vocab").checked,
-      decoder_half: $("cfg-decoder-half").checked,
-    };
-    if ($("cfg-precision").value) nextLaunch.precision = $("cfg-precision").value;
-    else delete nextLaunch.precision;
-    if ($("cfg-staged").value !== "") nextLaunch.staged = $("cfg-staged").value === "true";
-    else delete nextLaunch.staged;
-    const vram = Number($("cfg-audio-vram").value);
-    if ($("cfg-low-vram").checked && vram > 0) nextLaunch.audio_vram_gib = vram;
-    else delete nextLaunch.audio_vram_gib;
-    if ($("cfg-gpu-util").value) nextLaunch.gpu_memory_utilization = Number($("cfg-gpu-util").value);
-    else delete nextLaunch.gpu_memory_utilization;
-    if ($("cfg-kv-mib").value) nextLaunch.kv_cache_memory_bytes = Math.round(Number($("cfg-kv-mib").value) * 1024 * 1024);
-    else delete nextLaunch.kv_cache_memory_bytes;
 
+$("btn-settings-save").onclick = async () => {
+  if (selectedSettingsModel() === "flash" && selectedLaunchMode() === "manual" && !$("cfg-vllm-row").hidden) {
+    for (const el of [$("cfg-gpu-util"), $("cfg-kv-mib")]) {
+      if (!el.reportValidity()) return;
+    }
+  }
+  const launch = buildLaunchPayload();
+  if (launch) {
+    delete launch.lora;
+    delete launch.lora_scale;
+  }
+  try {
     await api("/api/settings", {
       models: $("cfg-models-dir").value.trim(),
       audio: $("cfg-audio-dir").value.trim(),
-      launch: nextLaunch,
+      launch,
     });
-    $("settings-status").textContent = "配置已保存";
-  } catch (err) { $("settings-status").textContent = err.message; }
+    $("btn-settings-save").disabled = true;
+    $("settings-status").textContent = "配置已保存，正在重启服务，恢复后将自动刷新页面...";
+    waitForServiceRestart();
+  } catch (err) {
+    $("settings-status").textContent = err.message;
+  }
 };
+
 $("btn-stop-service").onclick = async () => {
   const ok = await showDialog({ title: "停止后台服务", message: "确定停止本地 ACE Music 后台推理服务吗？" });
   if (!ok) return;
@@ -2482,6 +3438,55 @@ $("btn-sheet-download").onclick = () => {
   setTimeout(() => URL.revokeObjectURL(a.href), 1000);
 };
 
+let refMelodyEditor = null;
+let scoreMelodyEditor = null;
+
+function getRefMelodyEditor() {
+  if (!refMelodyEditor) {
+    refMelodyEditor = new MelodyEditor($("ref-melody-host"), {
+      onClose: () => closeAllModals(),
+      onToggleFullscreen: () => $("melody-modal-card")?.classList.toggle("fullscreen"),
+      onDone: (newAbc, model) => {
+        if (state.reference) {
+          state.reference.abc = newAbc;
+          state.reference.melodyEdited = true;
+          const sec = Math.round(state.reference.seconds || 0);
+          $("ref-status").textContent = `已编辑旋律 (${model.bpm} BPM · ${model.meter})${sec ? ` · ${sec}s` : ""}`;
+          renderRefCardVisuals(state.reference);
+        }
+        closeAllModals();
+      },
+    });
+  }
+  return refMelodyEditor;
+}
+
+function getScoreMelodyEditor() {
+  if (!scoreMelodyEditor) {
+    scoreMelodyEditor = new MelodyEditor($("score-melody-host"), {
+      embedded: true,
+      onChange: (newAbc) => {
+        $("abc-source").value = newAbc;
+      },
+      onDone: (newAbc) => {
+        $("abc-source").value = newAbc;
+        getScoreEngine().update(newAbc, true, true);
+        if (scoreView === "sheet") drawSheetView();
+      },
+    });
+  }
+  return scoreMelodyEditor;
+}
+
+$("btn-ref-edit-melody").onclick = () => {
+  const ref = state.reference;
+  if (!ref || ref.direct || !ref.abc) return;
+  openModal("modal-melody");
+  const ed = getRefMelodyEditor();
+  ed.loadAbc(ref.abc, ref.title || "编辑旋律");
+  requestAnimationFrame(() => ed.resize());
+};
+
 function setScoreView(v) {
   scoreView = v;
   $("score-modal-card")?.classList.toggle("sheet-only", v === "sheet");
@@ -2489,7 +3494,13 @@ function setScoreView(v) {
   $("roll-view").hidden = v !== "roll";
   $("sheet-view").hidden = v !== "sheet";
   $("source-view").hidden = v !== "source";
-  if (v === "roll") getScoreEngine().draw();
+  if (v === "roll") {
+    const ed = getScoreMelodyEditor();
+    ed.loadAbc($("abc-source").value || "", $("sheet-paper-title")?.textContent || "查看乐谱");
+    requestAnimationFrame(() => ed.resize());
+  } else if (scoreMelodyEditor) {
+    scoreMelodyEditor.stop();
+  }
   if (v === "sheet") drawSheetView();
 }
 document.querySelectorAll("[data-sview]").forEach((b) => { b.onclick = () => setScoreView(b.dataset.sview); });
@@ -2497,10 +3508,14 @@ $("btn-sheet-to-roll").onclick = () => setScoreView("roll");
 
 $("btn-score-full").onclick = () => {
   $("score-modal-card").classList.toggle("fullscreen");
-  if (scoreView === "roll") getScoreEngine().draw();
+  if (scoreView === "roll" && scoreMelodyEditor) setTimeout(() => scoreMelodyEditor.resize(), 40);
 };
 
 $("btn-score-play").onclick = () => {
+  if (scoreView === "roll") {
+    getScoreMelodyEditor().togglePlay();
+    return;
+  }
   getScoreEngine().toggle().catch((err) => showError(err.message));
 };
 $("seek-score").oninput = (e) => {
@@ -2529,28 +3544,517 @@ $("btn-score-open").onclick = async () => {
 $("btn-apply-abc").onclick = () => {
   const abc = $("abc-source").value;
   getScoreEngine().update(abc, true, true);
+  if (scoreView === "roll") getScoreMelodyEditor().loadAbc(abc, $("sheet-paper-title")?.textContent || "");
   if (scoreView === "sheet") drawSheetView();
 };
+async function parseScoreFileToAbc(file) {
+  const name = (file.name || "乐谱").replace(/\.[^.]+$/, "");
+  const lower = (file.name || "").toLowerCase();
+  if (lower.endsWith(".mid") || lower.endsWith(".midi")) {
+    return parseMidiToAbc(await file.arrayBuffer(), name);
+  }
+  if (lower.endsWith(".mxl")) {
+    const res = await fetch("/api/studio/extract-mxl", {
+      method: "POST",
+      headers: { "Content-Type": "application/octet-stream" },
+      body: await file.arrayBuffer(),
+    });
+    const data = await res.json();
+    if (!res.ok) throw new Error(data.error || "MXL 解压失败");
+    return parseMusicXmlToAbc(data.xml, name);
+  }
+  if (lower.endsWith(".xml") || lower.endsWith(".musicxml")) {
+    return parseMusicXmlToAbc(await file.text(), name);
+  }
+  return await file.text();
+}
+
+const MEDIA_THEMES = ["自拍", "旅途瞬间", "深夜街景", "宠物日常", "夕阳风景"];
+let mediaThemeIdx = 0;
+
+function openMediaSongModal() {
+  mediaThemeIdx = (mediaThemeIdx + 1) % MEDIA_THEMES.length;
+  if ($("media-theme-word")) $("media-theme-word").textContent = MEDIA_THEMES[mediaThemeIdx];
+  if ($("media-upload-status")) $("media-upload-status").textContent = "把视频或图片拖到这里";
+  openModal("modal-media-song");
+}
+
+function imageFileToDataUrl(file, maxSide = 1024) {
+  return new Promise((resolve, reject) => {
+    const img = new Image();
+    const url = URL.createObjectURL(file);
+    img.onload = () => {
+      URL.revokeObjectURL(url);
+      const scale = Math.min(1, maxSide / Math.max(img.width || 1, img.height || 1));
+      const c = document.createElement("canvas");
+      c.width = Math.max(1, Math.round(img.width * scale));
+      c.height = Math.max(1, Math.round(img.height * scale));
+      c.getContext("2d").drawImage(img, 0, 0, c.width, c.height);
+      resolve(c.toDataURL("image/jpeg", 0.85));
+    };
+    img.onerror = () => { URL.revokeObjectURL(url); reject(new Error(`无法读取图片：${file.name}`)); };
+    img.src = url;
+  });
+}
+
+function videoFileToKeyframes(file, maxFrames = 3) {
+  return new Promise((resolve, reject) => {
+    const v = document.createElement("video");
+    v.muted = true;
+    v.playsInline = true;
+    const url = URL.createObjectURL(file);
+    v.onloadedmetadata = async () => {
+      const dur = Number.isFinite(v.duration) && v.duration > 0 ? v.duration : 1;
+      const ratios = maxFrames === 1 ? [0.2] : [0.15, 0.5, 0.85].slice(0, maxFrames);
+      const frames = [];
+      for (const r of ratios) {
+        await new Promise((resSeek) => {
+          v.onseeked = () => resSeek();
+          v.currentTime = Math.min(dur - 0.05, Math.max(0, dur * r));
+        });
+        const scale = Math.min(1, 960 / Math.max(v.videoWidth || 640, v.videoHeight || 360));
+        const c = document.createElement("canvas");
+        c.width = Math.max(1, Math.round((v.videoWidth || 640) * scale));
+        c.height = Math.max(1, Math.round((v.videoHeight || 360) * scale));
+        c.getContext("2d").drawImage(v, 0, 0, c.width, c.height);
+        frames.push(c.toDataURL("image/jpeg", 0.82));
+      }
+      URL.revokeObjectURL(url);
+      resolve(frames);
+    };
+    v.onerror = () => { URL.revokeObjectURL(url); reject(new Error(`无法读取视频：${file.name}`)); };
+    v.src = url;
+  });
+}
+
+async function handleMediaUploadFiles(fileList) {
+  const files = Array.from(fileList || []).slice(0, 4);
+  if (!files.length) return;
+  const statusEl = $("media-upload-status");
+  try {
+    showError("");
+    if (statusEl) statusEl.textContent = "正在提取画面并请求视觉 LLM 创作...";
+    const images = [];
+    for (const f of files) {
+      if (f.type.startsWith("video/")) {
+        const frames = await videoFileToKeyframes(f, files.length === 1 ? 3 : 1);
+        images.push(...frames);
+      } else if (f.type.startsWith("image/")) {
+        images.push(await imageFileToDataUrl(f));
+      }
+    }
+    if (!images.length) throw new Error("请选择图片或视频文件");
+    const res = await api("/api/studio/llm/analyze-media", {
+      images: images.slice(0, 4),
+      hint: $("media-theme-word")?.textContent || "",
+    });
+    closeAllModals();
+    if (state.mode === "inspire" && $("inspire-prompt")) {
+      $("inspire-prompt").value = res.prompt || `${res.title ? `《${res.title}》：` : ""}${res.caption || ""}`;
+      syncInspireHint();
+    }
+    if (res.caption && $("caption")) { $("caption").value = res.caption; syncStyleChips(); }
+    if (res.lyrics && $("lyrics")) $("lyrics").value = res.lyrics;
+    if (res.language && $("language")) $("language").value = res.language;
+    if (res.bpm && $("bpm")) $("bpm").value = String(res.bpm);
+    if (state.mode !== "inspire") $("caption")?.focus();
+    else $("inspire-prompt")?.focus();
+  } catch (err) {
+    if (statusEl) statusEl.textContent = "把视频或图片拖到这里";
+    showError(err.message);
+  }
+}
+
+if ($("media-upload-dropzone")) {
+  const dz = $("media-upload-dropzone");
+  dz.onclick = () => $("media-upload-input")?.click();
+  dz.ondragover = (e) => { e.preventDefault(); dz.classList.add("dragover"); };
+  dz.ondragleave = () => dz.classList.remove("dragover");
+  dz.ondrop = (e) => {
+    e.preventDefault();
+    dz.classList.remove("dragover");
+    handleMediaUploadFiles(e.dataTransfer?.files);
+  };
+}
+if ($("media-upload-input")) {
+  $("media-upload-input").onchange = (e) => {
+    const files = e.target.files;
+    handleMediaUploadFiles(files);
+    e.target.value = "";
+  };
+}
+
+if ($("btn-ref-mashup")) {
+  $("btn-ref-mashup").onclick = () => {
+    const initial = state.mashupRefs?.length
+      ? state.mashupRefs.map((s) => s.id)
+      : (state.reference?.id && !String(state.reference.id).startsWith("kb-") && !String(state.reference.id).startsWith("score-") && !String(state.reference.id).startsWith("sw-") ? [state.reference.id] : []);
+    openPickSongModal("mashup", initial.slice(0, 2));
+  };
+}
+
+function splitAbcBars(abcText) {
+  const lines = String(abcText || "").split(/\r?\n/);
+  const headers = [];
+  const bodyLines = [];
+  for (const l of lines) {
+    if (/^[A-Za-z]:/.test(l.trim())) headers.push(l);
+    else if (!l.trim().startsWith("%") && !l.trim().startsWith("w:")) bodyLines.push(l);
+  }
+  const bars = bodyLines.join(" ").replace(/\|\]|\|\||:\||\|:/g, "|").split("|").map((b) => b.trim()).filter(Boolean);
+  return { headers, bars };
+}
+
+function mergeAbcMashup(abcA, abcB, title = "混搭作品") {
+  const a = splitAbcBars(abcA);
+  const b = splitAbcBars(abcB);
+  const baseHeaders = (a.headers.length ? a.headers : b.headers).filter((h) => !h.startsWith("T:") && !h.startsWith("X:"));
+  const outBars = [];
+  const maxBars = Math.max(a.bars.length, b.bars.length, 4);
+  for (let i = 0; i < maxBars; i += 4) {
+    const slice = (i / 4) % 2 === 0
+      ? a.bars.slice(i, i + 4)
+      : b.bars.slice(i, i + 4);
+    if (slice.length) outBars.push(...slice);
+  }
+  const lines = [];
+  for (let i = 0; i < outBars.length; i += 4) {
+    lines.push(outBars.slice(i, i + 4).join(" | ") + (i + 4 >= outBars.length ? " |]" : " |"));
+  }
+  return [`X:1`, `T:${title}`, ...(baseHeaders.length ? baseHeaders : ["M:4/4", "L:1/8", "Q:1/4=120", "K:C"]), ...lines].join("\n");
+}
+
+function mergeLyricsMashup(lyrA, lyrB) {
+  const aLines = String(lyrA || "").trim().split(/\r?\n/).filter(Boolean);
+  const bLines = String(lyrB || "").trim().split(/\r?\n/).filter(Boolean);
+  if (!aLines.length && !bLines.length) return "";
+  const midA = Math.ceil(aLines.length / 2);
+  const midB = Math.ceil(bLines.length / 2);
+  return [
+    "[Verse 1]",
+    ...aLines.slice(0, midA),
+    "[Chorus]",
+    ...bLines.slice(0, midB),
+    "[Verse 2]",
+    ...aLines.slice(midA),
+    "[Outro]",
+    ...bLines.slice(midB),
+  ].filter(Boolean).join("\n");
+}
+
+function renderMashupChips() {
+  const row = $("mashup-chips-row");
+  if (!row) return;
+  const refs = state.mashupRefs || [];
+  row.hidden = !refs.length;
+  if ($("ref-mode-label")) $("ref-mode-label").textContent = refs.length ? "音频 · 混搭" : "音频 · 翻唱";
+  row.innerHTML = "";
+  refs.forEach((s) => {
+    const chip = document.createElement("span");
+    chip.className = "mashup-chip";
+    chip.textContent = s.title || "未命名";
+    row.appendChild(chip);
+  });
+}
+
+async function applyMashupSelection(picked) {
+  if (!picked || picked.length < 2) return;
+  const [sA, sB] = picked;
+  state.mashupRefs = [sA, sB];
+  const wasInspire = state.mode === "inspire";
+  if (!wasInspire) setMode("create");
+  else {
+    if ($("inspire-prompt") && !$("inspire-prompt").value.trim()) {
+      $("inspire-prompt").value = "把这两首歌混搭成一首流畅自然的新歌，取各自最抓耳的段落自然衔接。";
+      syncInspireHint();
+    }
+    setMode("create");
+  }
+
+  const title = `混搭：${sA.title || "歌曲A"} × ${sB.title || "歌曲B"}`;
+  state.reference = { id: sA.id, title, abc: null, status: "scoring", direct: false };
+  $("cover-section").hidden = false;
+  $("cover-dropzone").hidden = true;
+  $("ref-active").hidden = false;
+  $("ref-title").textContent = title;
+  $("ref-status").textContent = "正在为两首歌曲扒谱并合并混搭乐谱...";
+  $("ref-shift-row").hidden = true;
+  renderMashupChips();
+  showError("");
+
+  try {
+    const [scoreA, scoreB, detA, detB] = await Promise.all([
+      api(`/api/sessions/${sA.id}/score`, {}),
+      api(`/api/sessions/${sB.id}/score`, {}),
+      api(`/api/sessions/${sA.id}`).catch(() => null),
+      api(`/api/sessions/${sB.id}`).catch(() => null),
+    ]);
+    const mergedAbc = mergeAbcMashup(scoreA.abc, scoreB.abc, title);
+    state.reference.abc = mergedAbc;
+    state.reference.status = "ready";
+    state.reference.seconds = Math.max(scoreA.seconds || 0, scoreB.seconds || 0) || 60;
+    $("ref-status").textContent = "混搭乐谱就绪（段落交替融合，可进入旋律编辑微调）";
+    $("ref-shift-row").hidden = false;
+    renderRefCardVisuals(state.reference);
+
+    const lyrA = detA?.options?.lyrics || "";
+    const lyrB = detB?.options?.lyrics || "";
+    if ((lyrA || lyrB) && !$("lyrics").value.trim()) {
+      $("lyrics").value = mergeLyricsMashup(lyrA, lyrB);
+    }
+    const capA = detA?.options?.caption || "";
+    const capB = detB?.options?.caption || "";
+    if ((capA || capB) && !$("caption").value.trim()) {
+      $("caption").value = [capA, capB].filter(Boolean).join(", ");
+      syncStyleChips();
+    }
+  } catch (err) {
+    state.reference.status = "error";
+    $("ref-status").textContent = "混搭扒谱失败";
+    showError(err.message);
+  }
+}
+
+// --- Songwriting Helper (Chords -> ABC & MelodyEditor) ---
+const CHORD_NOTES = {
+  C: [60, 64, 67], Cm: [60, 63, 67], Cmaj7: [60, 64, 67, 71],
+  D: [62, 66, 69], Dm: [62, 65, 69], Dm7: [62, 65, 69, 72],
+  E: [64, 68, 71], Em: [64, 67, 71], Em7: [64, 67, 71, 74],
+  F: [65, 69, 72], Fm: [65, 68, 72], Fmaj7: [65, 69, 72, 76],
+  G: [67, 71, 74], Gm: [67, 70, 74], G7: [67, 71, 74, 77],
+  A: [69, 73, 76], Am: [69, 72, 76], Am7: [69, 72, 76, 79],
+  Bdim: [71, 74, 77], Bb: [70, 74, 77],
+};
+const SW_POOLS = {
+  pop: [["C", "G", "Am", "F"], ["C", "Am", "F", "G"], ["F", "G", "Em", "Am"]],
+  energetic: [["Am", "F", "C", "G"], ["Em", "C", "G", "D"], ["Am", "G", "F", "G"]],
+  epic: [["Am", "F", "G", "Em"], ["Dm", "Bb", "C", "Am"], ["Am", "C", "G", "F"]],
+  lofi: [["Fmaj7", "Em7", "Dm7", "Cmaj7"], ["Dm7", "G7", "Cmaj7", "Am7"], ["Am7", "Dm7", "G7", "Cmaj7"]],
+  romantic: [["Cmaj7", "Am7", "Fmaj7", "G7"], ["Fmaj7", "G", "Em7", "Am7"], ["C", "Em", "F", "G"]],
+};
+const swState = { mood: "pop", bars: 4, boldness: 1, chords: ["C", "G", "Am", "F"] };
+const ALL_CHORD_NAMES = Object.keys(CHORD_NOTES);
+
+function pickSwChords() {
+  const pool = SW_POOLS[swState.mood] || SW_POOLS.pop;
+  const base = pool[Math.floor(Math.random() * pool.length)];
+  const out = [];
+  for (let i = 0; i < swState.bars; i++) {
+    let ch = base[i % base.length];
+    if (swState.boldness === 2 && !ch.includes("7") && Math.random() > 0.45) {
+      const cand = `${ch}7`;
+      if (CHORD_NOTES[cand]) ch = cand;
+    }
+    out.push(ch);
+  }
+  swState.chords = out;
+  renderSwChords();
+}
+
+function playSwChord(name, delaySec = 0, durSec = 0.75) {
+  const ctx = ensureKbAudio();
+  if (!ctx) return;
+  const notes = CHORD_NOTES[name] || CHORD_NOTES.C;
+  const t0 = ctx.currentTime + delaySec;
+  for (const m of notes) {
+    const osc = ctx.createOscillator();
+    const g = ctx.createGain();
+    osc.type = "triangle";
+    osc.frequency.value = 440 * Math.pow(2, (m - 69) / 12);
+    g.gain.setValueAtTime(0.001, t0);
+    g.gain.exponentialRampToValueAtTime(0.11, t0 + 0.02);
+    g.gain.exponentialRampToValueAtTime(0.0001, t0 + durSec);
+    osc.connect(g);
+    g.connect(ctx.destination);
+    osc.start(t0);
+    osc.stop(t0 + durSec + 0.03);
+  }
+}
+
+function swChordsToAbc() {
+  const bars = swState.chords.map((name) => {
+    const notes = CHORD_NOTES[name] || CHORD_NOTES.C;
+    const root = kbMidiToAbc(notes[0]);
+    const third = kbMidiToAbc(notes[1]);
+    const fifth = kbMidiToAbc(notes[2]);
+    return `"${name}"${root}2 ${third}2 ${fifth}2 ${third}2`;
+  });
+  return `X:1\nT:写歌助手和弦进行\nM:4/4\nL:1/8\nQ:1/4=110\nK:C\n${bars.join(" | ")} |]`;
+}
+
+function renderSwChords() {
+  const wrap = $("sw-chord-slots");
+  if (!wrap) return;
+  wrap.innerHTML = "";
+  swState.chords.forEach((ch, idx) => {
+    const card = document.createElement("div");
+    card.className = "sw-chord-card";
+    card.onclick = () => playSwChord(ch);
+    const nameEl = document.createElement("div");
+    nameEl.className = "sw-chord-name";
+    nameEl.textContent = ch;
+    const acts = document.createElement("div");
+    acts.className = "sw-chord-actions";
+    const cycleBtn = document.createElement("button");
+    cycleBtn.type = "button";
+    cycleBtn.textContent = "切换";
+    cycleBtn.onclick = (e) => {
+      e.stopPropagation();
+      const cur = ALL_CHORD_NAMES.indexOf(ch);
+      swState.chords[idx] = ALL_CHORD_NAMES[(cur + 1) % ALL_CHORD_NAMES.length];
+      renderSwChords();
+      playSwChord(swState.chords[idx]);
+    };
+    acts.appendChild(cycleBtn);
+    card.append(nameEl, acts);
+    wrap.appendChild(card);
+  });
+}
+
+function openSongwritingHelper() {
+  renderSwChords();
+  openModal("modal-songwriting-helper");
+}
+
+if ($("quick-songwriting")) $("quick-songwriting").onclick = openSongwritingHelper;
+if ($("sw-mood-tags")) {
+  $("sw-mood-tags").onclick = (e) => {
+    const b = e.target.closest("[data-sw-mood]");
+    if (!b) return;
+    swState.mood = b.dataset.swMood;
+    document.querySelectorAll("#sw-mood-tags .mini-tag").forEach((el) => el.classList.toggle("active", el === b));
+    pickSwChords();
+  };
+}
+if ($("sw-bars-tags")) {
+  $("sw-bars-tags").onclick = (e) => {
+    const b = e.target.closest("[data-sw-bars]");
+    if (!b) return;
+    swState.bars = Number(b.dataset.swBars) || 4;
+    document.querySelectorAll("#sw-bars-tags .mini-tag").forEach((el) => el.classList.toggle("active", el === b));
+    pickSwChords();
+  };
+}
+if ($("sw-boldness")) {
+  $("sw-boldness").oninput = (e) => { swState.boldness = Number(e.target.value) || 0; pickSwChords(); };
+}
+if ($("btn-sw-shuffle")) $("btn-sw-shuffle").onclick = pickSwChords;
+if ($("btn-sw-play")) {
+  $("btn-sw-play").onclick = () => {
+    swState.chords.forEach((ch, i) => playSwChord(ch, i * 0.85, 0.78));
+  };
+}
+function applySwChordsToRef(openEditor = false) {
+  const abc = swChordsToAbc();
+  closeAllModals();
+  setMode("create");
+  state.mashupRefs = [];
+  state.reference = {
+    id: `sw-${Date.now()}`,
+    title: `和弦进行 (${swState.chords.join(" - ")})`,
+    abc,
+    seconds: swState.bars * 2,
+    status: "ready",
+    direct: false,
+  };
+  $("cover-section").hidden = false;
+  $("cover-dropzone").hidden = true;
+  $("ref-active").hidden = false;
+  $("ref-title").textContent = state.reference.title;
+  $("ref-status").textContent = `写歌助手和弦就绪 · ${swState.bars} 小节`;
+  $("ref-shift-row").hidden = false;
+  renderMashupChips();
+  renderRefCardVisuals(state.reference);
+  if (openEditor) {
+    openModal("modal-melody");
+    const ed = getRefMelodyEditor();
+    ed.loadAbc(abc, state.reference.title);
+    requestAnimationFrame(() => ed.resize());
+  }
+}
+if ($("btn-sw-apply")) $("btn-sw-apply").onclick = () => applySwChordsToRef(false);
+if ($("btn-sw-melody")) $("btn-sw-melody").onclick = () => applySwChordsToRef(true);
+
+function openScoreUploadModal() {
+  openModal("modal-score-upload");
+}
+
+async function handleScoreUploadFile(file) {
+  if (!file) return;
+  try {
+    showError("");
+    const abc = await parseScoreFileToAbc(file);
+    closeAllModals();
+    setMode("cover");
+    state.reference = {
+      id: `score-${Date.now()}`,
+      title: file.name.replace(/\.[^.]+$/, "") || "乐谱翻唱",
+      abc,
+      status: "ready",
+      direct: false,
+    };
+    $("cover-section").hidden = false;
+    $("cover-dropzone").hidden = true;
+    $("ref-active").hidden = false;
+    $("ref-title").textContent = state.reference.title;
+    $("ref-status").textContent = "已解析乐谱 (ABC)";
+    $("ref-shift-row").hidden = false;
+    renderRefCardVisuals(state.reference);
+    if ($("inspire-prompt") && !$("inspire-prompt").value.trim()) {
+      $("inspire-prompt").value = "把这份乐谱做成一首完整的歌，保留原有的旋律和歌词。";
+      syncInspireHint();
+    }
+  } catch (err) {
+    showError(err.message);
+  }
+}
+
+if ($("score-upload-dropzone")) {
+  const dz = $("score-upload-dropzone");
+  dz.onclick = () => $("score-upload-input")?.click();
+  dz.ondragover = (e) => { e.preventDefault(); dz.classList.add("dragover"); };
+  dz.ondragleave = () => dz.classList.remove("dragover");
+  dz.ondrop = (e) => {
+    e.preventDefault();
+    dz.classList.remove("dragover");
+    handleScoreUploadFile(e.dataTransfer?.files?.[0]);
+  };
+}
+if ($("score-upload-input")) {
+  $("score-upload-input").onchange = (e) => {
+    const f = e.target.files?.[0];
+    e.target.value = "";
+    handleScoreUploadFile(f);
+  };
+}
+
 $("btn-import-abc").onclick = () => $("abc-import-file").click();
 $("abc-import-file").onchange = async (e) => {
   const f = e.target.files?.[0];
   e.target.value = "";
   if (!f) return;
-  const txt = await f.text();
-  $("abc-source").value = txt;
-  getScoreEngine().update(txt, true, true);
-  if (scoreView === "sheet") drawSheetView();
+  try {
+    const txt = await parseScoreFileToAbc(f);
+    $("abc-source").value = txt;
+    getScoreEngine().update(txt, true, true);
+    if (scoreView === "roll") getScoreMelodyEditor().loadAbc(txt, f.name);
+    if (scoreView === "sheet") drawSheetView();
+  } catch (err) {
+    showError(err.message);
+  }
 };
 $("btn-score-audio").onclick = async () => {
   const abc = $("abc-source").value.trim();
   if (!abc) return;
   closeAllModals();
   setMode("cover");
-  state.reference = { title: ($("detail-title").value || "乐谱翻唱"), abc };
+  state.reference = { id: state.activeId, title: ($("detail-title").value || "乐谱翻唱"), abc, status: "ready", direct: false };
   $("ref-title").textContent = state.reference.title;
   $("ref-status").textContent = "已载入自定义 ABC 乐谱";
   $("ref-active").hidden = false;
+  $("cover-dropzone").hidden = true;
   $("ref-shift-row").hidden = false;
+  renderRefCardVisuals(state.reference);
 };
 $("btn-score-retake").onclick = async () => {
   if (!state.activeId) return;
@@ -2810,6 +4314,1109 @@ window.addEventListener("beforeunload", (e) => {
   }
 });
 
+// --- Inspiration Box, Microphone Recorder & Full LLM Multi-Profile Settings ---
+const INSPIRE_HINTS = [
+  "一首葡萄牙语演唱的 bossa nova 情歌，在慵懒的午后",
+  "一首苦乐参半的 city pop，关于一个结束得太早的夏天",
+  "一首气势恢宏的国风史诗说唱，古筝二胡与重低音交织",
+  "一首温柔治愈的中文民谣，雨夜街角咖啡馆里的吉他弹唱",
+  "一首燃向日系摇滚动漫主题曲，疾走电吉他与热血女声",
+  "一首微醺松弛的深夜 R&B，电钢琴与气声吟唱",
+];
+let inspireHintIdx = 0;
+
+function syncInspireHint() {
+  const ta = $("inspire-prompt");
+  const hint = $("inspire-hint");
+  if (!ta || !hint) return;
+  hint.hidden = Boolean(ta.value.length);
+  hint.classList.toggle("held", document.activeElement === ta);
+  if ($("inspire-hint-text")) $("inspire-hint-text").textContent = INSPIRE_HINTS[inspireHintIdx % INSPIRE_HINTS.length];
+}
+if ($("inspire-prompt")) {
+  $("inspire-prompt").addEventListener("input", syncInspireHint);
+  $("inspire-prompt").addEventListener("focus", syncInspireHint);
+  $("inspire-prompt").addEventListener("blur", syncInspireHint);
+  $("inspire-prompt").addEventListener("keydown", (e) => {
+    if (e.key === "Tab" && !$("inspire-prompt").value.trim()) {
+      e.preventDefault();
+      $("inspire-prompt").value = INSPIRE_HINTS[inspireHintIdx % INSPIRE_HINTS.length];
+      syncInspireHint();
+    }
+  });
+  setInterval(() => {
+    if (state.mode === "inspire" && !$("inspire-prompt").value && document.activeElement !== $("inspire-prompt")) {
+      inspireHintIdx = (inspireHintIdx + 1) % INSPIRE_HINTS.length;
+      syncInspireHint();
+    }
+  }, 3200);
+}
+
+function syncInspireInstUI() {
+  if ($("btn-inspire-inst")) $("btn-inspire-inst").classList.toggle("active", state.inspireInst);
+}
+if ($("btn-inspire-inst")) {
+  $("btn-inspire-inst").onclick = () => {
+    state.inspireInst = !state.inspireInst;
+    syncInspireInstUI();
+  };
+}
+if ($("btn-inspire-upload")) {
+  $("btn-inspire-upload").onclick = (e) => {
+    e.stopPropagation();
+    const menu = $("inspire-add-menu");
+    if (menu) menu.hidden = !menu.hidden;
+  };
+}
+if ($("inspire-add-menu")) {
+  $("inspire-add-menu").onclick = (e) => {
+    const btn = e.target.closest("[data-inspire-add]");
+    if (!btn) return;
+    $("inspire-add-menu").hidden = true;
+    const act = btn.dataset.inspireAdd;
+    if (act === "library") openPickSongModal("cover");
+    else if (act === "file") $("cover-file-input")?.click();
+    else if (act === "score") openScoreUploadModal?.();
+    else if (act === "media") openMediaSongModal?.();
+  };
+}
+document.addEventListener("click", (e) => {
+  if ($("inspire-add-menu") && !$("inspire-add-menu").hidden && !e.target.closest(".inspire-add-anchor")) {
+    $("inspire-add-menu").hidden = true;
+  }
+});
+if ($("btn-inspire-keyboard")) {
+  $("btn-inspire-keyboard").onclick = () => openKeyboardModal();
+}
+if ($("inspire-llm-pill")) {
+  $("inspire-llm-pill").onclick = () => runInspireLlmWrite();
+  $("inspire-llm-pill").oncontextmenu = (e) => {
+    e.preventDefault();
+    openSettingsModal(true);
+  };
+}
+if ($("inspire-chips")) {
+  $("inspire-chips").onclick = (e) => {
+    const btn = e.target.closest("[data-inspire-act]");
+    if (!btn) return;
+    const act = btn.dataset.inspireAct;
+    if (act === "record") openRecordModal();
+    else if (act === "keyboard") openKeyboardModal();
+    else if (act === "cover") openPickSongModal("cover");
+    else if (act === "mashup") openPickSongModal("mashup");
+    else if (act === "media") openMediaSongModal?.();
+    else if (act === "score") openScoreUploadModal?.();
+  };
+}
+
+// --- LED Level Meter Helper ---
+function initLedMeter(el, rows = 9) {
+  if (!el || el.childElementCount) return;
+  for (let i = 0; i < rows * 2; i++) {
+    const cell = document.createElement("span");
+    cell.className = "led-cell";
+    el.appendChild(cell);
+  }
+}
+function updateLedMeter(el, level01) {
+  if (!el) return;
+  initLedMeter(el);
+  const cells = el.children;
+  const rows = Math.floor(cells.length / 2);
+  const lit = Math.round(Math.max(0, Math.min(1, level01)) * rows);
+  for (let r = 0; r < rows; r++) {
+    const fromBottom = rows - 1 - r;
+    const on = fromBottom < lit;
+    const peak = on && fromBottom >= rows - 2;
+    for (let c = 0; c < 2; c++) {
+      const cell = cells[r * 2 + c];
+      cell.classList.toggle("on", on && !peak);
+      cell.classList.toggle("peak", peak);
+    }
+  }
+}
+
+// --- Studio Microphone Recording Modal (Online parity) ---
+const recState = {
+  recorder: null, stream: null, chunks: [], blob: null, timer: null, startedAt: 0,
+  audioCtx: null, analyser: null, monitorGain: null, monitorOn: false, rafId: null,
+};
+
+function stopRecorderStream() {
+  if (recState.timer) { clearInterval(recState.timer); recState.timer = null; }
+  if (recState.rafId) { cancelAnimationFrame(recState.rafId); recState.rafId = null; }
+  if (recState.stream) { recState.stream.getTracks().forEach((t) => t.stop()); recState.stream = null; }
+  if (recState.audioCtx) { recState.audioCtx.close().catch(() => {}); recState.audioCtx = null; }
+  recState.analyser = null;
+  recState.monitorGain = null;
+  recState.recorder = null;
+  $("btn-rec-toggle")?.classList.remove("recording");
+  updateLedMeter($("rec-meter-l"), 0);
+  updateLedMeter($("rec-meter-r"), 0);
+}
+
+async function populateMicDevices() {
+  const sel = $("rec-device-select");
+  if (!sel || !navigator.mediaDevices?.enumerateDevices) return;
+  try {
+    const devices = await navigator.mediaDevices.enumerateDevices();
+    const mics = devices.filter((d) => d.kind === "audioinput");
+    const prev = sel.value;
+    sel.innerHTML = '<option value="">默认麦克风</option>';
+    mics.forEach((d, i) => {
+      const opt = document.createElement("option");
+      opt.value = d.deviceId;
+      opt.textContent = d.label || `输入 ${i + 1} · 麦克风`;
+      sel.appendChild(opt);
+    });
+    if (prev && mics.some((m) => m.deviceId === prev)) sel.value = prev;
+  } catch { /* ignore */ }
+}
+
+function resetRecordModalUI() {
+  stopRecorderStream();
+  recState.blob = null;
+  recState.chunks = [];
+  $("record-timer").hidden = true;
+  $("record-timer").textContent = "00:00";
+  $("record-status").hidden = false;
+  $("record-status").innerHTML = '按 <kbd class="kbd-tag">R</kbd> 开始';
+  $("record-preview").hidden = true;
+  $("record-preview").src = "";
+  $("btn-rec-use").hidden = true;
+  initLedMeter($("rec-meter-l"));
+  initLedMeter($("rec-meter-r"));
+}
+
+function openRecordModal() {
+  resetRecordModalUI();
+  openModal("modal-record");
+  populateMicDevices();
+}
+
+async function toggleMicRecording() {
+  if (recState.recorder && recState.recorder.state === "recording") {
+    recState.recorder.stop();
+    return;
+  }
+  if (!navigator.mediaDevices?.getUserMedia) {
+    $("record-status").textContent = "当前环境不支持麦克风录音";
+    return;
+  }
+  try {
+    const devId = $("rec-device-select")?.value;
+    const constraints = {
+      audio: devId ? { deviceId: { exact: devId }, echoCancellation: false } : { echoCancellation: false },
+    };
+    const stream = await navigator.mediaDevices.getUserMedia(constraints);
+    populateMicDevices();
+    recState.stream = stream;
+    recState.chunks = [];
+    recState.blob = null;
+
+    const AudioCtx = window.AudioContext || window.webkitAudioContext;
+    if (AudioCtx) {
+      const ctx = new AudioCtx();
+      const src = ctx.createMediaStreamSource(stream);
+      const analyser = ctx.createAnalyser();
+      analyser.fftSize = 256;
+      const gain = ctx.createGain();
+      gain.gain.value = recState.monitorOn ? 0.85 : 0;
+      src.connect(analyser);
+      src.connect(gain);
+      gain.connect(ctx.destination);
+      recState.audioCtx = ctx;
+      recState.analyser = analyser;
+      recState.monitorGain = gain;
+      const buf = new Uint8Array(analyser.frequencyBinCount);
+      const tickMeter = () => {
+        if (!recState.analyser) return;
+        recState.analyser.getByteTimeDomainData(buf);
+        let sum = 0;
+        for (let i = 0; i < buf.length; i++) {
+          const v = (buf[i] - 128) / 128;
+          sum += v * v;
+        }
+        const rms = Math.min(1, Math.sqrt(sum / buf.length) * 3.4);
+        updateLedMeter($("rec-meter-l"), rms);
+        updateLedMeter($("rec-meter-r"), rms * 0.94);
+        recState.rafId = requestAnimationFrame(tickMeter);
+      };
+      recState.rafId = requestAnimationFrame(tickMeter);
+    }
+
+    const mime = MediaRecorder.isTypeSupported("audio/webm;codecs=opus") ? "audio/webm;codecs=opus" : "";
+    const mr = mime ? new MediaRecorder(stream, { mimeType: mime }) : new MediaRecorder(stream);
+    recState.recorder = mr;
+    mr.ondataavailable = (ev) => { if (ev.data?.size) recState.chunks.push(ev.data); };
+    mr.onstop = () => {
+      stopRecorderStream();
+      recState.blob = new Blob(recState.chunks, { type: mr.mimeType || "audio/webm" });
+      $("record-preview").src = URL.createObjectURL(recState.blob);
+      $("record-preview").hidden = false;
+      $("btn-rec-use").hidden = false;
+      $("record-status").hidden = false;
+      $("record-status").textContent = "录音完成，可试听或直接用于翻唱";
+    };
+    mr.start();
+    recState.startedAt = Date.now();
+    $("record-preview").hidden = true;
+    $("btn-rec-use").hidden = true;
+    $("record-status").hidden = true;
+    $("record-timer").hidden = false;
+    $("btn-rec-toggle")?.classList.add("recording");
+    recState.timer = setInterval(() => {
+      const sec = Math.floor((Date.now() - recState.startedAt) / 1000);
+      $("record-timer").textContent = `${String(Math.floor(sec / 60)).padStart(2, "0")}:${String(sec % 60).padStart(2, "0")}`;
+    }, 200);
+  } catch (err) {
+    $("record-status").hidden = false;
+    $("record-status").textContent = `无法打开麦克风：${err.message}`;
+  }
+}
+
+if ($("btn-inspire-record")) $("btn-inspire-record").onclick = openRecordModal;
+if ($("quick-record")) $("quick-record").onclick = openRecordModal;
+if ($("btn-rec-toggle")) $("btn-rec-toggle").onclick = toggleMicRecording;
+if ($("btn-rec-reset")) $("btn-rec-reset").onclick = resetRecordModalUI;
+if ($("btn-rec-monitor")) {
+  $("btn-rec-monitor").onclick = () => {
+    recState.monitorOn = !recState.monitorOn;
+    $("btn-rec-monitor").classList.toggle("active", recState.monitorOn);
+    if (recState.monitorGain) recState.monitorGain.gain.value = recState.monitorOn ? 0.85 : 0;
+  };
+}
+if ($("btn-rec-use")) {
+  $("btn-rec-use").onclick = async () => {
+    if (!recState.blob) return;
+    const ext = (recState.blob.type || "").includes("ogg") ? "ogg" : "webm";
+    const file = new File([recState.blob], `录音灵感-${Date.now()}.${ext}`, { type: recState.blob.type || "audio/webm" });
+    closeAllModals();
+    await uploadAudioFile(file, true);
+  };
+}
+
+// --- Lightweight Virtual Keyboard & MIDI Recorder Modal ---
+const KB_KEY_SEMI = { a: 0, w: 1, s: 2, e: 3, d: 4, f: 5, t: 6, g: 7, y: 8, h: 9, u: 10, j: 11, k: 12, o: 13, l: 14, p: 15, ";": 16 };
+const kbRecState = {
+  octave: 4, isRecording: false, startedAt: 0, timer: null,
+  notes: [], activeOsc: new Map(), activeRec: new Map(), audioCtx: null, midiReady: false,
+};
+
+function ensureKbAudio() {
+  if (!kbRecState.audioCtx) {
+    const AudioCtx = window.AudioContext || window.webkitAudioContext;
+    if (AudioCtx) kbRecState.audioCtx = new AudioCtx();
+  }
+  if (kbRecState.audioCtx?.state === "suspended") kbRecState.audioCtx.resume().catch(() => {});
+  return kbRecState.audioCtx;
+}
+
+function kbMidiToAbc(midi) {
+  const names = ["C", "^C", "D", "^D", "E", "F", "^F", "G", "^G", "A", "^A", "B"];
+  const oct = Math.floor(midi / 12) - 1;
+  const n = names[((midi % 12) + 12) % 12];
+  if (oct === 4) return n;
+  if (oct === 5) return n.toLowerCase();
+  if (oct > 5) return n.toLowerCase() + "'".repeat(oct - 5);
+  return n + ",".repeat(4 - oct);
+}
+
+function kbNotesToAbc(notes) {
+  if (!notes.length) return "";
+  const sorted = [...notes].sort((a, b) => a.startMs - b.startMs);
+  const eighthMs = 250;
+  let cursor = 0;
+  const tokens = [];
+  for (const n of sorted) {
+    const startStep = Math.round(n.startMs / eighthMs);
+    if (startStep > cursor) {
+      const rest = Math.min(16, startStep - cursor);
+      tokens.push(rest === 1 ? "z" : `z${rest}`);
+      cursor += rest;
+    }
+    const durSteps = Math.max(1, Math.min(16, Math.round(n.durMs / eighthMs)));
+    tokens.push(`${kbMidiToAbc(n.midi)}${durSteps === 1 ? "" : durSteps}`);
+    cursor += durSteps;
+  }
+  const bars = [];
+  for (let i = 0; i < tokens.length; i += 8) bars.push(tokens.slice(i, i + 8).join(" "));
+  return `X:1\nT:键盘弹奏灵感\nM:4/4\nL:1/8\nQ:1/4=120\nK:C\n${bars.join(" | ")} |]`;
+}
+
+function kbNoteOn(midi, keyChar = null) {
+  if (midi < 24 || midi > 108 || kbRecState.activeOsc.has(midi)) return;
+  const ctx = ensureKbAudio();
+  if (ctx) {
+    const osc = ctx.createOscillator();
+    const gain = ctx.createGain();
+    osc.type = "triangle";
+    osc.frequency.value = 440 * Math.pow(2, (midi - 69) / 12);
+    gain.gain.setValueAtTime(0.001, ctx.currentTime);
+    gain.gain.exponentialRampToValueAtTime(0.18, ctx.currentTime + 0.015);
+    osc.connect(gain);
+    gain.connect(ctx.destination);
+    osc.start();
+    kbRecState.activeOsc.set(midi, { osc, gain });
+  }
+  if (keyChar) {
+    document.querySelector(`.kb-piano-wrap [data-kb-key="${keyChar}"]`)?.classList.add("active");
+  }
+  updateLedMeter($("kb-meter-l"), 0.72);
+  updateLedMeter($("kb-meter-r"), 0.68);
+  if (kbRecState.isRecording) {
+    kbRecState.activeRec.set(midi, { midi, startMs: Date.now() - kbRecState.startedAt });
+  }
+}
+
+function kbNoteOff(midi, keyChar = null) {
+  const voice = kbRecState.activeOsc.get(midi);
+  if (voice && kbRecState.audioCtx) {
+    const t = kbRecState.audioCtx.currentTime;
+    voice.gain.gain.cancelScheduledValues(t);
+    voice.gain.gain.setValueAtTime(Math.max(0.001, voice.gain.gain.value), t);
+    voice.gain.gain.exponentialRampToValueAtTime(0.0001, t + 0.08);
+    voice.osc.stop(t + 0.09);
+    kbRecState.activeOsc.delete(midi);
+  }
+  if (keyChar) {
+    document.querySelector(`.kb-piano-wrap [data-kb-key="${keyChar}"]`)?.classList.remove("active");
+  }
+  if (!kbRecState.activeOsc.size) {
+    updateLedMeter($("kb-meter-l"), 0);
+    updateLedMeter($("kb-meter-r"), 0);
+  }
+  if (kbRecState.isRecording && kbRecState.activeRec.has(midi)) {
+    const rec = kbRecState.activeRec.get(midi);
+    kbRecState.activeRec.delete(midi);
+    kbRecState.notes.push({ midi: rec.midi, startMs: rec.startMs, durMs: Math.max(120, (Date.now() - kbRecState.startedAt) - rec.startMs) });
+    if ($("kb-rec-notes-info")) $("kb-rec-notes-info").textContent = `已录制 ${kbRecState.notes.length} 个音符`;
+  }
+}
+
+function stopKbRecorder() {
+  if (kbRecState.timer) { clearInterval(kbRecState.timer); kbRecState.timer = null; }
+  for (const midi of [...kbRecState.activeOsc.keys()]) kbNoteOff(midi);
+  kbRecState.isRecording = false;
+  $("btn-kb-rec")?.classList.remove("recording");
+  updateLedMeter($("kb-meter-l"), 0);
+  updateLedMeter($("kb-meter-r"), 0);
+}
+
+function resetKbModalUI() {
+  stopKbRecorder();
+  kbRecState.notes = [];
+  kbRecState.activeRec.clear();
+  $("kb-rec-timer").hidden = true;
+  $("kb-rec-timer").textContent = "00:00";
+  $("kb-rec-status").hidden = false;
+  $("kb-rec-status").innerHTML = '按 <kbd class="kbd-tag">R</kbd> 开始';
+  $("kb-rec-notes-info").textContent = "支持电脑键盘弹奏或连接 MIDI 键盘";
+  $("btn-kb-play").hidden = true;
+  $("btn-kb-use").hidden = true;
+  initLedMeter($("kb-meter-l"));
+  initLedMeter($("kb-meter-r"));
+}
+
+async function initKbWebMidi() {
+  if (kbRecState.midiReady || !navigator.requestMIDIAccess) return;
+  try {
+    const access = await navigator.requestMIDIAccess();
+    kbRecState.midiReady = true;
+    const bind = () => {
+      const inputs = Array.from(access.inputs.values());
+      $("kb-midi-status").textContent = inputs.length ? `MIDI: ${inputs[0].name}` : "未找到 MIDI 设备";
+      inputs.forEach((inp) => {
+        inp.onmidimessage = (msg) => {
+          if (!$("modal-keyboard-record")?.classList.contains("open")) return;
+          const [st, d1, d2] = msg.data;
+          const cmd = st & 0xf0;
+          if (cmd === 0x90 && d2 > 0) kbNoteOn(d1);
+          else if (cmd === 0x80 || (cmd === 0x90 && d2 === 0)) kbNoteOff(d1);
+        };
+      });
+    };
+    bind();
+    access.onstatechange = bind;
+  } catch { /* ignore */ }
+}
+
+function openKeyboardModal() {
+  resetKbModalUI();
+  $("kb-oct-val").textContent = String(kbRecState.octave);
+  openModal("modal-keyboard-record");
+  initKbWebMidi();
+}
+
+function toggleKbRecording() {
+  if (kbRecState.isRecording) {
+    for (const midi of [...kbRecState.activeRec.keys()]) kbNoteOff(midi);
+    stopKbRecorder();
+    $("kb-rec-status").hidden = false;
+    $("kb-rec-status").textContent = kbRecState.notes.length ? "录制完成，可试听或直接生成灵感" : "未录到音符，请弹奏后再试";
+    $("btn-kb-play").hidden = !kbRecState.notes.length;
+    $("btn-kb-use").hidden = !kbRecState.notes.length;
+    return;
+  }
+  kbRecState.notes = [];
+  kbRecState.activeRec.clear();
+  kbRecState.isRecording = true;
+  kbRecState.startedAt = Date.now();
+  $("kb-rec-status").hidden = true;
+  $("kb-rec-timer").hidden = false;
+  $("btn-kb-play").hidden = true;
+  $("btn-kb-use").hidden = true;
+  $("kb-rec-notes-info").textContent = "正在录制，请用键盘或 MIDI 弹奏...";
+  $("btn-kb-rec")?.classList.add("recording");
+  kbRecState.timer = setInterval(() => {
+    const sec = Math.floor((Date.now() - kbRecState.startedAt) / 1000);
+    $("kb-rec-timer").textContent = `${String(Math.floor(sec / 60)).padStart(2, "0")}:${String(sec % 60).padStart(2, "0")}`;
+  }, 200);
+}
+
+$("kb-oct-down").onclick = () => {
+  kbRecState.octave = Math.max(2, kbRecState.octave - 1);
+  $("kb-oct-val").textContent = String(kbRecState.octave);
+};
+$("kb-oct-up").onclick = () => {
+  kbRecState.octave = Math.min(6, kbRecState.octave + 1);
+  $("kb-oct-val").textContent = String(kbRecState.octave);
+};
+$("btn-kb-rec").onclick = toggleKbRecording;
+$("btn-kb-reset").onclick = resetKbModalUI;
+$("btn-kb-play").onclick = () => {
+  if (!kbRecState.notes.length) return;
+  const ctx = ensureKbAudio();
+  if (!ctx) return;
+  const t0 = ctx.currentTime + 0.04;
+  for (const n of kbRecState.notes) {
+    const osc = ctx.createOscillator();
+    const g = ctx.createGain();
+    osc.type = "triangle";
+    osc.frequency.value = 440 * Math.pow(2, (n.midi - 69) / 12);
+    const s = t0 + n.startMs / 1000;
+    const d = Math.max(0.08, n.durMs / 1000);
+    g.gain.setValueAtTime(0.001, s);
+    g.gain.exponentialRampToValueAtTime(0.16, s + 0.015);
+    g.gain.exponentialRampToValueAtTime(0.0001, s + d);
+    osc.connect(g);
+    g.connect(ctx.destination);
+    osc.start(s);
+    osc.stop(s + d + 0.02);
+  }
+};
+$("btn-kb-use").onclick = () => {
+  const abc = kbNotesToAbc(kbRecState.notes);
+  if (!abc) return;
+  const durSec = Math.max(4, Math.ceil((Math.max(...kbRecState.notes.map((n) => n.startMs + n.durMs)) || 4000) / 1000));
+  closeAllModals();
+  setMode("cover");
+  state.reference = {
+    id: `kb-${Date.now()}`,
+    title: "键盘弹奏灵感",
+    abc,
+    seconds: durSec,
+    status: "ready",
+    direct: false,
+  };
+  $("cover-section").hidden = false;
+  $("cover-dropzone").hidden = true;
+  $("ref-active").hidden = false;
+  $("ref-title").textContent = state.reference.title;
+  $("ref-status").textContent = `已录制键盘旋律 (${kbRecState.notes.length} 音符 · ${durSec}s)`;
+  $("ref-shift-row").hidden = false;
+  renderRefCardVisuals(state.reference);
+  if ($("inspire-prompt") && !$("inspire-prompt").value.trim()) {
+    $("inspire-prompt").value = "把我录下的灵感发展成一首完整的歌。";
+    syncInspireHint();
+  }
+};
+
+document.querySelectorAll("#kb-piano-wrap [data-kb-key]").forEach((btn) => {
+  const key = btn.dataset.kbKey;
+  const semi = Number(btn.dataset.semi);
+  btn.addEventListener("pointerdown", (e) => {
+    e.preventDefault();
+    kbNoteOn((kbRecState.octave + 1) * 12 + semi, key);
+  });
+  const off = () => kbNoteOff((kbRecState.octave + 1) * 12 + semi, key);
+  btn.addEventListener("pointerup", off);
+  btn.addEventListener("pointerleave", off);
+});
+document.querySelectorAll("#kb-piano-wrap [data-kb-shift]").forEach((btn) => {
+  btn.onclick = () => {
+    kbRecState.octave = Math.max(2, Math.min(6, kbRecState.octave + Number(btn.dataset.kbShift)));
+    $("kb-oct-val").textContent = String(kbRecState.octave);
+  };
+});
+
+document.addEventListener("keydown", (e) => {
+  if (e.target && ["INPUT", "TEXTAREA", "SELECT"].includes(e.target.tagName)) return;
+  const recOpen = $("modal-record")?.classList.contains("open");
+  const kbOpen = $("modal-keyboard-record")?.classList.contains("open");
+  if (!recOpen && !kbOpen) return;
+  const k = e.key.toLowerCase();
+  if (k === "r" && !e.repeat) {
+    e.preventDefault();
+    if (recOpen) toggleMicRecording();
+    else if (kbOpen) toggleKbRecording();
+    return;
+  }
+  if (!kbOpen || e.repeat) return;
+  if (k === "z") { $("kb-oct-down").click(); return; }
+  if (k === "x") { $("kb-oct-up").click(); return; }
+  if (k in KB_KEY_SEMI) {
+    e.preventDefault();
+    kbNoteOn((kbRecState.octave + 1) * 12 + KB_KEY_SEMI[k], k);
+  }
+});
+document.addEventListener("keyup", (e) => {
+  if (!$("modal-keyboard-record")?.classList.contains("open")) return;
+  const k = e.key.toLowerCase();
+  if (k in KB_KEY_SEMI) kbNoteOff((kbRecState.octave + 1) * 12 + KB_KEY_SEMI[k], k);
+});
+
+// Full LLM Multi-Profile Settings Controller (YoYo-Local-For-Muse parity)
+const LLM_DEFAULTS = {
+  ollama: { baseUrl: "http://127.0.0.1:11434/v1", model: "qwen2.5:7b", keyLabel: "API Key（本地 Ollama 可留空）" },
+  openai: { baseUrl: "https://api.openai.com/v1", model: "gpt-4o-mini", keyLabel: "API Key" },
+  anthropic: { baseUrl: "https://api.anthropic.com", model: "claude-sonnet-4-20250514", keyLabel: "API Key" },
+};
+const llmUi = { editingId: null, editingMaskedKey: "", fetchSeq: 0 };
+
+function resolveLlmSubmitKey(raw) {
+  const s = (raw || "").trim();
+  return llmUi.editingId && llmUi.editingMaskedKey && s === llmUi.editingMaskedKey ? "" : s;
+}
+
+function showLlmTestResult(res) {
+  const el = $("llm-test-result");
+  if (!el) return;
+  if (!res) { el.hidden = true; return; }
+  el.hidden = false;
+  el.className = `llm-test-banner ${res.ok ? "ok" : "err"}`;
+  el.textContent = res.ok
+    ? `${res.message || "连接成功"}${res.latencyMs != null ? `（${res.latencyMs}ms）` : ""}`
+    : `连接失败：${res.error || "未知错误"}`;
+}
+
+function syncLlmSummaryUI() {
+  const cfg = state.llmConfig || { activeProfileId: "", profiles: [] };
+  const active = (cfg.profiles || []).find((p) => p.id === cfg.activeProfileId) || null;
+  if ($("llm-settings-summary")) {
+    $("llm-settings-summary").textContent = active ? `${active.model || active.name} (${active.provider})` : "未配置";
+  }
+  const pill = $("inspire-llm-pill");
+  if (pill) {
+    pill.title = active
+      ? `AI 写词 (${active.model || active.name}) · 右键打开模型设置`
+      : "未配置 AI 写词模型，点击前往设置";
+    pill.classList.toggle("ready", Boolean(active));
+  }
+}
+
+function renderLlmProfiles() {
+  const list = $("llm-profile-list");
+  if (!list) return;
+  const cfg = state.llmConfig || { activeProfileId: "", profiles: [] };
+  list.innerHTML = "";
+  if (!cfg.profiles.length) {
+    const empty = document.createElement("div");
+    empty.className = "muted";
+    empty.style.cssText = "font-size:11.5px;padding:6px 2px;";
+    empty.textContent = "尚未添加 AI 辅助模型。添加本地 Ollama 或兼容 API 后，即可在「灵感」模式一句话自动写词，或在「原风翻唱」反推外部音频风格。";
+    list.appendChild(empty);
+    return;
+  }
+  for (const p of cfg.profiles) {
+    const active = p.id === cfg.activeProfileId;
+    const card = document.createElement("div");
+    card.className = `llm-profile-card${active ? " active" : ""}`;
+    const main = document.createElement("div");
+    main.className = "llm-profile-main";
+    const row = document.createElement("div");
+    row.className = "llm-profile-title-row";
+    const title = document.createElement("span");
+    title.className = "llm-profile-title";
+    title.textContent = p.model || p.name;
+    const provTag = document.createElement("span");
+    provTag.className = "llm-tag";
+    provTag.textContent = p.provider;
+    row.append(title, provTag);
+    if (active) {
+      const cur = document.createElement("span");
+      cur.className = "llm-tag current";
+      cur.textContent = "当前";
+      row.appendChild(cur);
+    }
+    const sub = document.createElement("div");
+    sub.className = "llm-profile-sub";
+    sub.textContent = `${p.name && p.name !== p.model ? `${p.name} · ` : ""}${p.baseUrl}${p.hasApiKey ? ` · ${p.apiKeyMasked}` : ""}`;
+    main.append(row, sub);
+
+    const acts = document.createElement("div");
+    acts.className = "llm-profile-actions";
+    const btnTest = document.createElement("button");
+    btnTest.type = "button";
+    btnTest.className = "llm-mini-btn";
+    btnTest.textContent = "测试";
+    btnTest.onclick = () => runLlmTest({ id: p.id, provider: p.provider });
+    acts.appendChild(btnTest);
+
+    if (!active) {
+      const btnUse = document.createElement("button");
+      btnUse.type = "button";
+      btnUse.className = "llm-mini-btn use";
+      btnUse.textContent = "使用";
+      btnUse.onclick = async () => {
+        try {
+          state.llmConfig = await api("/api/studio/llm/config/activate", { id: p.id });
+          syncLlmSummaryUI();
+          renderLlmProfiles();
+        } catch (err) { showLlmTestResult({ ok: false, error: err.message }); }
+      };
+      acts.appendChild(btnUse);
+    }
+
+    const btnEdit = document.createElement("button");
+    btnEdit.type = "button";
+    btnEdit.className = "llm-mini-btn";
+    btnEdit.textContent = "编辑";
+    btnEdit.onclick = () => openLlmForm(p);
+    const btnDel = document.createElement("button");
+    btnDel.type = "button";
+    btnDel.className = "llm-mini-btn danger";
+    btnDel.textContent = "删除";
+    btnDel.onclick = async () => {
+      try {
+        state.llmConfig = await api("/api/studio/llm/config/delete", { id: p.id });
+        if (llmUi.editingId === p.id) closeLlmForm();
+        syncLlmSummaryUI();
+        renderLlmProfiles();
+      } catch (err) { showLlmTestResult({ ok: false, error: err.message }); }
+    };
+    acts.append(btnEdit, btnDel);
+    card.append(main, acts);
+    list.appendChild(card);
+  }
+}
+
+async function loadLlmConfig() {
+  try {
+    state.llmConfig = await api("/api/studio/llm/config");
+    syncLlmSummaryUI();
+    renderLlmProfiles();
+  } catch { /* ignore if server does not expose llm config */ }
+}
+
+function closeLlmForm() {
+  llmUi.editingId = null;
+  llmUi.editingMaskedKey = "";
+  if ($("llm-form")) $("llm-form").hidden = true;
+  if ($("llm-models-error")) $("llm-models-error").hidden = true;
+}
+
+function resetLlmModelSelect() {
+  const sel = $("llm-model-select");
+  const inp = $("llm-model");
+  if (sel) {
+    sel.innerHTML = "";
+    sel.hidden = true;
+  }
+  if (inp) inp.hidden = false;
+}
+
+function openLlmForm(profile = null) {
+  showLlmTestResult(null);
+  $("llm-models-error").hidden = true;
+  resetLlmModelSelect();
+  if (profile) {
+    llmUi.editingId = profile.id;
+    llmUi.editingMaskedKey = profile.apiKeyMasked || "";
+    $("llm-form-title").textContent = "编辑模型配置";
+    $("llm-name").value = profile.name || "";
+    $("llm-provider").value = profile.provider || "openai";
+    $("llm-base-url").value = profile.baseUrl || "";
+    $("llm-api-key").type = profile.apiKeyMasked ? "text" : "password";
+    $("llm-api-key").value = profile.apiKeyMasked || "";
+    $("llm-api-key-label").textContent = "API Key（留空或保持不变则保留原 Key）";
+    $("llm-model").value = profile.model || "";
+  } else {
+    llmUi.editingId = null;
+    llmUi.editingMaskedKey = "";
+    $("llm-form-title").textContent = "添加模型配置";
+    $("llm-name").value = "";
+    $("llm-provider").value = "ollama";
+    $("llm-base-url").value = LLM_DEFAULTS.ollama.baseUrl;
+    $("llm-api-key").type = "password";
+    $("llm-api-key").value = "";
+    $("llm-api-key-label").textContent = LLM_DEFAULTS.ollama.keyLabel;
+    $("llm-model").value = LLM_DEFAULTS.ollama.model;
+  }
+  $("llm-form").hidden = false;
+  scheduleAutoFetchModels(60);
+}
+
+let llmAutoFetchTimer = null;
+function scheduleAutoFetchModels(delayMs = 450) {
+  clearTimeout(llmAutoFetchTimer);
+  llmAutoFetchTimer = setTimeout(() => {
+    if ($("llm-form")?.hidden) return;
+    const baseUrl = $("llm-base-url")?.value.trim() || "";
+    const provider = $("llm-provider")?.value || "openai";
+    const key = resolveLlmSubmitKey($("llm-api-key")?.value || "");
+    if (!/^https?:\/\/.+/i.test(baseUrl)) return;
+    if (provider !== "ollama" && !key && !llmUi.editingId) return;
+    fetchLlmModels({ silent: true });
+  }, delayMs);
+}
+
+async function fetchLlmModels(opts = {}) {
+  const baseUrl = $("llm-base-url").value.trim();
+  if (!/^https?:\/\/.+/i.test(baseUrl)) {
+    if (!opts.silent) {
+      $("llm-models-error").textContent = "请先填写有效的 http(s):// Base URL";
+      $("llm-models-error").hidden = false;
+    }
+    return;
+  }
+  const seq = ++llmUi.fetchSeq;
+  const btn = $("btn-llm-fetch-models");
+  btn.disabled = true;
+  btn.textContent = "拉取中...";
+  $("llm-models-error").hidden = true;
+  try {
+    const data = await api("/api/studio/llm/models", {
+      ...(llmUi.editingId ? { id: llmUi.editingId } : {}),
+      provider: $("llm-provider").value,
+      baseUrl,
+      apiKey: resolveLlmSubmitKey($("llm-api-key").value),
+    });
+    if (seq !== llmUi.fetchSeq) return;
+    const models = Array.isArray(data.models) ? data.models : [];
+    const sel = $("llm-model-select");
+    const inp = $("llm-model");
+    if (models.length && sel && inp) {
+      sel.innerHTML = "";
+      for (const m of models) {
+        const opt = document.createElement("option");
+        opt.value = m;
+        opt.textContent = m;
+        sel.appendChild(opt);
+      }
+      const customOpt = document.createElement("option");
+      customOpt.value = "__custom__";
+      customOpt.textContent = "手动输入模型名...";
+      sel.appendChild(customOpt);
+      const cur = inp.value.trim();
+      const picked = cur && models.includes(cur) ? cur : models[0];
+      sel.value = picked;
+      inp.value = picked;
+      sel.hidden = false;
+      inp.hidden = true;
+    } else {
+      resetLlmModelSelect();
+      if (!opts.silent) {
+        $("llm-models-error").textContent = "未拉取到模型，可手动输入模型名称";
+        $("llm-models-error").hidden = false;
+      }
+    }
+  } catch (err) {
+    if (seq !== llmUi.fetchSeq) return;
+    resetLlmModelSelect();
+    if (!opts.silent) {
+      $("llm-models-error").textContent = err.message;
+      $("llm-models-error").hidden = false;
+    }
+  } finally {
+    if (seq === llmUi.fetchSeq) {
+      btn.disabled = false;
+      btn.textContent = "刷新列表";
+    }
+  }
+}
+
+async function runLlmTest(payload) {
+  showLlmTestResult({ ok: true, message: "正在测试连接..." });
+  try {
+    const res = await api("/api/studio/llm/test", payload);
+    showLlmTestResult(res);
+  } catch (err) {
+    showLlmTestResult({ ok: false, error: err.message });
+  }
+}
+
+if ($("btn-llm-add")) $("btn-llm-add").onclick = () => openLlmForm(null);
+if ($("btn-llm-cancel")) $("btn-llm-cancel").onclick = closeLlmForm;
+if ($("llm-model-select")) {
+  $("llm-model-select").onchange = () => {
+    const val = $("llm-model-select").value;
+    if (val === "__custom__") {
+      $("llm-model-select").hidden = true;
+      $("llm-model").hidden = false;
+      $("llm-model").focus();
+    } else {
+      $("llm-model").value = val;
+    }
+  };
+}
+if ($("llm-provider")) {
+  $("llm-provider").onchange = () => {
+    const p = $("llm-provider").value;
+    const def = LLM_DEFAULTS[p] || LLM_DEFAULTS.openai;
+    resetLlmModelSelect();
+    if (!llmUi.editingId) {
+      $("llm-base-url").value = def.baseUrl;
+      $("llm-model").value = def.model;
+      $("llm-api-key-label").textContent = def.keyLabel;
+    }
+    scheduleAutoFetchModels(120);
+  };
+}
+if ($("llm-base-url")) {
+  $("llm-base-url").addEventListener("input", () => scheduleAutoFetchModels(500));
+  $("llm-base-url").addEventListener("change", () => scheduleAutoFetchModels(50));
+}
+if ($("llm-api-key")) {
+  $("llm-api-key").addEventListener("input", () => {
+    if (llmUi.editingMaskedKey && $("llm-api-key").value !== llmUi.editingMaskedKey) {
+      $("llm-api-key").type = "password";
+    }
+    scheduleAutoFetchModels(500);
+  });
+  $("llm-api-key").addEventListener("change", () => scheduleAutoFetchModels(50));
+}
+if ($("btn-llm-fetch-models")) $("btn-llm-fetch-models").onclick = () => fetchLlmModels({ silent: false });
+if ($("btn-llm-test")) {
+  $("btn-llm-test").onclick = () => runLlmTest({
+    ...(llmUi.editingId ? { id: llmUi.editingId } : {}),
+    provider: $("llm-provider").value,
+    baseUrl: $("llm-base-url").value.trim(),
+    apiKey: resolveLlmSubmitKey($("llm-api-key").value),
+    model: $("llm-model").value.trim(),
+  });
+}
+if ($("btn-llm-save")) {
+  $("btn-llm-save").onclick = async () => {
+    const btn = $("btn-llm-save");
+    btn.disabled = true;
+    try {
+      state.llmConfig = await api("/api/studio/llm/config/save", {
+        ...(llmUi.editingId ? { id: llmUi.editingId } : {}),
+        name: $("llm-name").value.trim(),
+        provider: $("llm-provider").value,
+        baseUrl: $("llm-base-url").value.trim(),
+        apiKey: resolveLlmSubmitKey($("llm-api-key").value),
+        model: $("llm-model").value.trim(),
+        activate: true,
+      });
+      closeLlmForm();
+      syncLlmSummaryUI();
+      renderLlmProfiles();
+      showLlmTestResult({ ok: true, message: "模型配置已保存并设为当前" });
+    } catch (err) {
+      showLlmTestResult({ ok: false, error: err.message });
+    } finally {
+      btn.disabled = false;
+    }
+  };
+}
+
+// Inline AI lyrics writer (Custom / Cover lyrics editor)
+const lyricsAi = { undo: [], redo: [], abort: null };
+
+function syncLyricsHistoryBtns() {
+  if ($("btn-lyrics-undo")) $("btn-lyrics-undo").hidden = lyricsAi.undo.length === 0;
+  if ($("btn-lyrics-redo")) $("btn-lyrics-redo").hidden = lyricsAi.redo.length === 0;
+}
+
+function setLyricsAiLoading(loading) {
+  if ($("lyrics-ai-skeleton")) $("lyrics-ai-skeleton").hidden = !loading;
+  if ($("btn-lyrics-ai-send")) $("btn-lyrics-ai-send").classList.toggle("loading", loading);
+}
+
+function toggleLyricsAiBar(forceOpen) {
+  const bar = $("lyrics-ai-bar");
+  const fab = $("btn-lyrics-ai");
+  if (!bar || !fab) return;
+  const open = typeof forceOpen === "boolean" ? forceOpen : bar.hidden;
+  if (open && !state.llmConfig?.activeProfileId) {
+    openModal("modal-settings");
+    if (!state.llmConfig?.profiles?.length) openLlmForm(null);
+    showLlmTestResult({ ok: false, error: "请先配置并启用一个 AI 写词模型" });
+    return;
+  }
+  bar.hidden = !open;
+  fab.classList.toggle("active", open);
+  if (open) $("lyrics-ai-prompt")?.focus();
+}
+
+function applyLlmExpansion(res, { overwriteCaption = false, fallbackCaption = "" } = {}) {
+  const prevLyrics = $("lyrics")?.value ?? "";
+  if ($("lyrics") && res.lyrics) {
+    if (prevLyrics !== res.lyrics) {
+      lyricsAi.undo.push(prevLyrics);
+      if (lyricsAi.undo.length > 20) lyricsAi.undo.shift();
+      lyricsAi.redo = [];
+      syncLyricsHistoryBtns();
+    }
+    $("lyrics").value = res.lyrics;
+  }
+  const nextCaption = res.caption || fallbackCaption;
+  if ($("caption") && nextCaption && (overwriteCaption || !$("caption").value.trim())) {
+    $("caption").value = nextCaption;
+    syncStyleChips();
+  }
+  if ($("bpm") && !$("bpm").value && res.bpm) $("bpm").value = String(res.bpm);
+  if ($("keyscale") && !$("keyscale").value && res.keyscale) $("keyscale").value = res.keyscale;
+  if ($("language") && !$("language").value && res.language) $("language").value = res.language;
+}
+
+async function runInspireLlmWrite() {
+  if (!state.llmConfig?.activeProfileId) {
+    openSettingsModal(true);
+    return;
+  }
+  const promptEl = $("inspire-prompt");
+  const idea = (promptEl?.value || "").trim();
+  if (!idea) {
+    showError("请先描述你想创作的音乐灵感（或按 Tab 采纳示例），再点击 AI 写词");
+    promptEl?.focus();
+    return;
+  }
+  const pill = $("inspire-llm-pill");
+  const skel = $("inspire-ai-skeleton");
+  if (pill?.classList.contains("loading")) return;
+  showError("");
+  if (pill) {
+    pill.disabled = true;
+    pill.classList.add("loading");
+  }
+  if (skel) skel.hidden = false;
+  try {
+    const res = await api("/api/studio/llm/inspire", {
+      prompt: idea,
+      instrumental: state.inspireInst,
+    });
+    const nextText = [res.caption, res.lyrics].filter(Boolean).join("\n\n") || idea;
+    if (promptEl) {
+      promptEl.value = nextText;
+      syncInspireHint();
+      promptEl.focus();
+    }
+    state.inspireExpanded = { text: nextText, data: res };
+    applyLlmExpansion(res, { overwriteCaption: true, fallbackCaption: idea });
+  } catch (err) {
+    showError(err.message);
+  } finally {
+    if (skel) skel.hidden = true;
+    if (pill) {
+      pill.disabled = false;
+      pill.classList.remove("loading");
+    }
+    syncLlmSummaryUI();
+  }
+}
+
+async function runInlineLyricsAi(customPrompt) {
+  if (lyricsAi.abort) {
+    lyricsAi.abort.abort();
+    return;
+  }
+  const promptEl = $("lyrics-ai-prompt");
+  const idea = (customPrompt ?? promptEl?.value ?? "").trim();
+  if (!idea) {
+    promptEl?.focus();
+    return;
+  }
+  if (promptEl && customPrompt !== undefined) promptEl.value = customPrompt;
+  if (!state.llmConfig?.activeProfileId) {
+    toggleLyricsAiBar(true);
+    return;
+  }
+  const ac = new AbortController();
+  lyricsAi.abort = ac;
+  setLyricsAiLoading(true);
+  showError("");
+  try {
+    const res = await api(
+      "/api/studio/llm/inspire",
+      {
+        prompt: idea,
+        instrumental: false,
+        styleHint: $("caption")?.value.trim() || "",
+        existingLyrics: $("lyrics")?.value.trim() || "",
+      },
+      "POST",
+      ac.signal,
+    );
+    applyLlmExpansion(res);
+    toggleLyricsAiBar(false);
+  } catch (err) {
+    if (err?.name !== "AbortError") showError(err.message);
+  } finally {
+    if (lyricsAi.abort === ac) lyricsAi.abort = null;
+    setLyricsAiLoading(false);
+  }
+}
+
+if ($("btn-lyrics-ai")) $("btn-lyrics-ai").onclick = () => toggleLyricsAiBar();
+if ($("btn-lyrics-ai-send")) $("btn-lyrics-ai-send").onclick = () => runInlineLyricsAi();
+if ($("lyrics-ai-prompt")) {
+  $("lyrics-ai-prompt").addEventListener("keydown", (e) => {
+    if (e.key === "Enter" && !e.shiftKey) {
+      e.preventDefault();
+      runInlineLyricsAi();
+    }
+  });
+}
+document.querySelectorAll(".lyrics-ai-chip").forEach((btn) => {
+  btn.onclick = () => runInlineLyricsAi(btn.dataset.prompt || btn.textContent.trim());
+});
+if ($("btn-lyrics-undo")) {
+  $("btn-lyrics-undo").onclick = () => {
+    if (!lyricsAi.undo.length || !$("lyrics")) return;
+    lyricsAi.redo.push($("lyrics").value);
+    $("lyrics").value = lyricsAi.undo.pop();
+    syncLyricsHistoryBtns();
+  };
+}
+if ($("btn-lyrics-redo")) {
+  $("btn-lyrics-redo").onclick = () => {
+    if (!lyricsAi.redo.length || !$("lyrics")) return;
+    lyricsAi.undo.push($("lyrics").value);
+    $("lyrics").value = lyricsAi.redo.pop();
+    syncLyricsHistoryBtns();
+  };
+}
+
+// Bottom drag-resize handles for all composer input boxes
+document.querySelectorAll(".box-resize-handle").forEach((handle) => {
+  handle.addEventListener("pointerdown", (e) => {
+    const target = $(handle.dataset.resizeTarget);
+    if (!target) return;
+    e.preventDefault();
+    const startY = e.clientY;
+    const startH = target.getBoundingClientRect().height;
+    handle.classList.add("dragging");
+    handle.setPointerCapture?.(e.pointerId);
+    const onMove = (ev) => {
+      const nextH = Math.max(64, Math.min(560, startH + (ev.clientY - startY)));
+      target.style.height = `${Math.round(nextH)}px`;
+      target.style.flex = "none";
+    };
+    const onUp = () => {
+      handle.classList.remove("dragging");
+      window.removeEventListener("pointermove", onMove);
+      window.removeEventListener("pointerup", onUp);
+      window.removeEventListener("pointercancel", onUp);
+    };
+    window.addEventListener("pointermove", onMove);
+    window.addEventListener("pointerup", onUp);
+    window.addEventListener("pointercancel", onUp);
+  });
+});
+
 // Init
 api("/api/studio-config")
   .then((cfg) => {
@@ -2820,6 +5427,10 @@ api("/api/studio-config")
     }
   })
   .catch(() => {});
+setMode("inspire");
+syncInspireHint();
+syncInspireInstUI();
+loadLlmConfig();
 refreshStatus();
 syncFilterUI();
 loadLibrary().catch((err) => showError(err.message));

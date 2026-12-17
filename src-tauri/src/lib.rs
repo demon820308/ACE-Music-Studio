@@ -73,11 +73,16 @@ fn build_bootstrap_state(
 }
 
 #[tauri::command]
-fn get_bootstrap_state(state: State<'_, AppState>) -> BootstrapState {
-    let cfg = state.config.lock().unwrap().clone();
-    let needs_onboarding = *state.needs_onboarding.lock().unwrap();
-    let is_ui_running = state.supervisor.lock().unwrap().is_ui_alive();
-    build_bootstrap_state(cfg, needs_onboarding, is_ui_running)
+async fn get_bootstrap_state(app: AppHandle) -> Result<BootstrapState, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        let state = app.state::<AppState>();
+        let cfg = state.config.lock().unwrap().clone();
+        let needs_onboarding = *state.needs_onboarding.lock().unwrap();
+        let is_ui_running = state.supervisor.lock().unwrap().is_ui_alive();
+        build_bootstrap_state(cfg, needs_onboarding, is_ui_running)
+    })
+    .await
+    .map_err(|e| format!("读取状态任务异常：{e}"))
 }
 
 #[tauri::command]
@@ -200,12 +205,17 @@ async fn install_engine(
     state: State<'_, AppState>,
 ) -> Result<BootstrapState, String> {
     let cfg = state.config.lock().unwrap().clone();
-    // Stop running services before replacing the engine binary on Windows.
-    state.supervisor.lock().unwrap().stop_all(&cfg);
-
     let cfg_clone = cfg.clone();
+    let app_clone = app.clone();
     tauri::async_runtime::spawn_blocking(move || {
-        installer::install_or_update_engine(&app, &cfg_clone)
+        // Stop running services before replacing the engine binary on Windows.
+        app_clone
+            .state::<AppState>()
+            .supervisor
+            .lock()
+            .unwrap()
+            .stop_all(&cfg_clone);
+        installer::install_or_update_engine(&app_clone, &cfg_clone)
     })
     .await
     .map_err(|e| format!("引擎安装任务异常：{e}"))??;
@@ -244,22 +254,33 @@ async fn install_models(
 }
 
 #[tauri::command]
-fn clean_cache(state: State<'_, AppState>) -> Result<CleanCacheResult, String> {
+async fn clean_cache(state: State<'_, AppState>) -> Result<CleanCacheResult, String> {
     let cfg = state.config.lock().unwrap().clone();
-    diagnostics::clean_cache(&cfg)
+    tauri::async_runtime::spawn_blocking(move || diagnostics::clean_cache(&cfg))
+        .await
+        .map_err(|e| format!("清理缓存任务异常：{e}"))?
 }
 
 #[tauri::command]
-fn export_diagnostics(state: State<'_, AppState>) -> Result<String, String> {
+async fn export_diagnostics(state: State<'_, AppState>) -> Result<String, String> {
     let cfg = state.config.lock().unwrap().clone();
-    diagnostics::export_diagnostics(&cfg).map(|p| p.display().to_string())
+    tauri::async_runtime::spawn_blocking(move || {
+        diagnostics::export_diagnostics(&cfg).map(|p| p.display().to_string())
+    })
+    .await
+    .map_err(|e| format!("导出诊断任务异常：{e}"))?
 }
 
 #[tauri::command]
-fn launch_studio(state: State<'_, AppState>) -> Result<String, String> {
+async fn launch_studio(app: AppHandle, state: State<'_, AppState>) -> Result<String, String> {
     let cfg = state.config.lock().unwrap().clone();
-    let mut sup = state.supervisor.lock().unwrap();
-    sup.start_services(&cfg)
+    tauri::async_runtime::spawn_blocking(move || {
+        let app_state = app.state::<AppState>();
+        let mut sup = app_state.supervisor.lock().unwrap();
+        sup.start_services(&cfg)
+    })
+    .await
+    .map_err(|e| format!("启动服务任务异常：{e}"))?
 }
 
 #[tauri::command]
