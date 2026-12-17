@@ -1,0 +1,25 @@
+# Upstream binary, isolated runtime, models, caches and outputs (auto-downloaded on first run)
+bin/
+models/
+runtime/
+uv-cache/
+output/
+tmp/
+.hf-cache/
+.config/
+.local/
+
+# Local user config and backups
+config.env
+*.bak
+__pycache__/
+*.pyc
+
+# Local workspace agent/legacy files
+.agents/
+.yoyo/
+src-tauri/target/
+启动ACE-Music网页端.bat
+启动新版WebUI.bat
+停止ACE-Music服务.bat
+检查ACE-Music更新.bat
