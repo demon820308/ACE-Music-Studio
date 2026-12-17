@@ -8,15 +8,20 @@ use crate::{platform, AppState};
 
 pub fn setup_tray(app: &AppHandle) -> tauri::Result<()> {
     let show_item = MenuItem::with_id(app, "show", "显示 ACE Music Studio", true, None::<&str>)?;
+    let settings_item = MenuItem::with_id(app, "settings", "设置与环境管理", true, None::<&str>)?;
     let open_out_item = MenuItem::with_id(app, "open_output", "打开作品目录", true, None::<&str>)?;
     let quit_item = MenuItem::with_id(app, "quit", "彻底退出并释放显存", true, None::<&str>)?;
-    let menu = Menu::with_items(app, &[&show_item, &open_out_item, &quit_item])?;
+    let menu = Menu::with_items(
+        app,
+        &[&show_item, &settings_item, &open_out_item, &quit_item],
+    )?;
 
     let mut builder = TrayIconBuilder::new()
         .menu(&menu)
         .tooltip("ACE Music Studio")
         .on_menu_event(|app, event| match event.id.as_ref() {
             "show" => show_main_window(app),
+            "settings" => open_settings_view(app),
             "open_output" => {
                 let state = app.state::<AppState>();
                 let cfg = state.config.lock().unwrap().clone();
@@ -56,5 +61,28 @@ pub fn show_main_window(app: &AppHandle) {
         let _ = win.show();
         let _ = win.unminimize();
         let _ = win.set_focus();
+    }
+}
+
+pub fn open_settings_view(app: &AppHandle) {
+    if let Some(win) = app.get_webview_window("main") {
+        let target = desktop_settings_url();
+        if let Ok(url) = tauri::Url::parse(target) {
+            let _ = win.navigate(url);
+        }
+        let _ = win.show();
+        let _ = win.unminimize();
+        let _ = win.set_focus();
+    }
+}
+
+fn desktop_settings_url() -> &'static str {
+    #[cfg(target_os = "windows")]
+    {
+        "http://tauri.localhost/#settings"
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        "tauri://localhost/#settings"
     }
 }

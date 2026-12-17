@@ -1,0 +1,825 @@
+use flate2::read::GzDecoder;
+use reqwest::blocking::Client;
+use reqwest::header::RANGE;
+use serde::Serialize;
+use sha2::{Digest, Sha256};
+use std::fs::{self, File, OpenOptions};
+use std::io::{BufRead, BufReader, Read, Write};
+use std::path::{Component, Path, PathBuf};
+use std::process::{Command, Stdio};
+use std::time::{Duration, Instant};
+use tar::Archive;
+use tauri::{AppHandle, Emitter};
+use zip::ZipArchive;
+
+use crate::config::StudioConfig;
+use crate::diagnostics::read_local_engine_version;
+use crate::platform::{self, upstream};
+
+const OFFICIAL_RELEASE_BASE: &str =
+    "https://github.com/ACE-Music/ACE-Music-V1-Flash/releases/latest/download";
+const LATEST_RELEASE_API: &str =
+    "https://api.github.com/repos/ACE-Music/ACE-Music-V1-Flash/releases/latest";
+const GH_MIRRORS: &[&str] = &[
+    "https://gh-proxy.com",
+    "https://v6.gh-proxy.org",
+    "https://ghfast.top",
+];
+
+#[derive(Debug, Clone, Serialize)]
+pub struct NetworkProbeResult {
+    pub using_proxy: bool,
+    pub github_direct_ok: bool,
+    pub huggingface_direct_ok: bool,
+    pub recommended_release_base: String,
+    pub recommended_model_source: String,
+    pub recommended_hf_endpoint: Option<String>,
+    pub recommended_pypi_index: Option<String>,
+    pub recommended_uv_python_mirror: Option<String>,
+    pub summary: String,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct EngineUpdateInfo {
+    pub local_version: Option<String>,
+    pub latest_version: Option<String>,
+    pub update_available: bool,
+    pub message: String,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct InstallerProgress {
+    pub stage: String,
+    pub percent: Option<f64>,
+    pub downloaded_bytes: u64,
+    pub total_bytes: Option<u64>,
+    pub speed_mb_s: Option<f64>,
+    pub eta_sec: Option<u64>,
+    pub message: String,
+    pub done: bool,
+    pub error: Option<String>,
+}
+
+fn build_http_client(proxy: Option<&str>, timeout_secs: u64) -> Result<Client, String> {
+    let mut builder = Client::builder()
+        .user_agent(format!("ACE-Music-Studio/{}", env!("CARGO_PKG_VERSION")))
+        .connect_timeout(Duration::from_secs(12))
+        .timeout(Duration::from_secs(timeout_secs));
+    if let Some(p) = proxy.map(str::trim).filter(|s| !s.is_empty()) {
+        let parsed = reqwest::Proxy::all(p).map_err(|e| format!("代理地址无效（{p}）：{e}"))?;
+        builder = builder.proxy(parsed);
+    }
+    builder
+        .build()
+        .map_err(|e| format!("初始化 HTTP 客户端失败：{e}"))
+}
+
+fn url_reachable(client: &Client, url: &str) -> bool {
+    match client.get(url).timeout(Duration::from_secs(5)).send() {
+        Ok(resp) => resp.status().is_success() || resp.status().is_redirection(),
+        Err(_) => false,
+    }
+}
+
+pub fn probe_network(proxy: Option<&str>) -> Result<NetworkProbeResult, String> {
+    let using_proxy = proxy.map(|s| !s.trim().is_empty()).unwrap_or(false);
+    let client = build_http_client(proxy, 8)?;
+
+    if using_proxy {
+        return Ok(NetworkProbeResult {
+            using_proxy: true,
+            github_direct_ok: true,
+            huggingface_direct_ok: true,
+            recommended_release_base: OFFICIAL_RELEASE_BASE.to_string(),
+            recommended_model_source: "huggingface".to_string(),
+            recommended_hf_endpoint: None,
+            recommended_pypi_index: None,
+            recommended_uv_python_mirror: None,
+            summary: "已配置 HTTP 代理，将通过代理访问官方源。".to_string(),
+        });
+    }
+
+    let asset = upstream::resolve_engine_asset(platform::current_os(), platform::current_arch())
+        .map(|a| a.sha256_name)
+        .unwrap_or("acemusic-windows-amd64.zip.sha256");
+
+    let gh_direct = url_reachable(&client, &format!("{OFFICIAL_RELEASE_BASE}/{asset}"));
+    let mut release_base = OFFICIAL_RELEASE_BASE.to_string();
+    let mut uv_mirror = None;
+    if !gh_direct {
+        for m in GH_MIRRORS {
+            let candidate = format!("{m}/{OFFICIAL_RELEASE_BASE}");
+            if url_reachable(&client, &format!("{candidate}/{asset}")) {
+                release_base = candidate;
+                uv_mirror = Some(format!(
+                    "{m}/https://github.com/astral-sh/python-build-standalone/releases/download"
+                ));
+                break;
+            }
+        }
+    }
+
+    let hf_direct = url_reachable(&client, "https://huggingface.co");
+    let (model_source, hf_endpoint, pypi_index) = if hf_direct {
+        ("huggingface".to_string(), None, None)
+    } else {
+        let tuna = "https://pypi.tuna.tsinghua.edu.cn/simple";
+        let pypi = if url_reachable(&client, tuna) {
+            tuna
+        } else {
+            "https://mirrors.aliyun.com/pypi/simple/"
+        };
+        (
+            "modelscope".to_string(),
+            Some("https://hf-mirror.com".to_string()),
+            Some(pypi.to_string()),
+        )
+    };
+
+    let summary = if gh_direct && hf_direct {
+        "直连 GitHub 与 HuggingFace 畅通，将优先使用官方源。".to_string()
+    } else if !hf_direct {
+        "检测到当前为国内直连环境，已自动启用 ModelScope 模型源、国内 PyPI 与 GitHub 镜像加速。".to_string()
+    } else {
+        "HuggingFace 畅通，GitHub Releases 已自动切换加速镜像。".to_string()
+    };
+
+    Ok(NetworkProbeResult {
+        using_proxy: false,
+        github_direct_ok: gh_direct,
+        huggingface_direct_ok: hf_direct,
+        recommended_release_base: release_base,
+        recommended_model_source: model_source,
+        recommended_hf_endpoint: hf_endpoint,
+        recommended_pypi_index: pypi_index,
+        recommended_uv_python_mirror: uv_mirror,
+        summary,
+    })
+}
+
+pub fn normalize_version(raw: &str) -> String {
+    raw.split_whitespace()
+        .last()
+        .unwrap_or(raw)
+        .trim()
+        .trim_start_matches('v')
+        .to_string()
+}
+
+pub fn check_engine_update(cfg: &StudioConfig) -> Result<EngineUpdateInfo, String> {
+    let local_version = read_local_engine_version(cfg);
+    let client = build_http_client(cfg.http_proxy.as_deref(), 12)?;
+
+    let resp = client.get(LATEST_RELEASE_API).send();
+    let latest_version = match resp {
+        Ok(r) if r.status().is_success() => r
+            .json::<serde_json::Value>()
+            .ok()
+            .and_then(|v| v.get("tag_name").and_then(|t| t.as_str()).map(String::from)),
+        _ => None,
+    };
+
+    let Some(latest) = latest_version else {
+        return Ok(EngineUpdateInfo {
+            local_version,
+            latest_version: None,
+            update_available: false,
+            message: "无法连接 GitHub API 获取最新版本号（仍可直接点击下载/更新引擎，将自动尝试国内镜像）。".to_string(),
+        });
+    };
+
+    let update_available = match &local_version {
+        Some(local) => normalize_version(local) != normalize_version(&latest),
+        None => true,
+    };
+
+    let message = match (&local_version, update_available) {
+        (None, _) => format!("本地未安装引擎，最新版本为 {latest}。"),
+        (Some(loc), true) => format!("发现新版本 {latest}（当前：{loc}）。"),
+        (Some(loc), false) => format!("当前已是最新版本（{loc}）。"),
+    };
+
+    Ok(EngineUpdateInfo {
+        local_version,
+        latest_version: Some(latest),
+        update_available,
+        message,
+    })
+}
+
+fn emit_progress(app: &AppHandle, progress: InstallerProgress) {
+    let _ = app.emit("installer-progress", progress);
+}
+
+fn sha256_file_hex(path: &Path) -> Result<String, String> {
+    let mut f = File::open(path).map_err(|e| format!("打开文件校验失败：{e}"))?;
+    let mut hasher = Sha256::new();
+    let mut buf = [0u8; 65536];
+    loop {
+        let n = f.read(&mut buf).map_err(|e| format!("读取文件校验失败：{e}"))?;
+        if n == 0 {
+            break;
+        }
+        hasher.update(&buf[..n]);
+    }
+    Ok(format!("{:x}", hasher.finalize()))
+}
+
+pub fn is_safe_archive_path(path: &Path) -> bool {
+    !path.as_os_str().is_empty()
+        && path
+            .components()
+            .all(|c| matches!(c, Component::Normal(_) | Component::CurDir))
+}
+
+fn extract_binary_from_archive(
+    archive_path: &Path,
+    binary_name: &str,
+    dest_temp: &Path,
+) -> Result<(), String> {
+    let name_lower = archive_path
+        .file_name()
+        .and_then(|s| s.to_str())
+        .unwrap_or("")
+        .to_ascii_lowercase();
+
+    if name_lower.ends_with(".zip") {
+        let file = File::open(archive_path).map_err(|e| format!("打开 ZIP 失败：{e}"))?;
+        let mut archive = ZipArchive::new(file).map_err(|e| format!("解析 ZIP 失败：{e}"))?;
+        for i in 0..archive.len() {
+            let mut entry = archive
+                .by_index(i)
+                .map_err(|e| format!("读取 ZIP 条目失败：{e}"))?;
+            let Some(enclosed) = entry.enclosed_name().map(PathBuf::from) else {
+                continue;
+            };
+            if !entry.is_file() || !is_safe_archive_path(&enclosed) {
+                continue;
+            }
+            if enclosed.file_name().and_then(|n| n.to_str()) == Some(binary_name) {
+                let mut out =
+                    File::create(dest_temp).map_err(|e| format!("创建临时引擎文件失败：{e}"))?;
+                std::io::copy(&mut entry, &mut out)
+                    .map_err(|e| format!("解压引擎文件失败：{e}"))?;
+                out.sync_all()
+                    .map_err(|e| format!("刷新引擎文件失败：{e}"))?;
+                return Ok(());
+            }
+        }
+        Err(format!("压缩包内未找到 {binary_name}"))
+    } else if name_lower.ends_with(".tar.gz") {
+        let file = File::open(archive_path).map_err(|e| format!("打开 tar.gz 失败：{e}"))?;
+        let gz = GzDecoder::new(file);
+        let mut archive = Archive::new(gz);
+        let entries = archive
+            .entries()
+            .map_err(|e| format!("解析 tar.gz 失败：{e}"))?;
+        for item in entries {
+            let mut entry = item.map_err(|e| format!("读取 tar 条目失败：{e}"))?;
+            let path = entry
+                .path()
+                .map_err(|e| format!("读取 tar 路径失败：{e}"))?
+                .into_owned();
+            if !is_safe_archive_path(&path) {
+                continue;
+            }
+            if path.file_name().and_then(|n| n.to_str()) == Some(binary_name) {
+                let mut out =
+                    File::create(dest_temp).map_err(|e| format!("创建临时引擎文件失败：{e}"))?;
+                std::io::copy(&mut entry, &mut out)
+                    .map_err(|e| format!("解压引擎文件失败：{e}"))?;
+                out.sync_all()
+                    .map_err(|e| format!("刷新引擎文件失败：{e}"))?;
+                return Ok(());
+            }
+        }
+        Err(format!("压缩包内未找到 {binary_name}"))
+    } else {
+        Err(format!("不支持的归档格式：{}", archive_path.display()))
+    }
+}
+
+/// Downloads, SHA-256 verifies, and atomically installs `acemusic` with HTTP Range resume.
+pub fn install_or_update_engine(app: &AppHandle, cfg: &StudioConfig) -> Result<PathBuf, String> {
+    let data_dir = cfg
+        .data_dir
+        .clone()
+        .ok_or_else(|| "请先选择数据目录后再安装引擎".to_string())?;
+    let asset = upstream::resolve_engine_asset(platform::current_os(), platform::current_arch())?;
+
+    let bin_dir = data_dir.join("bin");
+    let cache_dir = data_dir.join("tmp");
+    fs::create_dir_all(&bin_dir).map_err(|e| format!("创建 bin 目录失败：{e}"))?;
+    fs::create_dir_all(&cache_dir).map_err(|e| format!("创建缓存目录失败：{e}"))?;
+
+    let part_path = cache_dir.join(format!("{}.part", asset.archive_name));
+    let client = build_http_client(cfg.http_proxy.as_deref(), 60)?;
+
+    let mut candidates = vec![OFFICIAL_RELEASE_BASE.to_string()];
+    if cfg.http_proxy.as_deref().map(str::trim).unwrap_or("").is_empty() {
+        for m in GH_MIRRORS {
+            candidates.push(format!("{m}/{OFFICIAL_RELEASE_BASE}"));
+        }
+    }
+
+    let mut last_err = String::new();
+    let mut verified = false;
+
+    for base in &candidates {
+        emit_progress(
+            app,
+            InstallerProgress {
+                stage: "engine_download".to_string(),
+                percent: Some(0.0),
+                downloaded_bytes: 0,
+                total_bytes: None,
+                speed_mb_s: None,
+                eta_sec: None,
+                message: format!("正在连接下载源：{base}"),
+                done: false,
+                error: None,
+            },
+        );
+
+        let sha_url = format!("{base}/{}", asset.sha256_name);
+        let sha_raw = match client.get(&sha_url).timeout(Duration::from_secs(15)).send() {
+            Ok(r) if r.status().is_success() => match r.text() {
+                Ok(t) => t,
+                Err(e) => {
+                    last_err = format!("读取校验文件失败：{e}");
+                    continue;
+                }
+            },
+            Ok(r) => {
+                last_err = format!("校验文件返回状态码 {}", r.status());
+                continue;
+            }
+            Err(e) => {
+                last_err = format!("连接源失败：{e}");
+                continue;
+            }
+        };
+
+        let expected_sha = match upstream::parse_sha256_manifest(&sha_raw) {
+            Ok(h) => h,
+            Err(e) => {
+                last_err = e;
+                continue;
+            }
+        };
+
+        // Reuse already-complete cached download if SHA-256 matches.
+        if part_path.is_file() {
+            if let Ok(existing_sha) = sha256_file_hex(&part_path) {
+                if existing_sha == expected_sha {
+                    emit_progress(
+                        app,
+                        InstallerProgress {
+                            stage: "engine_verify".to_string(),
+                            percent: Some(100.0),
+                            downloaded_bytes: fs::metadata(&part_path).map(|m| m.len()).unwrap_or(0),
+                            total_bytes: fs::metadata(&part_path).map(|m| m.len()).ok(),
+                            speed_mb_s: None,
+                            eta_sec: Some(0),
+                            message: "命中本地完整缓存且 SHA-256 校验通过，直接安装。".to_string(),
+                            done: false,
+                            error: None,
+                        },
+                    );
+                    verified = true;
+                    break;
+                }
+            }
+        }
+
+        let download_url = format!("{base}/{}", asset.archive_name);
+        match resumable_download(app, &client, &download_url, &part_path) {
+            Ok(()) => {
+                emit_progress(
+                    app,
+                    InstallerProgress {
+                        stage: "engine_verify".to_string(),
+                        percent: Some(100.0),
+                        downloaded_bytes: fs::metadata(&part_path).map(|m| m.len()).unwrap_or(0),
+                        total_bytes: fs::metadata(&part_path).map(|m| m.len()).ok(),
+                        speed_mb_s: None,
+                        eta_sec: Some(0),
+                        message: "下载完成，正在执行 SHA-256 完整性校验...".to_string(),
+                        done: false,
+                        error: None,
+                    },
+                );
+                match sha256_file_hex(&part_path) {
+                    Ok(actual) if actual == expected_sha => {
+                        verified = true;
+                        break;
+                    }
+                    Ok(actual) => {
+                        let _ = fs::remove_file(&part_path);
+                        last_err = format!("SHA-256 不匹配（期望 {expected_sha}，实际 {actual}）");
+                    }
+                    Err(e) => {
+                        last_err = e;
+                    }
+                }
+            }
+            Err(e) => {
+                last_err = e;
+            }
+        }
+    }
+
+    if !verified {
+        let msg = format!("所有下载源均失败：{last_err}");
+        emit_progress(
+            app,
+            InstallerProgress {
+                stage: "engine_download".to_string(),
+                percent: None,
+                downloaded_bytes: 0,
+                total_bytes: None,
+                speed_mb_s: None,
+                eta_sec: None,
+                message: msg.clone(),
+                done: true,
+                error: Some(msg.clone()),
+            },
+        );
+        return Err(msg);
+    }
+
+    emit_progress(
+        app,
+        InstallerProgress {
+            stage: "engine_extract".to_string(),
+            percent: Some(100.0),
+            downloaded_bytes: 0,
+            total_bytes: None,
+            speed_mb_s: None,
+            eta_sec: None,
+            message: "SHA-256 校验通过，正在解压并替换引擎...".to_string(),
+            done: false,
+            error: None,
+        },
+    );
+
+    let archive_path = cache_dir.join(asset.archive_name);
+    if archive_path.exists() {
+        let _ = fs::remove_file(&archive_path);
+    }
+    fs::rename(&part_path, &archive_path).map_err(|e| format!("重命名归档文件失败：{e}"))?;
+
+    let dest = bin_dir.join(asset.binary_name);
+    let temp_dest = bin_dir.join(format!(".{}.new", asset.binary_name));
+    let backup_dest = bin_dir.join(format!("{}.previous", asset.binary_name));
+
+    extract_binary_from_archive(&archive_path, asset.binary_name, &temp_dest)?;
+
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = fs::set_permissions(&temp_dest, fs::Permissions::from_mode(0o755));
+    }
+
+    if dest.exists() {
+        let _ = fs::remove_file(&backup_dest);
+        fs::rename(&dest, &backup_dest).map_err(|e| {
+            format!("无法替换当前引擎（请确认推理服务已停止）：{e}")
+        })?;
+    }
+    if let Err(e) = fs::rename(&temp_dest, &dest) {
+        // Roll back previous binary if atomic replace fails.
+        if backup_dest.exists() && !dest.exists() {
+            let _ = fs::rename(&backup_dest, &dest);
+        }
+        return Err(format!("安装新引擎失败：{e}"));
+    }
+
+    let _ = fs::remove_file(&archive_path);
+
+    emit_progress(
+        app,
+        InstallerProgress {
+            stage: "engine_done".to_string(),
+            percent: Some(100.0),
+            downloaded_bytes: 0,
+            total_bytes: None,
+            speed_mb_s: None,
+            eta_sec: Some(0),
+            message: format!("推理引擎安装完成：{}", dest.display()),
+            done: true,
+            error: None,
+        },
+    );
+
+    Ok(dest)
+}
+
+fn resumable_download(
+    app: &AppHandle,
+    client: &Client,
+    url: &str,
+    part_path: &Path,
+) -> Result<(), String> {
+    let mut existing = fs::metadata(part_path).map(|m| m.len()).unwrap_or(0);
+    let mut req = client.get(url).timeout(Duration::from_secs(600));
+    if existing > 0 {
+        req = req.header(RANGE, format!("bytes={existing}-"));
+    }
+
+    let mut resp = req.send().map_err(|e| format!("下载请求失败：{e}"))?;
+    if resp.status().as_u16() == 416 {
+        let _ = fs::remove_file(part_path);
+        existing = 0;
+        resp = client
+            .get(url)
+            .timeout(Duration::from_secs(600))
+            .send()
+            .map_err(|e| format!("重新下载请求失败：{e}"))?;
+    }
+
+    if !resp.status().is_success() && resp.status().as_u16() != 206 {
+        return Err(format!("下载返回 HTTP {}", resp.status()));
+    }
+
+    let is_partial = resp.status().as_u16() == 206 && existing > 0;
+    let offset = if is_partial { existing } else { 0 };
+    let total_bytes = resp
+        .content_length()
+        .map(|len| if is_partial { offset + len } else { len });
+
+    let mut out = if is_partial {
+        OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(part_path)
+            .map_err(|e| format!("打开续传文件失败：{e}"))?
+    } else {
+        File::create(part_path).map_err(|e| format!("创建下载缓存文件失败：{e}"))?
+    };
+
+    let mut buf = [0u8; 65536];
+    let started = Instant::now();
+    let mut last_emit = Instant::now() - Duration::from_secs(1);
+    let mut session_bytes: u64 = 0;
+
+    loop {
+        let n = resp.read(&mut buf).map_err(|e| format!("读取下载流失败：{e}"))?;
+        if n == 0 {
+            break;
+        }
+        out.write_all(&buf[..n])
+            .map_err(|e| format!("写入下载缓存失败：{e}"))?;
+        session_bytes += n as u64;
+
+        if last_emit.elapsed() >= Duration::from_millis(200) {
+            last_emit = Instant::now();
+            let downloaded = offset + session_bytes;
+            let elapsed = started.elapsed().as_secs_f64().max(0.05);
+            let bps = (session_bytes as f64) / elapsed;
+            let speed_mb_s = bps / (1024.0 * 1024.0);
+            let percent = total_bytes.map(|t| ((downloaded as f64) * 100.0 / (t.max(1) as f64)).min(100.0));
+            let eta_sec = total_bytes
+                .filter(|_| bps > 1.0)
+                .map(|t| ((t.saturating_sub(downloaded) as f64) / bps).ceil() as u64);
+
+            emit_progress(
+                app,
+                InstallerProgress {
+                    stage: "engine_download".to_string(),
+                    percent,
+                    downloaded_bytes: downloaded,
+                    total_bytes,
+                    speed_mb_s: Some((speed_mb_s * 100.0).round() / 100.0),
+                    eta_sec,
+                    message: format!(
+                        "正在下载引擎... {:.1} MB{}",
+                        downloaded as f64 / (1024.0 * 1024.0),
+                        total_bytes
+                            .map(|t| format!(" / {:.1} MB", t as f64 / (1024.0 * 1024.0)))
+                            .unwrap_or_default()
+                    ),
+                    done: false,
+                    error: None,
+                },
+            );
+        }
+    }
+
+    out.sync_all().map_err(|e| format!("落盘下载缓存失败：{e}"))?;
+    Ok(())
+}
+
+/// Runs `acemusic setup` then `acemusic download`, streaming progress lines to the desktop UI.
+pub fn setup_runtime_and_models(
+    app: &AppHandle,
+    cfg: &StudioConfig,
+    precision: Option<&str>,
+) -> Result<(), String> {
+    let data_dir = cfg
+        .data_dir
+        .clone()
+        .ok_or_else(|| "请先选择数据目录".to_string())?;
+    let engine = platform::paths::engine_path_in(&data_dir, platform::current_os());
+    if !engine.is_file() {
+        return Err("尚未安装推理引擎，请先下载引擎。".to_string());
+    }
+    let models_dir = cfg
+        .resolved_models_dir()
+        .unwrap_or_else(|| data_dir.join("models"));
+    let out_dir = cfg
+        .resolved_out_dir()
+        .unwrap_or_else(|| data_dir.join("output"));
+    fs::create_dir_all(&models_dir).map_err(|e| format!("创建模型目录失败：{e}"))?;
+    fs::create_dir_all(&out_dir).map_err(|e| format!("创建输出目录失败：{e}"))?;
+
+    let net = probe_network(cfg.http_proxy.as_deref()).ok();
+    let effective_source = match cfg.model_source.as_str() {
+        "huggingface" | "modelscope" => cfg.model_source.clone(),
+        _ => net
+            .as_ref()
+            .map(|n| n.recommended_model_source.clone())
+            .unwrap_or_else(|| "auto".to_string()),
+    };
+
+    for (stage, subcmd, label) in [
+        ("runtime_setup", "setup", "准备独立 Python 运行环境"),
+        ("model_download", "download", "下载核心音乐生成模型"),
+    ] {
+        emit_progress(
+            app,
+            InstallerProgress {
+                stage: stage.to_string(),
+                percent: None,
+                downloaded_bytes: 0,
+                total_bytes: None,
+                speed_mb_s: None,
+                eta_sec: None,
+                message: format!("开始{label}（源：{effective_source}）..."),
+                done: false,
+                error: None,
+            },
+        );
+
+        let mut cmd = Command::new(&engine);
+        cmd.arg(subcmd)
+            .arg("--models")
+            .arg(&models_dir)
+            .arg("--source")
+            .arg(&effective_source);
+
+        if let Some(prec) = precision.map(str::trim).filter(|s| !s.is_empty() && *s != "auto") {
+            cmd.arg("--precision").arg(prec);
+        }
+
+        cmd.env("ACEMUSIC_RUNTIME_DIR", data_dir.join("runtime"))
+            .env("UV_CACHE_DIR", data_dir.join("uv-cache"))
+            .env("HF_HOME", out_dir.join(".hf-cache"))
+            .env("ACEMUSIC_MODEL_SOURCE", &effective_source);
+
+        if let Some(proxy) = cfg.http_proxy.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+            cmd.env("HTTP_PROXY", proxy).env("HTTPS_PROXY", proxy);
+        } else if let Some(n) = &net {
+            if let Some(hf) = &n.recommended_hf_endpoint {
+                cmd.env("HF_ENDPOINT", hf);
+            }
+            if let Some(pypi) = &n.recommended_pypi_index {
+                cmd.env("UV_DEFAULT_INDEX", pypi)
+                    .env("UV_INDEX_URL", pypi)
+                    .env("PIP_INDEX_URL", pypi);
+            }
+            if let Some(uv_py) = &n.recommended_uv_python_mirror {
+                cmd.env("UV_PYTHON_INSTALL_MIRROR", uv_py);
+            }
+        }
+
+        #[cfg(windows)]
+        {
+            use std::os::windows::process::CommandExt;
+            cmd.creation_flags(0x0800_0000);
+        }
+
+        cmd.stdout(Stdio::piped()).stderr(Stdio::piped());
+        let mut child = cmd
+            .spawn()
+            .map_err(|e| format!("执行 acemusic {subcmd} 失败：{e}"))?;
+
+        let stderr = child.stderr.take();
+        let app_clone = app.clone();
+        let stage_str = stage.to_string();
+        let stderr_thread = std::thread::spawn(move || {
+            let mut last_line = String::new();
+            if let Some(err_stream) = stderr {
+                let reader = BufReader::new(err_stream);
+                for line in reader.lines().map_while(Result::ok) {
+                    let trimmed = line.trim();
+                    if !trimmed.is_empty() {
+                        last_line = trimmed.to_string();
+                        emit_progress(
+                            &app_clone,
+                            InstallerProgress {
+                                stage: stage_str.clone(),
+                                percent: None,
+                                downloaded_bytes: 0,
+                                total_bytes: None,
+                                speed_mb_s: None,
+                                eta_sec: None,
+                                message: trimmed.to_string(),
+                                done: false,
+                                error: None,
+                            },
+                        );
+                    }
+                }
+            }
+            last_line
+        });
+
+        if let Some(out_stream) = child.stdout.take() {
+            let reader = BufReader::new(out_stream);
+            for line in reader.lines().map_while(Result::ok) {
+                let trimmed = line.trim();
+                if !trimmed.is_empty() {
+                    emit_progress(
+                        app,
+                        InstallerProgress {
+                            stage: stage.to_string(),
+                            percent: None,
+                            downloaded_bytes: 0,
+                            total_bytes: None,
+                            speed_mb_s: None,
+                            eta_sec: None,
+                            message: trimmed.to_string(),
+                            done: false,
+                            error: None,
+                        },
+                    );
+                }
+            }
+        }
+
+        let last_err_line = stderr_thread.join().unwrap_or_default();
+        let status = child
+            .wait()
+            .map_err(|e| format!("等待 acemusic {subcmd} 退出失败：{e}"))?;
+        if !status.success() {
+            let msg = if last_err_line.is_empty() {
+                format!("{label}失败（退出码 {status}）")
+            } else {
+                format!("{label}失败：{last_err_line}")
+            };
+            emit_progress(
+                app,
+                InstallerProgress {
+                    stage: stage.to_string(),
+                    percent: None,
+                    downloaded_bytes: 0,
+                    total_bytes: None,
+                    speed_mb_s: None,
+                    eta_sec: None,
+                    message: msg.clone(),
+                    done: true,
+                    error: Some(msg.clone()),
+                },
+            );
+            return Err(msg);
+        }
+    }
+
+    emit_progress(
+        app,
+        InstallerProgress {
+            stage: "models_done".to_string(),
+            percent: Some(100.0),
+            downloaded_bytes: 0,
+            total_bytes: None,
+            speed_mb_s: None,
+            eta_sec: Some(0),
+            message: "Python 运行环境与核心模型已全部就绪。".to_string(),
+            done: true,
+            error: None,
+        },
+    );
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn rejects_zipslip_paths() {
+        assert!(is_safe_archive_path(Path::new("acemusic.exe")));
+        assert!(is_safe_archive_path(Path::new("bin/acemusic")));
+        assert!(!is_safe_archive_path(Path::new("../evil.exe")));
+        assert!(!is_safe_archive_path(Path::new("a/../../evil.exe")));
+        assert!(!is_safe_archive_path(Path::new("/etc/passwd")));
+    }
+
+    #[test]
+    fn normalizes_engine_version_strings() {
+        assert_eq!(normalize_version("acemusic 0.2.2"), "0.2.2");
+        assert_eq!(normalize_version("v0.3.1"), "0.3.1");
+        assert_eq!(normalize_version("0.3.1"), "0.3.1");
+    }
+}
