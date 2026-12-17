@@ -1,6 +1,13 @@
 use std::path::{Path, PathBuf};
+use std::sync::OnceLock;
 
 use super::{upstream::engine_binary_name, TargetOs};
+
+static RESOURCE_DIR: OnceLock<PathBuf> = OnceLock::new();
+
+pub fn set_resource_dir(dir: PathBuf) {
+    let _ = RESOURCE_DIR.set(dir);
+}
 
 /// Pure path derivation for platform config directory (testable on a single OS).
 pub fn default_config_dir_for(
@@ -84,9 +91,20 @@ pub fn find_studio_python(data_dir: &Path, os: TargetOs) -> Option<PathBuf> {
     None
 }
 
-/// Locates `ui/server.py` relative to data_dir, current working dir, or executable ancestors.
+/// Locates `ui/server.py` relative to data_dir, bundled resource_dir, cwd, or executable ancestors.
 pub fn find_ui_server_script(data_dir: &Path) -> Option<PathBuf> {
+    find_ui_server_script_with_resource(data_dir, RESOURCE_DIR.get().map(PathBuf::as_path))
+}
+
+pub fn find_ui_server_script_with_resource(
+    data_dir: &Path,
+    resource_dir: Option<&Path>,
+) -> Option<PathBuf> {
     let mut roots = vec![data_dir.to_path_buf()];
+    if let Some(res) = resource_dir {
+        roots.push(res.to_path_buf());
+        roots.push(res.join("_up_"));
+    }
     if let Ok(cwd) = std::env::current_dir() {
         roots.push(cwd.clone());
         if let Some(parent) = cwd.parent() {
@@ -166,5 +184,25 @@ mod tests {
         assert!(engine_path_in(root, TargetOs::Macos).ends_with("acemusic"));
         assert_eq!(venv_python_relpath(TargetOs::Windows), &["venv", "Scripts", "python.exe"]);
         assert_eq!(venv_python_relpath(TargetOs::Linux), &["venv", "bin", "python"]);
+    }
+
+    #[test]
+    fn finds_ui_server_in_bundled_resource_dir() {
+        let base = std::env::temp_dir().join(format!(
+            "ace-music-res-test-{}",
+            std::process::id()
+        ));
+        let data_dir = base.join("data");
+        let res_dir = base.join("resources");
+        let server_py = res_dir.join("ui").join("server.py");
+        let _ = std::fs::remove_dir_all(&base);
+        std::fs::create_dir_all(&data_dir).unwrap();
+        std::fs::create_dir_all(server_py.parent().unwrap()).unwrap();
+        std::fs::write(&server_py, "# test").unwrap();
+
+        let found = find_ui_server_script_with_resource(&data_dir, Some(&res_dir));
+        assert_eq!(found.as_deref(), Some(server_py.as_path()));
+
+        let _ = std::fs::remove_dir_all(&base);
     }
 }

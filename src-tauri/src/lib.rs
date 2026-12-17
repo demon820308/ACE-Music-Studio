@@ -313,6 +313,9 @@ pub fn run() {
             quit_and_release_vram
         ])
         .setup(|app| {
+            if let Ok(res_dir) = app.path().resource_dir() {
+                platform::paths::set_resource_dir(res_dir);
+            }
             tray::setup_tray(app.handle())?;
             Ok(())
         })

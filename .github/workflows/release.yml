@@ -1,0 +1,179 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - "v*.*.*"
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  verify-version:
+    name: Verify Version Sync
+    runs-on: ubuntu-22.04
+    outputs:
+      version: ${{ steps.ver.outputs.version }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Verify Cargo.toml, tauri.conf.json, and git tag
+        id: ver
+        shell: bash
+        run: |
+          if [[ "${GITHUB_REF}" == refs/tags/v* ]]; then
+            python3 scripts/check-version-sync.py --tag "${GITHUB_REF_NAME}"
+            echo "version=${GITHUB_REF_NAME#v}" >> "$GITHUB_OUTPUT"
+          else
+            python3 scripts/check-version-sync.py
+            VER=$(python3 -c 'import json; print(json.load(open("src-tauri/tauri.conf.json"))["version"])')
+            echo "version=${VER}" >> "$GITHUB_OUTPUT"
+          fi
+
+  build:
+    name: Build (${{ matrix.label }})
+    needs: verify-version
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - label: windows-x64
+            os: windows-latest
+            target: x86_64-pc-windows-msvc
+            bundles: nsis
+          - label: macos-arm64
+            os: macos-latest
+            target: aarch64-apple-darwin
+            bundles: dmg
+          - label: linux-x64
+            os: ubuntu-22.04
+            target: x86_64-unknown-linux-gnu
+            bundles: appimage,deb
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Linux Tauri system dependencies
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y \
+            libwebkit2gtk-4.1-dev \
+            libayatana-appindicator3-dev \
+            librsvg2-dev \
+            libgtk-3-dev \
+            patchelf \
+            fuse
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.target }}
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: src-tauri
+
+      - name: Install Tauri CLI v2
+        uses: taiki-e/install-action@v2
+        with:
+          tool: tauri-cli@^2
+
+      - name: Run unit tests before bundling
+        run: cargo test --manifest-path src-tauri/Cargo.toml
+
+      - name: Build Tauri bundle (${{ matrix.bundles }})
+        working-directory: src-tauri
+        run: cargo tauri build --target ${{ matrix.target }} --bundles ${{ matrix.bundles }}
+
+      - name: Collect Windows artifacts (NSIS + Portable ZIP)
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          $ver = "${{ needs.verify-version.outputs.version }}"
+          $out = "release-artifacts"
+          New-Item -ItemType Directory -Force -Path $out | Out-Null
+
+          $nsis = Get-ChildItem "src-tauri/target/${{ matrix.target }}/release/bundle/nsis/*.exe" | Select-Object -First 1
+          if (-not $nsis) { throw "NSIS installer not found" }
+          Copy-Item $nsis.FullName "$out/ACE-Music-Studio_${ver}_windows-x64-setup.exe"
+
+          $portableDir = "portable-staging/ACE-Music-Studio"
+          New-Item -ItemType Directory -Force -Path "$portableDir/ui" | Out-Null
+          Copy-Item "src-tauri/target/${{ matrix.target }}/release/ace-music-studio.exe" "$portableDir/ACE-Music-Studio.exe"
+          Copy-Item "ui/*" "$portableDir/ui/" -Recurse
+          Compress-Archive -Path "$portableDir/*" -DestinationPath "$out/ACE-Music-Studio_${ver}_windows-x64-portable.zip" -Force
+
+      - name: Collect macOS Apple Silicon artifact (DMG)
+        if: runner.os == 'macOS'
+        shell: bash
+        run: |
+          VER="${{ needs.verify-version.outputs.version }}"
+          mkdir -p release-artifacts
+          DMG=$(find "src-tauri/target/${{ matrix.target }}/release/bundle/dmg" -maxdepth 1 -name "*.dmg" | head -n 1)
+          test -n "$DMG"
+          cp "$DMG" "release-artifacts/ACE-Music-Studio_${VER}_macos-arm64.dmg"
+
+      - name: Collect Linux artifacts (AppImage + DEB)
+        if: runner.os == 'Linux'
+        shell: bash
+        run: |
+          VER="${{ needs.verify-version.outputs.version }}"
+          mkdir -p release-artifacts
+          APPIMAGE=$(find "src-tauri/target/${{ matrix.target }}/release/bundle/appimage" -maxdepth 1 -name "*.AppImage" | head -n 1)
+          DEB=$(find "src-tauri/target/${{ matrix.target }}/release/bundle/deb" -maxdepth 1 -name "*.deb" | head -n 1)
+          test -n "$APPIMAGE"
+          test -n "$DEB"
+          cp "$APPIMAGE" "release-artifacts/ACE-Music-Studio_${VER}_linux-x64.AppImage"
+          cp "$DEB" "release-artifacts/ACE-Music-Studio_${VER}_linux-x64.deb"
+
+      - name: Upload platform artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: dist-${{ matrix.label }}
+          path: release-artifacts/*
+          if-no-files-found: error
+
+  publish-release:
+    name: Publish GitHub Release
+    needs: [verify-version, build]
+    if: startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-22.04
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          path: all-artifacts
+          merge-multiple: true
+
+      - name: Generate SHA256SUMS.txt
+        working-directory: all-artifacts
+        run: |
+          sha256sum * > SHA256SUMS.txt
+          cat SHA256SUMS.txt
+
+      - name: Create GitHub Release
+        uses: softprops/action-gh-release@v2
+        with:
+          draft: false
+          generate_release_notes: true
+          files: all-artifacts/*
+          body: |
+            ## ACE Music Studio v${{ needs.verify-version.outputs.version }}
+
+            > **免费开源声明**：安装包体积小巧，**不包含**上游推理引擎与模型权重；首次启动时会在应用内引导您选择数据目录（建议避开系统盘、预留 ≥ 40 GB 空间），自动从官方 Release（带 SHA-256 校验）与 Hugging Face / 魔搭（ModelScope）下载并配置独立环境。
+
+            ### 平台支持矩阵
+            - **Windows x64**：`*-windows-x64-setup.exe`（NSIS 安装包）或 `*-windows-x64-portable.zip`（绿色便携版）
+            - **macOS Apple Silicon (M1/M2/M3/M4)**：`*-macos-arm64.dmg`（**不支持 Intel Mac `x86_64`**，因上游 `ACE-Music-V1-Flash` 仅发布 `darwin-arm64` 引擎）
+            - **Linux x64**：`*-linux-x64.AppImage` 或 `*-linux-x64.deb`
+
+            ### 未签名应用首次打开说明
+            本项目为免费开源软件，未购买商业代码签名证书。下载后请先核对 `SHA256SUMS.txt`：
+            - **Windows SmartScreen**：点击「更多信息」→「仍要运行」即可。
+            - **macOS Gatekeeper**：将应用拖入「应用程序」后，如提示“无法验证开发者”或“已损坏”，请在终端执行：
+              ```bash
+              xattr -cr "/Applications/ACE Music Studio.app"
+              ```
+            - **Linux AppImage**：执行 `chmod +x ACE-Music-Studio_*_linux-x64.AppImage` 后运行；如系统未安装 FUSE2，可加 `--appimage-extract-and-run` 参数。
