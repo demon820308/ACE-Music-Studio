@@ -1,0 +1,219 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>ACE Music Studio</title>
+  <style>
+    :root {
+      color-scheme: dark;
+      --bg: #111216;
+      --surface: #181a20;
+      --border: #282c36;
+      --text: #eceef2;
+      --muted: #939aa8;
+      --accent: #f59e0b;
+      --accent-hover: #fbbf24;
+      --danger: #ef4444;
+      --ok: #22c55e;
+    }
+    * { box-sizing: border-box; }
+    body {
+      margin: 0;
+      min-height: 100vh;
+      display: grid;
+      place-items: center;
+      padding: 24px;
+      background: var(--bg);
+      color: var(--text);
+      font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", "PingFang SC", "Microsoft YaHei", sans-serif;
+      font-size: 14px;
+      line-height: 1.5;
+    }
+    .panel {
+      width: 100%;
+      max-width: 560px;
+      background: var(--surface);
+      border: 1px solid var(--border);
+      border-radius: 12px;
+      padding: 24px;
+    }
+    h1 { margin: 0 0 6px; font-size: 20px; font-weight: 600; }
+    .sub { margin: 0 0 20px; color: var(--muted); }
+    .row { display: flex; gap: 8px; margin-bottom: 12px; }
+    input[type="text"] {
+      flex: 1;
+      background: var(--bg);
+      color: var(--text);
+      border: 1px solid var(--border);
+      border-radius: 8px;
+      padding: 8px 12px;
+      font-size: 13px;
+    }
+    button {
+      border: 1px solid var(--border);
+      background: #22252e;
+      color: var(--text);
+      border-radius: 8px;
+      padding: 8px 14px;
+      font-size: 13px;
+      cursor: pointer;
+    }
+    button:hover { background: #2b303c; }
+    button.primary {
+      background: var(--accent);
+      border-color: var(--accent);
+      color: #111216;
+      font-weight: 600;
+    }
+    button.primary:hover { background: var(--accent-hover); }
+    button:disabled { opacity: 0.5; cursor: not-allowed; }
+    .status {
+      margin: 16px 0;
+      padding: 12px;
+      border-radius: 8px;
+      background: var(--bg);
+      border: 1px solid var(--border);
+      font-size: 13px;
+    }
+    .status.error { border-color: rgba(239, 68, 68, 0.5); color: #fca5a5; }
+    .status.ok { border-color: rgba(34, 197, 94, 0.4); color: #86efac; }
+    .list { margin: 8px 0 0; padding-left: 18px; color: var(--muted); }
+    .meta {
+      margin-top: 16px;
+      padding-top: 12px;
+      border-top: 1px solid var(--border);
+      display: flex;
+      justify-content: space-between;
+      align-items: center;
+      color: var(--muted);
+      font-size: 12px;
+    }
+  </style>
+</head>
+<body>
+  <main class="panel">
+    <h1>ACE Music Studio</h1>
+    <p class="sub">本地跨端音乐创作工作台 · 数据目录建议选择剩余空间 ≥ 40 GB 的非系统盘</p>
+
+    <div class="row">
+      <input id="dirInput" type="text" placeholder="选择模型与作品存放目录（可直接指向已有 ACE-Music 文件夹）" />
+      <button id="browseBtn" type="button">浏览...</button>
+    </div>
+
+    <div class="row">
+      <button id="launchBtn" class="primary" type="button">启动工作台</button>
+      <button id="openDirBtn" type="button">打开目录</button>
+      <button id="quitBtn" type="button">彻底退出</button>
+    </div>
+
+    <div id="statusBox" class="status">正在检测本地运行环境...</div>
+
+    <div class="meta">
+      <span id="platformMeta">平台：--</span>
+      <span>关闭窗口默认最小化到托盘</span>
+    </div>
+  </main>
+
+  <script>
+    const invoke = window.__TAURI__?.core?.invoke;
+    const dialogOpen = window.__TAURI__?.dialog?.open;
+
+    const dirInput = document.getElementById("dirInput");
+    const browseBtn = document.getElementById("browseBtn");
+    const launchBtn = document.getElementById("launchBtn");
+    const openDirBtn = document.getElementById("openDirBtn");
+    const quitBtn = document.getElementById("quitBtn");
+    const statusBox = document.getElementById("statusBox");
+    const platformMeta = document.getElementById("platformMeta");
+
+    function setStatus(html, kind = "") {
+      statusBox.className = "status" + (kind ? " " + kind : "");
+      statusBox.innerHTML = html;
+    }
+
+    function renderState(st) {
+      platformMeta.textContent = `平台：${st.os} (${st.arch})`;
+      if (st.config?.data_dir) {
+        dirInput.value = st.config.data_dir;
+      }
+      const missing = st.check?.missing_items || [];
+      if (missing.length === 0) {
+        setStatus("本地引擎、Python 运行时与模型已就绪，正在启动推理服务...", "ok");
+        return true;
+      }
+      const itemsHtml = missing.map((m) => `<li>${m}</li>`).join("");
+      setStatus(`<strong>当前目录尚未就绪：</strong><ul class="list">${itemsHtml}</ul>`, "error");
+      return false;
+    }
+
+    async function tryLaunch() {
+      if (!invoke) {
+        setStatus("未检测到 Tauri 运行时，请通过桌面客户端启动。", "error");
+        return;
+      }
+      launchBtn.disabled = true;
+      setStatus("正在启动推理引擎与本地 WebUI（首次加载模型可能需要数秒）...");
+      try {
+        const url = await invoke("launch_studio");
+        setStatus(`服务已就绪，正在进入 ${url} ...`, "ok");
+        window.location.replace(url);
+      } catch (err) {
+        setStatus(`<strong>启动失败：</strong>${String(err)}`, "error");
+        launchBtn.disabled = false;
+      }
+    }
+
+    async function saveAndCheck(path) {
+      if (!invoke || !path.trim()) return;
+      try {
+        const st = await invoke("set_data_dir", { path: path.trim() });
+        if (renderState(st)) {
+          await tryLaunch();
+        }
+      } catch (err) {
+        setStatus(`<strong>保存目录失败：</strong>${String(err)}`, "error");
+      }
+    }
+
+    browseBtn.addEventListener("click", async () => {
+      if (dialogOpen) {
+        const selected = await dialogOpen({ directory: true, multiple: false, title: "选择 ACE Music Studio 数据目录" });
+        if (typeof selected === "string" && selected) {
+          dirInput.value = selected;
+          await saveAndCheck(selected);
+        }
+      } else {
+        await saveAndCheck(dirInput.value);
+      }
+    });
+
+    launchBtn.addEventListener("click", async () => {
+      if (dirInput.value.trim()) {
+        await saveAndCheck(dirInput.value);
+      } else {
+        await tryLaunch();
+      }
+    });
+
+    openDirBtn.addEventListener("click", () => invoke && invoke("open_data_dir").catch((e) => setStatus(String(e), "error")));
+    quitBtn.addEventListener("click", () => invoke && invoke("quit_and_release_vram"));
+
+    (async () => {
+      if (!invoke) {
+        setStatus("预览模式：未检测到 Tauri IPC。", "error");
+        return;
+      }
+      try {
+        const st = await invoke("get_bootstrap_state");
+        const ready = renderState(st);
+        if (ready && !st.needs_onboarding) {
+          await tryLaunch();
+        }
+      } catch (err) {
+        setStatus(`<strong>初始化失败：</strong>${String(err)}`, "error");
+      }
+    })();
+  </script>
+</body>
+</html>

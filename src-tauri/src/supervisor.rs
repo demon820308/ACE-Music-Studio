@@ -1,0 +1,242 @@
+use serde::Serialize;
+use std::net::{SocketAddr, TcpStream};
+use std::path::{Path, PathBuf};
+use std::process::Command;
+use std::time::{Duration, Instant};
+
+use crate::config::StudioConfig;
+use crate::platform::{self, process::ManagedProcess};
+
+#[derive(Debug, Clone, Serialize)]
+pub struct EnvironmentCheck {
+    pub data_dir: Option<PathBuf>,
+    pub engine_path: Option<PathBuf>,
+    pub engine_exists: bool,
+    pub python_path: Option<PathBuf>,
+    pub ui_server_path: Option<PathBuf>,
+    pub models_ready: bool,
+    pub expected_asset: Result<String, String>,
+    pub missing_items: Vec<String>,
+}
+
+pub struct ServiceSupervisor {
+    ui_process: Option<ManagedProcess>,
+    running_ui_url: Option<String>,
+}
+
+impl Default for ServiceSupervisor {
+    fn default() -> Self {
+        Self {
+            ui_process: None,
+            running_ui_url: None,
+        }
+    }
+}
+
+impl ServiceSupervisor {
+    pub fn inspect(cfg: &StudioConfig) -> EnvironmentCheck {
+        let os = platform::current_os();
+        let arch = platform::current_arch();
+        let expected_asset = platform::upstream::resolve_engine_asset(os, arch)
+            .map(|a| a.archive_name.to_string());
+
+        let Some(data_dir) = cfg.data_dir.clone() else {
+            return EnvironmentCheck {
+                data_dir: None,
+                engine_path: None,
+                engine_exists: false,
+                python_path: None,
+                ui_server_path: None,
+                models_ready: false,
+                expected_asset,
+                missing_items: vec!["尚未选择数据目录（用于存放模型与作品，建议避开系统盘）".to_string()],
+            };
+        };
+
+        let engine_path = platform::paths::engine_path_in(&data_dir, os);
+        let engine_exists = engine_path.is_file();
+        let python_path = platform::paths::find_studio_python(&data_dir, os);
+        let ui_server_path = platform::paths::find_ui_server_script(&data_dir);
+        let models_dir = cfg.resolved_models_dir().unwrap_or_else(|| data_dir.join("models"));
+        let models_ready = models_dir.join("dit").join("weights.safetensors").is_file()
+            && models_dir.join("decoder").join("weights.safetensors").is_file();
+
+        let mut missing_items = Vec::new();
+        if !engine_exists {
+            missing_items.push(format!("缺少推理引擎：{}", engine_path.display()));
+        }
+        if python_path.is_none() {
+            missing_items.push(format!("缺少独立 Python 运行环境：{}", data_dir.join("runtime").display()));
+        }
+        if ui_server_path.is_none() {
+            missing_items.push("缺少 ui/server.py".to_string());
+        }
+        if !models_ready {
+            missing_items.push(format!("缺少核心模型权重：{}", models_dir.display()));
+        }
+
+        EnvironmentCheck {
+            data_dir: Some(data_dir),
+            engine_path: Some(engine_path),
+            engine_exists,
+            python_path,
+            ui_server_path,
+            models_ready,
+            expected_asset,
+            missing_items,
+        }
+    }
+
+    pub fn is_ui_alive(&mut self) -> bool {
+        self.ui_process
+            .as_mut()
+            .map(|p| p.is_running())
+            .unwrap_or(false)
+    }
+
+    pub fn start_services(&mut self, cfg: &StudioConfig) -> Result<String, String> {
+        if self.is_ui_alive() {
+            if let Some(url) = &self.running_ui_url {
+                return Ok(url.clone());
+            }
+        }
+
+        let check = Self::inspect(cfg);
+        if !check.missing_items.is_empty() {
+            return Err(check.missing_items.join("；"));
+        }
+
+        let data_dir = check.data_dir.unwrap();
+        let engine_path = check.engine_path.unwrap();
+        let python_path = check.python_path.unwrap();
+        let ui_server_path = check.ui_server_path.unwrap();
+        let models_dir = cfg.resolved_models_dir().unwrap_or_else(|| data_dir.join("models"));
+        let out_dir = cfg.resolved_out_dir().unwrap_or_else(|| data_dir.join("output"));
+
+        let _ = std::fs::create_dir_all(&out_dir);
+        let _ = std::fs::create_dir_all(data_dir.join("tmp"));
+
+        // 1. Start ACE-Music inference daemon if backend port is not already listening.
+        if !tcp_port_open(cfg.backend_port) {
+            let mut engine_cmd = Command::new(&engine_path);
+            engine_cmd
+                .arg("service")
+                .arg("start")
+                .arg("--port")
+                .arg(cfg.backend_port.to_string())
+                .arg("--models")
+                .arg(&models_dir)
+                .arg("--out")
+                .arg(&out_dir);
+            apply_portable_env(&mut engine_cmd, &data_dir, &out_dir, cfg);
+            #[cfg(windows)]
+            {
+                use std::os::windows::process::CommandExt;
+                engine_cmd.creation_flags(0x0800_0000);
+            }
+            let status = engine_cmd
+                .status()
+                .map_err(|e| format!("启动推理引擎失败：{e}"))?;
+            if !status.success() {
+                return Err(format!("推理引擎启动返回非零退出码：{status}"));
+            }
+        }
+
+        // 2. Register SheetSage2 extension if installed and ready.
+        let sheetsage_dir = models_dir.join("sheetsage2");
+        if sheetsage_dir.join("ready").is_file() {
+            let mut reg_cmd = Command::new(&engine_path);
+            reg_cmd.arg("sheetsage2").arg(&sheetsage_dir);
+            reg_cmd.env("ACEMUSIC_HOST", cfg.backend_url());
+            apply_portable_env(&mut reg_cmd, &data_dir, &out_dir, cfg);
+            #[cfg(windows)]
+            {
+                use std::os::windows::process::CommandExt;
+                reg_cmd.creation_flags(0x0800_0000);
+            }
+            let _ = reg_cmd.status();
+        }
+
+        // 3. Start ui/server.py under cross-platform process tree supervision.
+        if !tcp_port_open(cfg.ui_port) {
+            let mut ui_cmd = Command::new(&python_path);
+            ui_cmd.arg(&ui_server_path);
+            apply_portable_env(&mut ui_cmd, &data_dir, &out_dir, cfg);
+            let managed = ManagedProcess::spawn(ui_cmd)?;
+            self.ui_process = Some(managed);
+
+            if !wait_for_port(cfg.ui_port, Duration::from_secs(15)) {
+                self.stop_ui_only();
+                return Err(format!(
+                    "本地 WebUI 服务在端口 {} 未能按时就绪",
+                    cfg.ui_port
+                ));
+            }
+        }
+
+        let url = cfg.ui_url();
+        self.running_ui_url = Some(url.clone());
+        Ok(url)
+    }
+
+    pub fn stop_ui_only(&mut self) {
+        if let Some(mut proc) = self.ui_process.take() {
+            proc.terminate();
+        }
+        self.running_ui_url = None;
+    }
+
+    pub fn stop_all(&mut self, cfg: &StudioConfig) {
+        self.stop_ui_only();
+
+        if let Some(data_dir) = &cfg.data_dir {
+            let engine_path = platform::paths::engine_path_in(data_dir, platform::current_os());
+            if engine_path.is_file() {
+                let mut cmd = Command::new(engine_path);
+                cmd.arg("service").arg("stop");
+                cmd.env("ACEMUSIC_HOST", cfg.backend_url());
+                #[cfg(windows)]
+                {
+                    use std::os::windows::process::CommandExt;
+                    cmd.creation_flags(0x0800_0000);
+                }
+                let _ = cmd.status();
+            }
+        }
+    }
+}
+
+fn apply_portable_env(cmd: &mut Command, data_dir: &Path, out_dir: &Path, cfg: &StudioConfig) {
+    cmd.env("ACEMUSIC_BACKEND_PORT", cfg.backend_port.to_string())
+        .env("ACEMUSIC_BACKEND_URL", cfg.backend_url())
+        .env("ACEMUSIC_UI_HOST", "127.0.0.1")
+        .env("ACEMUSIC_UI_PORT", cfg.ui_port.to_string())
+        .env("ACEMUSIC_OUT_DIR", out_dir)
+        .env("ACEMUSIC_RUNTIME_DIR", data_dir.join("runtime"))
+        .env("UV_CACHE_DIR", data_dir.join("uv-cache"))
+        .env("HF_HOME", out_dir.join(".hf-cache"))
+        .env("PYTORCH_CUDA_ALLOC_CONF", "expandable_segments:True");
+
+    if let Some(proxy) = &cfg.http_proxy {
+        cmd.env("HTTP_PROXY", proxy).env("HTTPS_PROXY", proxy);
+    }
+    if let Some(vram) = &cfg.audio_vram_gib {
+        cmd.env("ACEMUSIC_AUDIO_VRAM_GIB", vram);
+    }
+}
+
+fn tcp_port_open(port: u16) -> bool {
+    let addr = SocketAddr::from(([127, 0, 0, 1], port));
+    TcpStream::connect_timeout(&addr, Duration::from_millis(200)).is_ok()
+}
+
+fn wait_for_port(port: u16, timeout: Duration) -> bool {
+    let start = Instant::now();
+    while start.elapsed() < timeout {
+        if tcp_port_open(port) {
+            return true;
+        }
+        std::thread::sleep(Duration::from_millis(150));
+    }
+    false
+}

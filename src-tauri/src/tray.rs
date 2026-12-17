@@ -1,0 +1,60 @@
+use tauri::{
+    menu::{Menu, MenuItem},
+    tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent},
+    AppHandle, Manager,
+};
+
+use crate::{platform, AppState};
+
+pub fn setup_tray(app: &AppHandle) -> tauri::Result<()> {
+    let show_item = MenuItem::with_id(app, "show", "显示 ACE Music Studio", true, None::<&str>)?;
+    let open_out_item = MenuItem::with_id(app, "open_output", "打开作品目录", true, None::<&str>)?;
+    let quit_item = MenuItem::with_id(app, "quit", "彻底退出并释放显存", true, None::<&str>)?;
+    let menu = Menu::with_items(app, &[&show_item, &open_out_item, &quit_item])?;
+
+    let mut builder = TrayIconBuilder::new()
+        .menu(&menu)
+        .tooltip("ACE Music Studio")
+        .on_menu_event(|app, event| match event.id.as_ref() {
+            "show" => show_main_window(app),
+            "open_output" => {
+                let state = app.state::<AppState>();
+                let cfg = state.config.lock().unwrap().clone();
+                if let Some(dir) = cfg.resolved_out_dir() {
+                    let _ = platform::process::open_in_file_manager(&dir);
+                }
+            }
+            "quit" => {
+                let state = app.state::<AppState>();
+                let cfg = state.config.lock().unwrap().clone();
+                state.supervisor.lock().unwrap().stop_all(&cfg);
+                app.exit(0);
+            }
+            _ => {}
+        })
+        .on_tray_icon_event(|tray, event| {
+            if let TrayIconEvent::Click {
+                button: MouseButton::Left,
+                button_state: MouseButtonState::Up,
+                ..
+            } = event
+            {
+                show_main_window(tray.app_handle());
+            }
+        });
+
+    if let Some(icon) = app.default_window_icon() {
+        builder = builder.icon(icon.clone());
+    }
+
+    builder.build(app)?;
+    Ok(())
+}
+
+pub fn show_main_window(app: &AppHandle) {
+    if let Some(win) = app.get_webview_window("main") {
+        let _ = win.show();
+        let _ = win.unminimize();
+        let _ = win.set_focus();
+    }
+}
