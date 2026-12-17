@@ -14,6 +14,10 @@
 
 [安装指南](docs/INSTALL.md) · [核心特性](#-核心特性) · [快速开始](#-快速开始) · [架构与目录](#-项目结构) · [从源码构建](#-从源码构建)
 
+<br />
+
+<img src="docs/assets/studio-preview.jpg" alt="ACE Music Studio 桌面端界面预览" width="100%" />
+
 </div>
 
 ---
