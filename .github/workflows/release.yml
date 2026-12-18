@@ -48,10 +48,6 @@ jobs:
             os: macos-latest
             target: aarch64-apple-darwin
             bundles: dmg
-          - label: linux-x64
-            os: ubuntu-22.04
-            target: x86_64-unknown-linux-gnu
-            bundles: appimage,deb
     runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@v4
@@ -167,7 +163,6 @@ jobs:
             ### 平台支持矩阵
             - **Windows x64**：`*-windows-x64-setup.exe`（NSIS 安装包）或 `*-windows-x64-portable.zip`（绿色便携版）
             - **macOS Apple Silicon (M1/M2/M3/M4)**：`*-macos-arm64.dmg`（**不支持 Intel Mac `x86_64`**，因上游 `ACE-Music-V1-Flash` 仅发布 `darwin-arm64` 引擎）
-            - **Linux x64**：`*-linux-x64.AppImage` 或 `*-linux-x64.deb`
 
             ### 未签名应用首次打开说明
             本项目为免费开源软件，未购买商业代码签名证书。下载后请先核对 `SHA256SUMS.txt`：
@@ -176,4 +171,3 @@ jobs:
               ```bash
               xattr -cr "/Applications/ACE Music Studio.app"
               ```
-            - **Linux AppImage**：执行 `chmod +x ACE-Music-Studio_*_linux-x64.AppImage` 后运行；如系统未安装 FUSE2，可加 `--appimage-extract-and-run` 参数。
