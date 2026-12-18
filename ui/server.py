@@ -2,15 +2,20 @@
 
 from http import HTTPStatus
 from http.server import SimpleHTTPRequestHandler, ThreadingHTTPServer
+import hashlib
 import io
 import json
+import logging
+from logging.handlers import RotatingFileHandler
 import os
 from pathlib import Path
 import re
 import shutil
+import struct
 import subprocess
 import sys
 import threading
+import time
 import urllib.error
 import urllib.request
 import xml.etree.ElementTree as ET
@@ -26,9 +31,149 @@ BACKEND_URL = os.environ.get("ACEMUSIC_BACKEND_URL", "http://127.0.0.1:23765").r
 UI_HOST = os.environ.get("ACEMUSIC_UI_HOST", "127.0.0.1")
 UI_PORT = int(os.environ.get("ACEMUSIC_UI_PORT", "23766"))
 
+
+def _setup_logger() -> logging.Logger:
+    log = logging.getLogger("ace_studio")
+    if log.handlers:
+        return log
+    log.setLevel(logging.INFO)
+    log.propagate = False
+    try:
+        log_dir = OUT_DIR / "logs"
+        log_dir.mkdir(parents=True, exist_ok=True)
+        handler = RotatingFileHandler(
+            log_dir / "studio.log",
+            maxBytes=2 * 1024 * 1024,
+            backupCount=3,
+            encoding="utf-8",
+        )
+        handler.setFormatter(logging.Formatter("%(asctime)s [%(levelname)s] %(message)s"))
+        log.addHandler(handler)
+    except Exception:
+        log.addHandler(logging.NullHandler())
+    return log
+
+
+logger = _setup_logger()
+_LOG_LINE_RE = re.compile(
+    r"^(\d{4}[-/]\d{2}[-/]\d{2}[T ]\d{2}:\d{2}:\d{2}(?:[.,]\d+)?Z?)\s*(?:\[([A-Za-z]+)\]|(ERROR|WARN|WARNING|INFO|DEBUG|CRITICAL)[:\s])?\s*(.*)$"
+)
+
+
+def _classify_log_level(tag: str | None, text: str) -> str:
+    upper = (tag or "").upper()
+    if upper in {"ERROR", "CRITICAL", "FATAL"}:
+        return "error"
+    if upper in {"WARNING", "WARN"}:
+        return "warn"
+    if upper in {"INFO", "DEBUG"}:
+        return "info"
+    head = text[:120]
+    if any(k in head for k in ("Traceback", "Exception", "ERROR", "CRITICAL", "Error:")):
+        return "error"
+    if any(k in head for k in ("WARNING", "WARN")):
+        return "warn"
+    return "info"
+
+
+def _parse_log_entries(lines: list[str]) -> list[dict[str, str]]:
+    entries: list[dict[str, str]] = []
+    for line in lines:
+        m = _LOG_LINE_RE.match(line)
+        if m:
+            ts, tag1, tag2, msg = m.groups()
+            entries.append({
+                "time": ts,
+                "level": _classify_log_level(tag1 or tag2, msg),
+                "message": msg or line,
+                "detail": "",
+            })
+            continue
+        is_cont = bool(entries) and (
+            line.startswith((" ", "\t", "Traceback", "File ", "..."))
+            or entries[-1]["level"] == "error" and ":" in line and not line[:4].isdigit()
+        )
+        if is_cont:
+            prev = entries[-1]
+            prev["detail"] = f"{prev['detail']}\n{line}" if prev["detail"] else line
+            if "Traceback" in line or "Error:" in line:
+                prev["level"] = "error"
+        elif line.strip():
+            entries.append({
+                "time": "",
+                "level": _classify_log_level(None, line),
+                "message": line,
+                "detail": "",
+            })
+    return entries
+
 AUDIO_RE = re.compile(r"/api/sessions/([A-Za-z0-9_-]{4,64})/(mp3|wav|flac|ogg|m4a)")
+COVER_RE = re.compile(r"/api/sessions/([A-Za-z0-9_-]{4,64})/cover")
+COVERS_DIR = UI_DIR / "covers"
+COVER_GENRE_RULES = (
+    ("guofeng_trap", ("国风嘻哈", "国风说唱", "古风嘻哈", "古风说唱", "中式说唱", "侠客", "暗黑国风", "guofeng trap", "chinese trap", "oriental trap", "guofeng hiphop", "guofeng hip-hop", "guofeng-hiphop", "guofeng rap")),
+    ("guofeng_epic", ("古风史诗", "国风史诗", "战鼓", "金戈", "沙场", "苍凉", "史诗国风", "guofeng epic", "chinese epic", "oriental epic", "wuxia")),
+    ("guofeng", ("国风", "古风", "戏腔", "中国风", "民乐", "二胡", "古筝", "琵琶", "竹笛", "guofeng", "oriental", "chinese traditional", "erhu", "guzheng")),
+    ("synthwave", ("复古合成器", "合成器波", "80s", "霓虹复古", "synthwave", "retrowave", "vaporwave", "outrun")),
+    ("cyberpunk", ("赛博朋克", "赛博", "工业电子", "cyberpunk", "darksynth", "industrial")),
+    ("electronic", ("电子", "电音", "舞曲", "合成器", "electronic", "edm", "techno", "house", "trance", "dubstep", "electro", "dnb")),
+    ("hiphop", ("说唱", "嘻哈", "饶舌", "hip-hop", "hiphop", "hip hop", "rap", "trap", "drill", "boom bap")),
+    ("rnb", ("灵魂乐", "节奏布鲁斯", "当代r&b", "r&b", "rnb", "neo-soul", "neosoul", "soul")),
+    ("lofi", ("学习", "深夜", "咖啡厅", "lo-fi", "lofi", "chillhop", "beats")),
+    ("jazz", ("爵士", "蓝调", "布鲁斯", "慵懒", "jazz", "blues", "bossa")),
+    ("ballad", ("华语抒情", "抒情", "伤感", "怀旧", "苦情", "慢歌", "华语流行", "ballad", "mandopop", "c-pop", "cpop")),
+    ("jpop", ("日系", "日语", "日系清新", "轻快流行", "二次元", "j-pop", "jpop", "anisong", "anime", "city pop", "citypop")),
+    ("kpop", ("韩流", "韩语", "女团", "男团", "k-pop", "kpop", "idol", "dance pop")),
+    ("folk", ("乡村", "公路", "篝火", "民谣", "folk", "country", "americana")),
+    ("acoustic", ("原声", "木吉他", "校园", "弹唱", "acoustic", "indie", "singer-songwriter", "unplugged")),
+    ("metal", ("重金属", "金属", "朋克", "硬摇", "metal", "heavy metal", "hardcore", "punk")),
+    ("rock", ("摇滚", "rock", "grunge", "alt-rock")),
+    ("piano", ("钢琴曲", "钢琴独奏", "独奏", "piano", "solo piano", "neoclassical")),
+    ("cinematic", ("古典", "交响", "史诗", "配乐", "管弦", "大提琴", "classical", "orchestral", "cinematic", "symphony", "soundtrack", "epic", "baroque")),
+    ("ambient", ("氛围", "梦幻", "纯音乐", "轻音乐", "治愈", "冥想", "睡眠", "白噪音", "ambient", "dream pop", "chill", "chillout", "new age", "ethereal", "instrumental")),
+    ("pop", ("流行", "都市", "复古", "迪斯科", "放克", "pop", "disco", "funk")),
+)
+COVER_VARIANT_GROUPS = {
+    "ballad": ("ballad", "ballad_2", "ballad_3", "ballad_4"),
+    "guofeng": ("guofeng", "guofeng_2", "guofeng_3", "guofeng_4", "guofeng_5"),
+    "jpop": ("jpop", "jpop_2", "jpop_3", "jpop_4", "jpop_5"),
+    "studio": ("studio", "studio_2", "studio_3"),
+    "cassette": ("cassette", "cassette_2", "cassette_3"),
+    "vinyl": ("vinyl", "vinyl_2", "vinyl_3"),
+    "ambient": ("ambient", "ambient_2", "ambient_3"),
+    "pop": ("pop", "pop_2", "pop_3"),
+}
+COVER_FALLBACK_ORDER = (
+    "vinyl", "vinyl_2", "vinyl_3", "pop", "pop_2", "pop_3",
+    "ballad", "ballad_2", "ballad_3", "ballad_4",
+    "jpop", "jpop_2", "jpop_3", "jpop_4", "jpop_5", "kpop",
+    "electronic", "synthwave", "cyberpunk", "acoustic", "folk",
+    "rock", "metal", "jazz", "lofi", "rnb",
+    "guofeng", "guofeng_2", "guofeng_3", "guofeng_4", "guofeng_5",
+    "guofeng_epic", "guofeng_trap", "cinematic", "piano",
+    "ambient", "ambient_2", "ambient_3", "hiphop",
+    "studio", "studio_2", "studio_3", "cassette", "cassette_2", "cassette_3",
+)
+COVER_UPLOAD_FALLBACK_ORDER = (
+    "studio", "studio_2", "studio_3",
+    "cassette", "cassette_2", "cassette_3",
+    "vinyl", "vinyl_2", "vinyl_3",
+)
+_COVER_GENRE_PATTERNS = tuple(
+    (
+        name,
+        re.compile(
+            "|".join(
+                rf"(?<![a-z]){re.escape(kw)}(?![a-z])" if kw.isascii() else re.escape(kw)
+                for kw in keywords
+            )
+        ),
+    )
+    for name, keywords in COVER_GENRE_RULES
+)
 STEM_LIST_RE = re.compile(r"/api/studio/stems/([A-Za-z0-9_-]{4,64})")
 STEM_FILE_RE = re.compile(r"/api/studio/stems/([A-Za-z0-9_-]{4,64})/(vocals|instrumental|drums|bass|other)")
+PATCH_FILE_RE = re.compile(r"/api/studio/audio/patch/([A-Za-z0-9_-]{4,64})/([A-Za-z0-9_-]{4,64})")
 STEM_ORDER = (("vocals", "人声"), ("instrumental", "伴奏"), ("drums", "鼓"), ("bass", "贝斯"), ("other", "其他"))
 AUDIO_TYPES = {
     "mp3": "audio/mpeg",
@@ -41,31 +186,99 @@ TRANSCODE_FMTS = {"ogg", "m4a"}
 _audio_locks = {}
 _audio_locks_guard = threading.Lock()
 _ALIGN_PYTHON_CACHE = None
+_ALIGN_PY_LOCK = threading.Lock()
+
+
+def _pick_default_cover(sid: str, vdir: Path) -> Path | None:
+    """Pick a deterministic genre-matched cover from ui/covers/ for songs without a custom cover."""
+    if not COVERS_DIR.is_dir():
+        return None
+    available = {p.stem: p for p in COVERS_DIR.glob("*.webp") if p.is_file()}
+    if not available:
+        return None
+    parts = []
+    is_cover_or_upload = False
+    for fname in ("session.json", "song.json"):
+        fp = vdir / fname
+        if not fp.is_file():
+            continue
+        try:
+            obj = json.loads(fp.read_text(encoding="utf-8"))
+        except Exception:
+            continue
+        opts = obj.get("options") if isinstance(obj.get("options"), dict) else {}
+        if opts.get("upload") or opts.get("score"):
+            is_cover_or_upload = True
+        parts.extend(str(x or "") for x in (opts.get("caption"), opts.get("plan_caption"), obj.get("title"), opts.get("upload")))
+    haystack = " ".join(parts).lower()
+    sid_seed = int.from_bytes(hashlib.sha256(sid.encode("utf-8")).digest()[:4], "big")
+    if haystack.strip():
+        for name, pattern in _COVER_GENRE_PATTERNS:
+            if pattern.search(haystack):
+                variants = [available[v] for v in COVER_VARIANT_GROUPS.get(name, (name,)) if v in available]
+                if variants:
+                    return variants[sid_seed % len(variants)]
+    fallback_order = COVER_UPLOAD_FALLBACK_ORDER if is_cover_or_upload else COVER_FALLBACK_ORDER
+    pool = [available[n] for n in fallback_order if n in available] or sorted(available.values())
+    return pool[sid_seed % len(pool)]
+
+
+def _mark_custom_cover(sid: str) -> None:
+    """Atomically record that this session has a user-uploaded custom cover."""
+    vdir = OUT_DIR / "versions" / sid
+    if not vdir.is_dir():
+        return
+    flag = vdir / "studio-custom-cover.flag"
+    tmp = vdir / f"studio-custom-cover.{os.getpid()}.tmp"
+    try:
+        tmp.write_text(f"{int(time.time())}\n", encoding="utf-8")
+        os.replace(tmp, flag)
+    except Exception:
+        tmp.unlink(missing_ok=True)
+
+
+def _has_modules(py: str, mods: tuple[str, ...]) -> bool:
+    code = f"import importlib.util, sys; sys.exit(0 if all(importlib.util.find_spec(m) for m in {mods!r}) else 1)"
+    try:
+        return subprocess.run([py, "-c", code], capture_output=True, timeout=10).returncode == 0
+    except Exception:
+        return False
 
 
 def _find_align_python() -> str | None:
     global _ALIGN_PYTHON_CACHE
     if _ALIGN_PYTHON_CACHE is not None:
         return _ALIGN_PYTHON_CACHE or None
-    runtime_dir = Path(os.environ.get("ACEMUSIC_RUNTIME_DIR", str(UI_DIR.parent / "runtime")))
-    candidates = [sys.executable]
-    if runtime_dir.is_dir():
-        for p in sorted(runtime_dir.glob("*/venv/Scripts/python.exe")) + sorted(runtime_dir.glob("*/venv/bin/python")):
-            candidates.append(str(p))
-    for py in candidates:
-        try:
-            r = subprocess.run(
-                [py, "-c", "import torch, torchaudio, pypinyin"],
-                capture_output=True,
-                timeout=10,
-            )
-            if r.returncode == 0:
+    with _ALIGN_PY_LOCK:
+        if _ALIGN_PYTHON_CACHE is not None:
+            return _ALIGN_PYTHON_CACHE or None
+        runtime_dir = Path(os.environ.get("ACEMUSIC_RUNTIME_DIR", str(UI_DIR.parent / "runtime")))
+        candidates = [sys.executable]
+        if runtime_dir.is_dir():
+            for p in sorted(runtime_dir.glob("*/venv/Scripts/python.exe")) + sorted(runtime_dir.glob("*/venv/bin/python")):
+                candidates.append(str(p))
+        torch_only = None
+        for py in candidates:
+            if _has_modules(py, ("torch", "torchaudio", "pypinyin")):
                 _ALIGN_PYTHON_CACHE = py
                 return py
-        except Exception:
-            pass
-    _ALIGN_PYTHON_CACHE = ""
-    return None
+            if torch_only is None and _has_modules(py, ("torch", "torchaudio")):
+                torch_only = py
+        if torch_only:
+            uv = next(
+                (str(p) for p in (runtime_dir / "tools" / "uv.exe", runtime_dir / "tools" / "uv") if p.is_file()),
+                shutil.which("uv"),
+            )
+            cmd = [uv, "pip", "install", "--python", torch_only, "pypinyin"] if uv else [torch_only, "-m", "pip", "install", "pypinyin"]
+            try:
+                r = subprocess.run(cmd, capture_output=True, text=True, timeout=120)
+                if r.returncode == 0 and _has_modules(torch_only, ("torch", "torchaudio", "pypinyin")):
+                    _ALIGN_PYTHON_CACHE = torch_only
+                    return torch_only
+                logger.warning("Auto-install pypinyin failed: %s", (r.stderr or r.stdout or "").strip())
+            except Exception as exc:
+                logger.warning("Auto-install pypinyin error: %s", exc)
+        return None
 
 
 def _audio_stamp(vdir: Path) -> float:
@@ -114,8 +327,10 @@ class StudioHandler(SimpleHTTPRequestHandler):
         super().__init__(*args, directory=str(UI_DIR), **kwargs)
 
     def log_message(self, fmt, *args):
-        # Keep console output quiet for normal static/polling requests.
-        pass
+        # Keep console quiet; only record HTTP 4xx/5xx or error messages to studio.log.
+        if len(args) >= 2 and str(args[1]).isdigit() and int(args[1]) < 400:
+            return
+        logger.warning(fmt, *args)
 
     def _should_proxy(self) -> bool:
         path_only = self.path.split("?", 1)[0]
@@ -149,15 +364,19 @@ class StudioHandler(SimpleHTTPRequestHandler):
         req = urllib.request.Request(target, data=body, headers=headers, method=self.command)
 
         try:
-            with urllib.request.urlopen(req, timeout=600) as resp:
+            with urllib.request.urlopen(req, timeout=1800) as resp:
                 self._write_upstream_response(resp.status, resp.headers, resp)
+                return resp.status
         except urllib.error.HTTPError as err:
             self._write_upstream_response(err.code, err.headers, err)
+            return err.code
         except urllib.error.URLError as err:
+            logger.error("Proxy %s %s failed: %s", self.command, self.path, err.reason)
             self._send_json(
                 HTTPStatus.BAD_GATEWAY,
                 {"error": f"无法连接本地 ACE Music 服务 ({BACKEND_URL})，请通过 start.bat 启动服务", "detail": str(err.reason)},
             )
+            return int(HTTPStatus.BAD_GATEWAY)
 
     def _ensure_upstream_audio(self, vdir: Path, sid: str, fmt: str):
         cache = vdir / f"studio-cache.{fmt}"
@@ -169,7 +388,7 @@ class StudioHandler(SimpleHTTPRequestHandler):
                 req = urllib.request.Request(f"{BACKEND_URL}/api/sessions/{sid}/{fmt}")
                 tmp = cache.with_name(cache.name + ".part")
                 try:
-                    with urllib.request.urlopen(req, timeout=600) as resp, open(tmp, "wb") as f:
+                    with urllib.request.urlopen(req, timeout=1800) as resp, open(tmp, "wb") as f:
                         while chunk := resp.read(1 << 20):
                             f.write(chunk)
                         disp = resp.headers.get("Content-Disposition") or ""
@@ -284,16 +503,35 @@ class StudioHandler(SimpleHTTPRequestHandler):
         vdir = OUT_DIR / "versions" / sid
         lrc_file = vdir / "lyrics.lrc"
         style_cache = llm_assistant.read_style_cache(vdir)
-        if not lrc_file.is_file() and not style_cache:
+        sess_file = vdir / "session.json"
+        if not lrc_file.is_file() and not style_cache and not sess_file.is_file():
             return raw
         try:
             data = json.loads(raw.decode("utf-8"))
+            if sess_file.is_file():
+                try:
+                    disk = json.loads(sess_file.read_text(encoding="utf-8"))
+                    disk_opts = disk.get("options") if isinstance(disk.get("options"), dict) else {}
+                    dst_opts = data.setdefault("options", {})
+                    for k, v in disk_opts.items():
+                        if k != "duration" and (k not in dst_opts or dst_opts[k] in (None, "", [])):
+                            dst_opts[k] = v
+                    if disk_opts.get("repaired_from") and "upload" not in disk_opts:
+                        dst_opts.pop("upload", None)
+                    disk_song = disk.get("song") if isinstance(disk.get("song"), dict) else {}
+                    dst_song = data.setdefault("song", {})
+                    for k in ("workspace", "playlists", "reference_id"):
+                        if k in disk_song and dst_song.get(k) in (None, "", []):
+                            dst_song[k] = disk_song[k]
+                except Exception:
+                    pass
             if lrc_file.is_file():
                 data["studio_lrc"] = lrc_file.read_text(encoding="utf-8")
             if style_cache:
                 data["studio_style_cache"] = style_cache
             return json.dumps(data, ensure_ascii=False).encode("utf-8")
-        except Exception:
+        except Exception as err:
+            logger.warning("Enrich session detail %s failed: %s", sid, err)
             return raw
 
     def _read_json_body(self):
@@ -348,8 +586,10 @@ class StudioHandler(SimpleHTTPRequestHandler):
                 return self._send_json(HTTPStatus.OK, res)
             return self._send_json(HTTPStatus.NOT_FOUND, {"error": "Unknown LLM endpoint"})
         except ValueError as e:
+            logger.warning("LLM %s bad request: %s", path_only, e)
             return self._send_json(HTTPStatus.BAD_REQUEST, {"ok": False, "error": str(e)})
         except Exception as e:
+            logger.exception("LLM %s failed", path_only)
             return self._send_json(HTTPStatus.BAD_GATEWAY, {"ok": False, "error": str(e)})
 
     def _handle_align_lyrics(self):
@@ -378,6 +618,7 @@ class StudioHandler(SimpleHTTPRequestHandler):
                 )
                 if res.returncode != 0:
                     err_msg = (res.stderr or res.stdout or "").strip().splitlines()[-1:] or ["Alignment failed"]
+                    logger.error("Align lyrics failed for %s (rc=%s): %s", sid, res.returncode, err_msg[0])
                     return self._send_json(HTTPStatus.INTERNAL_SERVER_ERROR, {"error": err_msg[0]})
                 lrc = json.loads(res.stdout).get("lrc", "")
             else:
@@ -389,6 +630,7 @@ class StudioHandler(SimpleHTTPRequestHandler):
             (vdir / "lyrics.lrc").write_text(lrc, encoding="utf-8")
             return self._send_json(HTTPStatus.OK, {"id": sid, "lrc": lrc})
         except Exception as exc:
+            logger.exception("Align lyrics exception for %s", sid)
             return self._send_json(HTTPStatus.INTERNAL_SERVER_ERROR, {"error": str(exc)})
 
     def _handle_save_lyrics(self):
@@ -410,6 +652,59 @@ class StudioHandler(SimpleHTTPRequestHandler):
         elif lrc_file.is_file():
             lrc_file.unlink()
         return self._send_json(HTTPStatus.OK, {"id": sid, "lyrics": text})
+
+    def _handle_clone_metadata(self):
+        try:
+            req = self._read_json_body()
+        except Exception:
+            return self._send_json(HTTPStatus.BAD_REQUEST, {"error": "Invalid JSON body"})
+        src_id = str(req.get("src_id") or "").strip()
+        dst_id = str(req.get("dst_id") or "").strip()
+        if not re.fullmatch(r"[A-Za-z0-9_-]{4,64}", src_id) or not re.fullmatch(r"[A-Za-z0-9_-]{4,64}", dst_id):
+            return self._send_json(HTTPStatus.BAD_REQUEST, {"error": "Invalid session id"})
+        src_vdir = OUT_DIR / "versions" / src_id
+        dst_vdir = OUT_DIR / "versions" / dst_id
+        if not src_vdir.is_dir() or not dst_vdir.is_dir():
+            return self._send_json(HTTPStatus.NOT_FOUND, {"error": "Session directory not found"})
+        src_sess_file = src_vdir / "session.json"
+        dst_sess_file = dst_vdir / "session.json"
+        try:
+            src_sess = json.loads(src_sess_file.read_text(encoding="utf-8")) if src_sess_file.is_file() else {}
+            dst_sess = json.loads(dst_sess_file.read_text(encoding="utf-8")) if dst_sess_file.is_file() else {}
+            src_opts = src_sess.get("options") if isinstance(src_sess.get("options"), dict) else {}
+            dst_opts = dst_sess.setdefault("options", {})
+            copy_keys = (
+                "caption", "plan_caption", "lyrics", "bpm", "keyscale",
+                "timesignature", "language", "vocal_language", "instrumental",
+                "reference_id", "reference_title", "score", "tags", "prompt",
+            )
+            for k in copy_keys:
+                val = src_opts.get(k)
+                if val not in (None, "", []):
+                    dst_opts[k] = val
+            dst_opts.pop("upload", None)
+            dst_opts["repaired_from"] = src_id
+            src_song = src_sess.get("song") if isinstance(src_sess.get("song"), dict) else {}
+            dst_song = dst_sess.setdefault("song", {})
+            for k in ("workspace", "playlists", "reference_id"):
+                val = src_song.get(k)
+                if val not in (None, "", []):
+                    dst_song[k] = val
+            tmp_sess = dst_vdir / f"session.{os.getpid()}.tmp"
+            tmp_sess.write_text(json.dumps(dst_sess, ensure_ascii=False, indent=2), encoding="utf-8")
+            os.replace(tmp_sess, dst_sess_file)
+        except Exception as exc:
+            logger.exception("Failed to clone session metadata %s -> %s", src_id, dst_id)
+            return self._send_json(HTTPStatus.INTERNAL_SERVER_ERROR, {"error": str(exc)})
+        for fname in ("lyrics.lrc", "style-cache.json", "studio-custom-cover.flag"):
+            src_f = src_vdir / fname
+            if src_f.is_file():
+                (dst_vdir / fname).write_bytes(src_f.read_bytes())
+        if (src_vdir / "studio-custom-cover.flag").is_file():
+            for cov in src_vdir.glob("cover.*"):
+                if cov.is_file():
+                    (dst_vdir / cov.name).write_bytes(cov.read_bytes())
+        return self._send_json(HTTPStatus.OK, {"ok": True, "src_id": src_id, "dst_id": dst_id})
 
     def _cached_stems(self, vdir: Path) -> list[dict[str, str]]:
         stems_dir = vdir / "stems"
@@ -447,6 +742,189 @@ class StudioHandler(SimpleHTTPRequestHandler):
             stems = separate_stems_for_session(vdir, wav_cache)
             return self._send_json(HTTPStatus.OK, {"id": sid, "stems": stems})
         except Exception as exc:
+            logger.exception("Extract stems failed for %s", sid)
+            return self._send_json(HTTPStatus.INTERNAL_SERVER_ERROR, {"error": str(exc)})
+
+    def _resolve_track_wav(self, sid: str, track: str, *, auto_stems: bool = False) -> Path | None:
+        vdir = OUT_DIR / "versions" / sid
+        if not vdir.is_dir():
+            self._send_json(HTTPStatus.NOT_FOUND, {"error": "作品目录不存在"})
+            return None
+        if track == "full":
+            wav_cache, _ = self._ensure_upstream_audio(vdir, sid, "wav")
+            return wav_cache
+        if track not in ("vocals", "instrumental", "drums", "bass", "other"):
+            self._send_json(HTTPStatus.BAD_REQUEST, {"error": f"不支持的轨道: {track}"})
+            return None
+        wav = vdir / "stems" / f"{track}.wav"
+        if wav.is_file() and wav.stat().st_mtime >= _audio_stamp(vdir):
+            return wav
+        if not auto_stems:
+            self._send_json(HTTPStatus.NOT_FOUND, {"error": "该作品尚未提取分轨，请先点击「提取分轨」"})
+            return None
+        wav_cache, _ = self._ensure_upstream_audio(vdir, sid, "wav")
+        if not wav_cache:
+            return None
+        if str(UI_DIR) not in sys.path:
+            sys.path.insert(0, str(UI_DIR))
+        from separate_stems import separate_stems_for_session
+
+        separate_stems_for_session(vdir, wav_cache)
+        if not wav.is_file():
+            self._send_json(HTTPStatus.INTERNAL_SERVER_ERROR, {"error": f"分轨提取后未找到 {track}.wav"})
+            return None
+        return wav
+
+    def _handle_audio_peaks(self):
+        from urllib.parse import parse_qs, urlparse
+
+        qs = parse_qs(urlparse(self.path).query)
+        sid = (qs.get("id") or [""])[0].strip()
+        track = (qs.get("track") or ["full"])[0].strip()
+        try:
+            bins = int((qs.get("bins") or ["160"])[0])
+        except ValueError:
+            bins = 160
+        if not re.fullmatch(r"[A-Za-z0-9_-]{4,64}", sid):
+            return self._send_json(HTTPStatus.BAD_REQUEST, {"error": "Invalid session id"})
+        wav = self._resolve_track_wav(sid, track, auto_stems=False)
+        if not wav:
+            return
+        try:
+            if str(UI_DIR) not in sys.path:
+                sys.path.insert(0, str(UI_DIR))
+            import audio_patch
+
+            data = audio_patch.compute_waveform_peaks(wav, bins=bins)
+            return self._send_json(HTTPStatus.OK, {"id": sid, "track": track, **data})
+        except Exception as exc:
+            logger.exception("Compute peaks failed for %s/%s", sid, track)
+            return self._send_json(HTTPStatus.INTERNAL_SERVER_ERROR, {"error": str(exc)})
+
+    def _handle_audio_slice(self):
+        try:
+            req = self._read_json_body()
+        except Exception:
+            return self._send_json(HTTPStatus.BAD_REQUEST, {"error": "Invalid JSON body"})
+        sid = str(req.get("id") or "").strip()
+        track = str(req.get("track") or "full").strip()
+        if not re.fullmatch(r"[A-Za-z0-9_-]{4,64}", sid):
+            return self._send_json(HTTPStatus.BAD_REQUEST, {"error": "Invalid session id"})
+        try:
+            start = float(req.get("start", 0))
+            end = float(req.get("end", 0))
+            fade_ms = float(req.get("fade_ms", 10))
+        except (TypeError, ValueError):
+            return self._send_json(HTTPStatus.BAD_REQUEST, {"error": "时间参数无效"})
+        wav = self._resolve_track_wav(sid, track, auto_stems=False)
+        if not wav:
+            return
+        try:
+            if str(UI_DIR) not in sys.path:
+                sys.path.insert(0, str(UI_DIR))
+            import audio_patch
+
+            payload = audio_patch.slice_audio_bytes(wav, start, end, fade_ms=fade_ms)
+            self.send_response(HTTPStatus.OK)
+            self.send_header("Content-Type", "audio/wav")
+            self.send_header("Content-Length", str(len(payload)))
+            self.send_header("Content-Disposition", f'attachment; filename="{sid}-{track}-{start:.2f}s-{end:.2f}s.wav"')
+            self.end_headers()
+            self.wfile.write(payload)
+        except ValueError as exc:
+            return self._send_json(HTTPStatus.BAD_REQUEST, {"error": str(exc)})
+        except Exception as exc:
+            logger.exception("Audio slice failed for %s/%s", sid, track)
+            return self._send_json(HTTPStatus.INTERNAL_SERVER_ERROR, {"error": str(exc)})
+
+    def _handle_audio_patch(self):
+        try:
+            req = self._read_json_body()
+        except Exception:
+            return self._send_json(HTTPStatus.BAD_REQUEST, {"error": "Invalid JSON body"})
+        dst_id = str(req.get("dst_id") or "").strip()
+        src_id = str(req.get("src_id") or dst_id).strip()
+        mode = str(req.get("mode") or "vocals").strip()
+        if not re.fullmatch(r"[A-Za-z0-9_-]{4,64}", dst_id) or not re.fullmatch(r"[A-Za-z0-9_-]{4,64}", src_id):
+            return self._send_json(HTTPStatus.BAD_REQUEST, {"error": "Invalid session id"})
+        if mode not in ("full", "vocals", "instrumental"):
+            return self._send_json(HTTPStatus.BAD_REQUEST, {"error": f"不支持的替换模式: {mode}"})
+        try:
+            dst_start = float(req.get("dst_start", 0))
+            dst_end = float(req.get("dst_end", 0))
+            src_start = float(req.get("src_start", dst_start))
+            src_end_raw = req.get("src_end")
+            src_end = float(src_end_raw) if src_end_raw is not None and src_end_raw != "" else None
+            offset_ms = float(req.get("offset_ms", 0))
+            crossfade_ms = float(req.get("crossfade_ms", 30))
+            gain_db = float(req.get("gain_db", 0))
+            match_loudness = bool(req.get("match_loudness", False))
+        except (TypeError, ValueError):
+            return self._send_json(HTTPStatus.BAD_REQUEST, {"error": "音频参数无效"})
+
+        auto_stems = bool(req.get("auto_stems", True))
+        if mode == "full":
+            dst_wav = self._resolve_track_wav(dst_id, "full")
+            if not dst_wav:
+                return
+            src_wav = dst_wav if src_id == dst_id else self._resolve_track_wav(src_id, "full")
+            if not src_wav:
+                return
+            companion_wav = None
+        else:
+            companion_track = "instrumental" if mode == "vocals" else "vocals"
+            dst_wav = self._resolve_track_wav(dst_id, mode, auto_stems=auto_stems)
+            if not dst_wav:
+                return
+            companion_wav = self._resolve_track_wav(dst_id, companion_track, auto_stems=auto_stems)
+            if not companion_wav:
+                return
+            src_wav = dst_wav if src_id == dst_id else self._resolve_track_wav(src_id, mode, auto_stems=auto_stems)
+            if not src_wav:
+                return
+
+        try:
+            if str(UI_DIR) not in sys.path:
+                sys.path.insert(0, str(UI_DIR))
+            import audio_patch
+            import time
+
+            patch_id = f"p{int(time.time() * 1000)}"
+            patch_dir = OUT_DIR / "versions" / dst_id / "studio-patches"
+            out_wav = patch_dir / f"{patch_id}.wav"
+            info = audio_patch.patch_audio_to_file(
+                dst_wav,
+                src_wav,
+                out_wav,
+                dst_start=dst_start,
+                dst_end=dst_end,
+                src_start=src_start,
+                src_end=src_end,
+                offset_ms=offset_ms,
+                crossfade_ms=crossfade_ms,
+                gain_db=gain_db,
+                match_loudness=match_loudness,
+                companion_wav=companion_wav,
+            )
+            # Keep at most 12 recent preview patches per song to avoid unbounded disk growth.
+            old_files = sorted(patch_dir.glob("p*.wav"), key=lambda p: p.stat().st_mtime, reverse=True)
+            for stale in old_files[12:]:
+                stale.unlink(missing_ok=True)
+            return self._send_json(
+                HTTPStatus.OK,
+                {
+                    "patch_id": patch_id,
+                    "dst_id": dst_id,
+                    "src_id": src_id,
+                    "mode": mode,
+                    "url": f"/api/studio/audio/patch/{dst_id}/{patch_id}",
+                    **info,
+                },
+            )
+        except ValueError as exc:
+            return self._send_json(HTTPStatus.BAD_REQUEST, {"error": str(exc)})
+        except Exception as exc:
+            logger.exception("Audio patch failed for %s <- %s", dst_id, src_id)
             return self._send_json(HTTPStatus.INTERNAL_SERVER_ERROR, {"error": str(exc)})
 
     def _handle_extract_mxl(self):
@@ -468,7 +946,205 @@ class StudioHandler(SimpleHTTPRequestHandler):
                     return self._send_json(HTTPStatus.BAD_REQUEST, {"error": "MXL 压缩包中未找到 MusicXML 文件"})
                 return self._send_json(HTTPStatus.OK, {"xml": zf.read(target).decode("utf-8", errors="replace")})
         except Exception as e:
+            logger.exception("Extract MXL failed")
             return self._send_json(HTTPStatus.BAD_REQUEST, {"error": f"MXL 解压失败: {e}"})
+
+    @staticmethod
+    def _peek_safetensors_meta(path: Path) -> dict:
+        info = {}
+        try:
+            with open(path, "rb") as f:
+                raw_len = f.read(8)
+                if len(raw_len) < 8:
+                    return info
+                header_len = struct.unpack("<Q", raw_len)[0]
+                if header_len <= 0 or header_len > 4 * 1024 * 1024:
+                    return info
+                header = json.loads(f.read(header_len).decode("utf-8"))
+            meta = header.get("__metadata__") or {}
+            if isinstance(meta, dict):
+                if meta.get("rank") is not None:
+                    info["rank"] = meta.get("rank")
+                if meta.get("alpha") is not None or meta.get("lora_alpha") is not None:
+                    info["alpha"] = meta.get("alpha", meta.get("lora_alpha"))
+                if meta.get("base_model"):
+                    info["base_model"] = str(meta.get("base_model"))
+                if meta.get("target"):
+                    info["target"] = str(meta.get("target"))
+            tensor_keys = [k for k in header.keys() if k != "__metadata__"]
+            info["tensors"] = len(tensor_keys)
+            # Infer rank from first A matrix if metadata omitted rank.
+            if "rank" not in info:
+                for k in tensor_keys:
+                    if k.endswith("/A") or ".lora_A" in k:
+                        shape = (header.get(k) or {}).get("shape")
+                        if isinstance(shape, list) and len(shape) == 2:
+                            info["rank"] = shape[0]
+                        break
+        except Exception:
+            pass
+        return info
+
+    @classmethod
+    def _describe_lora_entry(cls, path: Path) -> dict | None:
+        adapter_files = ("adapter_model.safetensors", "pytorch_lora_weights.safetensors")
+        if path.is_file() and path.suffix == ".safetensors":
+            st = path.stat()
+            meta = cls._peek_safetensors_meta(path)
+            return {
+                "name": path.stem,
+                "filename": path.name,
+                "path": str(path),
+                "kind": "file",
+                "size_bytes": st.st_size,
+                "mtime": st.st_mtime,
+                **meta,
+            }
+        if path.is_dir():
+            candidates = list(path.glob("*.safetensors"))
+            standard = [p for p in candidates if p.name in adapter_files]
+            picked = standard or candidates
+            if len(picked) != 1:
+                return None
+            target = picked[0]
+            st = target.stat()
+            meta = cls._peek_safetensors_meta(target)
+            cfg_path = path / "adapter_config.json"
+            if target.name == adapter_files[0] and cfg_path.is_file():
+                try:
+                    cfg = json.loads(cfg_path.read_text(encoding="utf-8"))
+                    if cfg.get("r") is not None:
+                        meta.setdefault("rank", cfg.get("r"))
+                    if cfg.get("lora_alpha") is not None:
+                        meta.setdefault("alpha", cfg.get("lora_alpha"))
+                    if cfg.get("base_model_name_or_path"):
+                        meta.setdefault("base_model", str(cfg.get("base_model_name_or_path")))
+                except Exception:
+                    pass
+            return {
+                "name": path.name,
+                "filename": target.name,
+                "path": str(path),
+                "kind": "dir",
+                "size_bytes": st.st_size,
+                "mtime": st.st_mtime,
+                **meta,
+            }
+        return None
+
+    def _handle_get_loras(self):
+        root_dir = UI_DIR.parent
+        loras_dir = root_dir / "loras"
+        scan_dirs = [loras_dir]
+        alt_dir = root_dir / "models" / "loras"
+        if alt_dir.is_dir():
+            scan_dirs.append(alt_dir)
+        seen = set()
+        items = []
+        for base in scan_dirs:
+            if not base.is_dir():
+                continue
+            try:
+                for entry in base.iterdir():
+                    if entry.name.startswith("."):
+                        continue
+                    item = self._describe_lora_entry(entry)
+                    if not item:
+                        continue
+                    norm = os.path.normcase(os.path.abspath(item["path"]))
+                    if norm in seen:
+                        continue
+                    seen.add(norm)
+                    items.append(item)
+            except Exception:
+                logger.exception("Scan loras failed in %s", base)
+        items.sort(key=lambda x: x.get("mtime", 0), reverse=True)
+        return self._send_json(HTTPStatus.OK, {"dir": str(loras_dir), "items": items})
+
+    def _handle_import_lora(self):
+        from urllib.parse import unquote
+
+        raw_name = unquote(self.headers.get("X-Filename") or "").strip()
+        safe_name = re.sub(r'[\\/:*?"<>|]+', "_", Path(raw_name).name).strip()
+        if not safe_name or not safe_name.lower().endswith(".safetensors"):
+            return self._send_json(HTTPStatus.BAD_REQUEST, {"error": "仅支持导入 .safetensors 格式的 LoRA 文件"})
+        try:
+            length = int(self.headers.get("Content-Length") or "0")
+        except ValueError:
+            length = 0
+        if length <= 16 or length > 2 * 1024 * 1024 * 1024:
+            return self._send_json(HTTPStatus.BAD_REQUEST, {"error": "文件大小无效（需 16B ~ 2GB）"})
+
+        loras_dir = UI_DIR.parent / "loras"
+        loras_dir.mkdir(parents=True, exist_ok=True)
+        dest = loras_dir / safe_name
+        tmp = loras_dir / f".{safe_name}.{os.getpid()}.part"
+        try:
+            remaining = length
+            with open(tmp, "wb") as f:
+                while remaining > 0:
+                    chunk = self.rfile.read(min(1 << 20, remaining))
+                    if not chunk:
+                        break
+                    f.write(chunk)
+                    remaining -= len(chunk)
+            if remaining != 0:
+                tmp.unlink(missing_ok=True)
+                return self._send_json(HTTPStatus.BAD_REQUEST, {"error": "文件上传未完成"})
+            with open(tmp, "rb") as f:
+                hdr_len = struct.unpack("<Q", f.read(8))[0]
+                if hdr_len <= 0 or hdr_len > 10 * 1024 * 1024:
+                    raise ValueError("无效的 safetensors 头长度")
+                json.loads(f.read(hdr_len).decode("utf-8"))
+            os.replace(tmp, dest)
+            item = self._describe_lora_entry(dest)
+            return self._send_json(HTTPStatus.OK, {"ok": True, "path": str(dest), "item": item})
+        except Exception as err:
+            tmp.unlink(missing_ok=True)
+            return self._send_json(HTTPStatus.BAD_REQUEST, {"error": f"导入失败：{err}"})
+
+    def _handle_get_logs(self):
+        from urllib.parse import parse_qs, urlparse
+
+        log_sources = (
+            ("studio.log", "WebUI 服务"),
+            ("desktop-ui.log", "桌面端 UI"),
+            ("desktop-engine.log", "引擎启动"),
+            ("audio.log", "音频推理"),
+            ("lm.log", "语言模型"),
+        )
+        allowed = {k for k, _ in log_sources}
+        qs = parse_qs(urlparse(self.path).query)
+        name = (qs.get("file") or ["studio.log"])[0]
+        if name not in allowed:
+            return self._send_json(HTTPStatus.BAD_REQUEST, {"error": "不支持的日志文件"})
+        try:
+            limit = max(1, min(500, int((qs.get("lines") or ["200"])[0])))
+        except ValueError:
+            limit = 200
+
+        logs_dir = OUT_DIR / "logs"
+        sources = []
+        for fname, label in log_sources:
+            p = logs_dir / fname
+            exists = p.is_file()
+            sources.append({
+                "file": fname,
+                "label": label,
+                "exists": exists,
+                "size": p.stat().st_size if exists else 0,
+            })
+
+        log_path = logs_dir / name
+        if not log_path.is_file():
+            return self._send_json(HTTPStatus.OK, {"file": name, "exists": False, "sources": sources, "entries": []})
+
+        raw_lines = log_path.read_text(encoding="utf-8", errors="replace").splitlines()[-limit:]
+        entries = _parse_log_entries(raw_lines)
+        return self._send_json(
+            HTTPStatus.OK,
+            {"file": name, "exists": True, "sources": sources, "entries": entries},
+        )
 
     def _enrich_sessions_payload(self, raw: bytes) -> bytes:
         try:
@@ -489,12 +1165,16 @@ class StudioHandler(SimpleHTTPRequestHandler):
                 song = sess.get("song", {})
             except Exception:
                 opts, song = {}, {}
-            if opts.get("upload"):
+            if opts.get("repaired_from"):
+                item["source"] = "retake"
+            elif opts.get("upload"):
                 item["source"] = "upload"
             elif opts.get("score"):
                 item["source"] = "cover"
             else:
                 item["source"] = "generated"
+            if opts.get("caption") and not item.get("caption"):
+                item["caption"] = opts["caption"]
             item["seconds"] = item.get("seconds") or song.get("seconds") or opts.get("duration")
             item["bpm"] = opts.get("bpm") or item.get("bpm")
             item["keyscale"] = opts.get("keyscale") or item.get("keyscale")
@@ -543,6 +1223,22 @@ class StudioHandler(SimpleHTTPRequestHandler):
             self.end_headers()
             self.wfile.write(payload)
             return
+        cover_m = COVER_RE.fullmatch(self.path.split("?", 1)[0])
+        if cover_m:
+            sid = cover_m[1]
+            vdir = OUT_DIR / "versions" / sid
+            if not (vdir / "studio-custom-cover.flag").is_file():
+                cover_path = _pick_default_cover(sid, vdir)
+                if cover_path is not None:
+                    data = cover_path.read_bytes()
+                    self.send_response(HTTPStatus.OK)
+                    self.send_header("Content-Type", "image/webp")
+                    self.send_header("Content-Length", str(len(data)))
+                    self.send_header("Cache-Control", "no-cache")
+                    self.end_headers()
+                    self.wfile.write(data)
+                    return
+            return self._proxy()
         audio_m = AUDIO_RE.fullmatch(self.path.split("?", 1)[0])
         if audio_m:
             return self._serve_cached_audio(audio_m[1], audio_m[2])
@@ -559,13 +1255,80 @@ class StudioHandler(SimpleHTTPRequestHandler):
             if not vdir.is_dir():
                 return self._send_json(HTTPStatus.NOT_FOUND, {"error": "Session directory not found"})
             return self._send_json(HTTPStatus.OK, {"id": stem_list_m[1], "stems": self._cached_stems(vdir)})
+        if self.path.split("?", 1)[0] == "/api/studio/audio/peaks":
+            return self._handle_audio_peaks()
+        patch_file_m = PATCH_FILE_RE.fullmatch(self.path.split("?", 1)[0])
+        if patch_file_m:
+            sid, pid = patch_file_m[1], patch_file_m[2]
+            wav = OUT_DIR / "versions" / sid / "studio-patches" / f"{pid}.wav"
+            if not wav.is_file():
+                return self._send_json(HTTPStatus.NOT_FOUND, {"error": "修复音频文件不存在或已清理"})
+            return self._serve_file_with_range(wav, "audio/wav", f'attachment; filename="{sid}-repaired-{pid}.wav"')
         if self.path.split("?", 1)[0] == "/api/studio/llm/config":
             return self._send_json(HTTPStatus.OK, llm_assistant.get_masked_config(OUT_DIR))
+        if self.path.split("?", 1)[0] == "/api/studio/logs":
+            return self._handle_get_logs()
+        if self.path.split("?", 1)[0] == "/api/studio/loras":
+            return self._handle_get_loras()
         if self._should_proxy():
             return self._proxy()
         if self.path == "/" or self.path.startswith("/?"):
             self.path = "/index.html"
         return super().do_GET()
+
+    def _handle_save_download(self):
+        body = self._read_json_body()
+        if body is None:
+            return
+        suggested = re.sub(r'[\\/:*?"<>|]+', "_", str(body.get("filename") or "")).strip() or "acemusic-audio.mp3"
+        downloads_dir = Path.home() / "Downloads"
+        downloads_dir.mkdir(parents=True, exist_ok=True)
+        stem = Path(suggested).stem or "acemusic-audio"
+        suffix = Path(suggested).suffix or ".mp3"
+        dest = downloads_dir / f"{stem}{suffix}"
+        idx = 1
+        while dest.exists():
+            dest = downloads_dir / f"{stem} ({idx}){suffix}"
+            idx += 1
+        tmp = downloads_dir / f".{dest.name}.{os.getpid()}.part"
+
+        content_b64 = body.get("content_b64")
+        if content_b64 is not None:
+            import base64
+            try:
+                raw_bytes = base64.b64decode(str(content_b64), validate=True)
+            except Exception:
+                return self._send_json(HTTPStatus.BAD_REQUEST, {"error": "无效的导出内容"})
+            try:
+                with open(tmp, "wb") as f:
+                    f.write(raw_bytes)
+                os.replace(tmp, dest)
+                return self._send_json(HTTPStatus.OK, {"ok": True, "filename": dest.name, "path": str(dest)})
+            except Exception as err:
+                tmp.unlink(missing_ok=True)
+                return self._send_json(HTTPStatus.INTERNAL_SERVER_ERROR, {"error": f"保存失败：{err}"})
+
+        raw_url = str(body.get("url") or "").strip()
+        if raw_url.startswith("http://") or raw_url.startswith("https://"):
+            from urllib.parse import urlparse
+            parsed = urlparse(raw_url)
+            raw_url = parsed.path + (f"?{parsed.query}" if parsed.query else "")
+        if not raw_url.startswith("/api/") or ".." in raw_url or "\\" in raw_url:
+            return self._send_json(HTTPStatus.BAD_REQUEST, {"error": "无效的下载地址"})
+        req = urllib.request.Request(f"http://127.0.0.1:{UI_PORT}{raw_url}")
+        try:
+            with urllib.request.urlopen(req, timeout=1800) as resp:
+                with open(tmp, "wb") as f:
+                    while chunk := resp.read(1 << 20):
+                        f.write(chunk)
+                os.replace(tmp, dest)
+            return self._send_json(HTTPStatus.OK, {"ok": True, "filename": dest.name, "path": str(dest)})
+        except urllib.error.HTTPError as err:
+            tmp.unlink(missing_ok=True)
+            return self._send_json(err.code, {"error": f"音频导出失败 ({err.code})"})
+        except Exception as err:
+            tmp.unlink(missing_ok=True)
+            return self._send_json(HTTPStatus.INTERNAL_SERVER_ERROR, {"error": f"保存失败：{err}"})
 
     def do_POST(self):
         path_only = self.path.split("?", 1)[0]
@@ -575,10 +1338,26 @@ class StudioHandler(SimpleHTTPRequestHandler):
             return self._handle_align_lyrics()
         if path_only == "/api/studio/save-lyrics":
             return self._handle_save_lyrics()
+        if path_only == "/api/studio/clone-metadata":
+            return self._handle_clone_metadata()
         if path_only == "/api/studio/stems":
             return self._handle_extract_stems()
         if path_only == "/api/studio/extract-mxl":
             return self._handle_extract_mxl()
+        if path_only == "/api/studio/audio/slice":
+            return self._handle_audio_slice()
+        if path_only == "/api/studio/audio/patch":
+            return self._handle_audio_patch()
+        if path_only == "/api/studio/save-download":
+            return self._handle_save_download()
+        if path_only == "/api/studio/loras/import":
+            return self._handle_import_lora()
+        cover_m = COVER_RE.fullmatch(path_only)
+        if cover_m:
+            status = self._proxy()
+            if status and 200 <= status < 300:
+                _mark_custom_cover(cover_m[1])
+            return
         return self._proxy() if self._should_proxy() else self.send_error(HTTPStatus.NOT_FOUND)
 
     def do_PUT(self):
@@ -598,12 +1377,14 @@ def main():
     # Self-check: ensure index.html exists before binding.
     assert (UI_DIR / "index.html").is_file(), f"Missing {UI_DIR / 'index.html'}"
     server = ThreadingHTTPServer((UI_HOST, UI_PORT), StudioHandler)
+    logger.info("ACE Music Studio UI starting on http://%s:%s -> %s", UI_HOST, UI_PORT, BACKEND_URL)
     print(f"ACE Music Studio UI running at http://{UI_HOST}:{UI_PORT} -> {BACKEND_URL}", flush=True)
     try:
         server.serve_forever()
     except KeyboardInterrupt:
         pass
     finally:
+        logger.info("ACE Music Studio UI stopped")
         server.server_close()
 
 

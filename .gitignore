@@ -1,5 +1,6 @@
 # Upstream binary, isolated runtime, models, caches and outputs (auto-downloaded on first run)
 bin/
+loras/
 models/
 runtime/
 uv-cache/

@@ -1,49 +1,66 @@
 <div align="center">
 
-# ACE Music Studio
-
-**跨平台本地 AI 音乐工作站（Tauri v2 桌面端 + 增强版 WebUI）**
-
-基于 [ACE-Music/ACE-Music-V1-Flash](https://github.com/ACE-Music/ACE-Music-V1-Flash) 推理引擎构建的开源本地 AI 音乐创作与编曲工作室。  
-开箱即用的环境管理、钢琴卷帘旋律编辑器、分轨与歌词对齐、本地/云端 LLM 创作助手，全部数据与模型本地隔离运行。
-
-[![Platform](https://img.shields.io/badge/Platform-Windows%20%7C%20macOS%20(Apple%20Silicon)%20%7C%20Linux-blue?style=flat-square)](docs/INSTALL.md)
-[![Tauri](https://img.shields.io/badge/Tauri-v2-24C8DB?style=flat-square&logo=tauri&logoColor=white)](src-tauri/tauri.conf.json)
-[![Rust](https://img.shields.io/badge/Rust-2021-orange?style=flat-square&logo=rust&logoColor=white)](src-tauri/Cargo.toml)
-[![CI](https://img.shields.io/github/actions/workflow/status/demon820308/ACE-Music-Studio/ci.yml?style=flat-square&label=CI)](.github/workflows/ci.yml)
-
-[安装指南](docs/INSTALL.md) · [核心特性](#-核心特性) · [快速开始](#-快速开始) · [架构与目录](#-项目结构) · [从源码构建](#-从源码构建)
+<img src="docs/assets/hero-banner.svg" alt="ACE Music Studio" width="100%" />
 
 <br />
+<br />
 
-<img src="docs/assets/studio-preview.jpg" alt="ACE Music Studio 桌面端界面预览" width="100%" />
+[![Platform](https://img.shields.io/badge/Platform-Windows%20%7C%20macOS%20(Apple%20Silicon)%20%7C%20Linux-0EA5E9?style=flat-square)](docs/INSTALL.md)
+[![Tauri](https://img.shields.io/badge/Tauri-v2-24C8DB?style=flat-square&logo=tauri&logoColor=white)](src-tauri/tauri.conf.json)
+[![Rust](https://img.shields.io/badge/Rust-2021-EA580C?style=flat-square&logo=rust&logoColor=white)](src-tauri/Cargo.toml)
+[![Release](https://img.shields.io/github/v/release/demon820308/ACE-Music-Studio?style=flat-square&color=8B5CF6&label=Release)](https://github.com/demon820308/ACE-Music-Studio/releases)
+[![CI](https://img.shields.io/github/actions/workflow/status/demon820308/ACE-Music-Studio/ci.yml?style=flat-square&label=CI)](.github/workflows/ci.yml)
+
+**基于 [ACE-Music/ACE-Music-V1-Flash](https://github.com/ACE-Music/ACE-Music-V1-Flash) 推理引擎构建的跨平台本地 AI 音乐创作与编曲工作室**
+
+[安装指南](docs/INSTALL.md) · [界面预览](#-界面预览) · [核心特性](#-核心特性) · [系统架构](#-系统架构) · [快速开始](#-快速开始) · [从源码构建](#-从源码构建)
 
 </div>
 
 ---
 
+> [!NOTE]
 > **免责与开源声明**  
-> 本仓库与桌面安装包仅包含轻量级桌面壳与增强版 WebUI，**不包含**官方引擎二进制文件与任何模型权重。首次运行时由客户端直接从官方 GitHub Releases（强制 SHA-256 校验）与 Hugging Face / 魔搭（ModelScope）拉取至您指定的数据目录，全部运行环境与缓存均隔离在该目录内，不污染系统环境。
+> 本仓库与桌面安装包仅包含轻量级桌面壳与增强版 WebUI，**不包含**上游引擎二进制文件与任何模型权重。首次运行时由客户端直接从官方 GitHub Releases（强制 SHA-256 校验）与 Hugging Face / 魔搭（ModelScope）拉取至您指定的数据目录，全部运行环境、模型与作品缓存均隔离在该目录内，不污染系统环境。
+
+---
+
+## 📸 界面预览
+
+<div align="center">
+  <img src="docs/assets/studio-preview.jpg" alt="ACE Music Studio 桌面端界面预览" width="100%" />
+</div>
 
 ---
 
 ## ✨ 核心特性
 
 ### 1. 跨平台原生桌面客户端（Tauri v2 + Rust）
-- **三端原生支持**：提供 **Windows x64**（NSIS 安装包 / 绿色便携版）、**macOS Apple Silicon `arm64`**（`.dmg`）与 **Linux x64**（`.AppImage` / `.deb`）。*(注：不支持 Intel Mac `x86_64`，因上游引擎仅发布 `darwin-arm64`)*
-- **自定义隔离数据目录**：首次启动引导选择模型与作品存储位置（建议非系统盘 ≥ 40 GB），并自动检测继承已有旧版 `ACE-Music` 工作区。
+- **三端原生分发**：支持 **Windows x64**（NSIS 安装包 / 绿色便携版）、**macOS Apple Silicon `arm64`**（`.dmg`）与 **Linux x64**（`.AppImage` / `.deb`）。*(注：不支持 Intel Mac `x86_64`，因上游引擎仅发布 `darwin-arm64`)*
+- **自定义隔离数据目录**：首次启动引导选择模型与作品存储路径（建议非系统盘 ≥ 40 GB），并自动检测继承已有旧版 `ACE-Music` 工作区。
 - **智能网络探测与镜像回退**：内置网络环境探测，支持 GitHub 加速与 ModelScope 魔搭源自动切换、断点续传与强制 SHA-256 完整性校验。
-- **量化与显存管理**：支持 `auto` / `int8` / `int4` / `fp8` / `bf16` 量化精度选择，系统托盘提供 **「设置与环境管理」**、一键清理 `uv-cache`（可释放约 11.5 GB 空间）、脱敏诊断导出与彻底退出释放显存。
+- **进程守护与量化管理**：支持 `auto` / `int8` / `int4` / `fp8` / `bf16` 量化精度选择与启动进度实时反馈；系统托盘提供 **「设置与环境管理」**、一键清理 `uv-cache`（可释放约 11.5 GB 空间）、脱敏诊断导出与彻底退出释放显存。
 
-### 2. 专业级增强 WebUI 创作工作台
-- **零依赖反向代理服务**（[`ui/server.py`](ui/server.py)）：单进程 Python HTTP + 反向代理（默认 `127.0.0.1:23766` → 引擎 `127.0.0.1:23765`），原生支持 `mp3` / `wav` / `flac` / `ogg` / `m4a` Range 分片流式播放与按需转码。
+### 2. 模块化增强 WebUI 创作工作台
+- **零依赖反向代理服务**（[`ui/server.py`](ui/server.py)）：单进程 Python HTTP + 反向代理（默认 `127.0.0.1:23766` → 引擎 `127.0.0.1:23765`），原生支持 `mp3` / `wav` / `flac` / `ogg` / `m4a` Range 分片流式播放、按需转码、波形峰值提取与音频切片修补（[`ui/audio_patch.py`](ui/audio_patch.py)）。
+- **多模式创作与局部重绘**：
+  - **灵感模式 & 定制/翻唱模式**（[`ui/composer.js`](ui/composer.js)）：支持歌词结构标签、风格标签与 `/` 快捷菜单、参考音频变调/混音、Plan 编曲参数（BPM、调式、拍号）与采样参数微调。
+  - **宽屏 Retake / 修复 / 分轨切片工作台**（[`ui/retake-studio.js`](ui/retake-studio.js)）：支持局部重生成、片段修复与音轨切片。
 - **钢琴卷帘旋律与和弦编辑器**（[`ui/melody-editor.js`](ui/melody-editor.js)）：
   - 无损 ABC 记谱法解析与双向序列化
   - 内置 Web Audio 合成器（人声 / 乐器 / 和弦伴奏 / 节拍器）
   - 支持 QWERTY 键盘与 Web MIDI 外接键盘实时录音
-- **乐谱导入转换**（[`ui/score-import.js`](ui/score-import.js)）：零第三方依赖将 MIDI（`.mid` / `.midi`）与 MusicXML（`.xml` / `.musicxml`）直接转换为可编辑的 ABC 旋律。
-- **多模型 AI 创作助手**（[`ui/llm_assistant.py`](ui/llm_assistant.py)）：支持配置多个 Profile，接入 **Ollama（本地）**、**OpenAI** 与 **Anthropic**，辅助作词、编曲结构规划与提示词优化（API Key 本地脱敏存储）。
-- **分轨与歌词对齐**：集成多音轨分离（[`ui/separate_stems.py`](ui/separate_stems.py)，支持 `vocals` / `instrumental` / `drums` / `bass` / `other`）与歌词时间戳对齐（[`ui/align_lyrics.py`](ui/align_lyrics.py)），支持 LoRA 挂载与 SheetSage2 / MERT 扒谱翻唱。
+- **乐谱与多媒体导入**（[`ui/score-import.js`](ui/score-import.js)、[`ui/score-tools.js`](ui/score-tools.js)）：零第三方依赖将 MIDI（`.mid` / `.midi`）与 MusicXML（`.xml` / `.musicxml` / `.mxl`）转换为可编辑的 ABC 旋律，并支持麦克风录音与图/视频配乐入口。
+- **多模型 AI 创作助手**（[`ui/llm.js`](ui/llm.js)、[`ui/llm_assistant.py`](ui/llm_assistant.py)）：支持配置多个 Profile，接入 **Ollama（本地）**、**OpenAI** 与 **Anthropic**，辅助作词、编曲结构规划与提示词优化（API Key 本地脱敏存储）。
+- **分轨、歌词对齐与 LoRA 管理**：集成多音轨分离（[`ui/separate_stems.py`](ui/separate_stems.py)，支持 `vocals` / `instrumental` / `drums` / `bass` / `other`）、歌词时间戳对齐（[`ui/align_lyrics.py`](ui/align_lyrics.py)）、LoRA `safetensors` 元数据解析与导入，以及 SheetSage2 / MERT 扒谱翻唱。
+
+---
+
+## 🔄 系统架构
+
+<div align="center">
+  <img src="docs/assets/architecture-flow.svg" alt="ACE Music Studio 系统架构与数据流" width="100%" />
+</div>
 
 ---
 
@@ -60,19 +77,10 @@
 
 ## 🚀 快速开始
 
-### 方式一：桌面客户端（推荐）
-
 1. 前往 [GitHub Releases](https://github.com/demon820308/ACE-Music-Studio/releases) 下载对应平台的安装包，下载后建议通过 `SHA256SUMS.txt` 校验文件完整性。
 2. 首次启动若遇到系统未签名提示（Windows SmartScreen / macOS Gatekeeper），请参考 [三端安装与未签名打开说明](docs/INSTALL.md)。
-3. 按照界面引导选择数据目录并一键安装官方引擎与模型，安装完成后即可自动启动本地服务进入创作工作台。
-4. 可随时在系统托盘右键菜单打开 **「设置与环境管理」** 调整代理、端口、显存上限、检查更新或释放缓存。
-
-### 方式二：传统绿色脚本（仅 Windows 兼容保留）
-
-1. 克隆或下载本仓库至剩余空间 ≥ 40 GB 的非系统盘目录。
-2. 如需配置国内镜像或自定义端口，可复制 [`config.env.example`](config.env.example) 为 `config.env` 后按注释修改。
-3. 双击 **`start.bat`** 自动完成初始化并打开浏览器（`http://127.0.0.1:23766`）。
-4. 使用完毕后双击 **`stop.bat`** 停止服务释放显存；如需升级官方引擎，双击 **`update.bat`**。
+3. 按照桌面端引导页选择数据目录并一键安装官方引擎与模型，安装完成后即可自动启动本地服务进入创作工作台。
+4. 运行期间可随时在系统托盘右键菜单打开 **「设置与环境管理」** 调整代理、端口、显存上限、检查更新或释放缓存。
 
 ---
 
@@ -80,14 +88,13 @@
 
 ```text
 ACE-Music-Studio/
-├── src-tauri/                 # Tauri v2 + Rust 桌面端核心（窗口、托盘、安装器、网络探测、诊断）
+├── src-tauri/                 # Tauri v2 + Rust 桌面端核心（窗口、托盘、安装器、进程守护、诊断）
 ├── desktop/                   # 桌面端引导与设置面板前端页面
-├── ui/                        # 增强版 WebUI（反向代理、钢琴卷帘、乐谱导入、LLM 助手、分轨与对齐）
+├── ui/                        # 模块化增强 WebUI（反代服务、钢琴卷帘、Retake 工作台、LLM 助手、分轨与对齐）
 ├── scripts/                   # 环境安装脚本、网络探测与版本一致性校验
-├── docs/                      # 安装与发布指南（INSTALL.md）
+├── docs/                      # 安装发布指南（INSTALL.md）与视觉资源（assets/）
 ├── .github/workflows/         # CI 检查与三端自动构建发布工作流
-├── config.env.example         # 环境变量配置模板（镜像源、端口等）
-└── start.bat / stop.bat / update.bat
+└── config.env.example         # 环境变量配置模板（镜像源、端口等）
 ```
 
 ---
@@ -103,10 +110,13 @@ ACE-Music-Studio/
 # 1. 校验版本号一致性
 python3 scripts/check-version-sync.py
 
-# 2. 运行 Rust 单元测试
+# 2. 校验 Python 语法
+python3 -m py_compile ui/server.py ui/align_lyrics.py ui/separate_stems.py ui/audio_patch.py ui/llm_assistant.py
+
+# 3. 运行 Rust 单元测试
 cargo test --manifest-path src-tauri/Cargo.toml
 
-# 3. 构建当前平台安装包
+# 4. 构建当前平台安装包
 cd src-tauri
 cargo tauri build
 ```

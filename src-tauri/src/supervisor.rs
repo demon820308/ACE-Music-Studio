@@ -1,7 +1,8 @@
 use serde::Serialize;
+use std::fs::{self, OpenOptions};
 use std::net::{SocketAddr, TcpStream};
 use std::path::{Path, PathBuf};
-use std::process::Command;
+use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
 
 use crate::config::StudioConfig;
@@ -119,8 +120,10 @@ impl ServiceSupervisor {
         let models_dir = cfg.resolved_models_dir().unwrap_or_else(|| data_dir.join("models"));
         let out_dir = cfg.resolved_out_dir().unwrap_or_else(|| data_dir.join("output"));
 
-        let _ = std::fs::create_dir_all(&out_dir);
-        let _ = std::fs::create_dir_all(data_dir.join("tmp"));
+        let logs_dir = out_dir.join("logs");
+        let _ = fs::create_dir_all(&out_dir);
+        let _ = fs::create_dir_all(&logs_dir);
+        let _ = fs::create_dir_all(data_dir.join("tmp"));
 
         // 1. Start ACE-Music inference daemon if backend port is not already listening.
         if !tcp_port_open(cfg.backend_port) {
@@ -140,6 +143,7 @@ impl ServiceSupervisor {
                 .arg("--out")
                 .arg(&out_dir);
             apply_portable_env(&mut engine_cmd, &data_dir, &out_dir, cfg);
+            attach_log(&mut engine_cmd, &logs_dir.join("desktop-engine.log"));
             #[cfg(windows)]
             {
                 use std::os::windows::process::CommandExt;
@@ -180,6 +184,7 @@ impl ServiceSupervisor {
             let mut ui_cmd = Command::new(&python_path);
             ui_cmd.arg(&ui_server_path);
             apply_portable_env(&mut ui_cmd, &data_dir, &out_dir, cfg);
+            attach_log(&mut ui_cmd, &logs_dir.join("desktop-ui.log"));
             let managed = ManagedProcess::spawn(ui_cmd)?;
             self.ui_process = Some(managed);
 
@@ -247,6 +252,20 @@ fn apply_portable_env(cmd: &mut Command, data_dir: &Path, out_dir: &Path, cfg: &
 fn tcp_port_open(port: u16) -> bool {
     let addr = SocketAddr::from(([127, 0, 0, 1], port));
     TcpStream::connect_timeout(&addr, Duration::from_millis(200)).is_ok()
+}
+
+fn attach_log(cmd: &mut Command, log_path: &Path) {
+    const MAX_LOG_BYTES: u64 = 2 * 1024 * 1024;
+    if let Ok(meta) = fs::metadata(log_path) {
+        if meta.len() > MAX_LOG_BYTES {
+            let _ = fs::rename(log_path, log_path.with_extension("log.1"));
+        }
+    }
+    if let Ok(out) = OpenOptions::new().create(true).append(true).open(log_path) {
+        if let Ok(err) = out.try_clone() {
+            cmd.stdout(Stdio::from(out)).stderr(Stdio::from(err));
+        }
+    }
 }
 
 fn wait_for_port(port: u16, timeout: Duration) -> bool {

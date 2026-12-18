@@ -12,10 +12,10 @@
     <!-- 1. Left Navigation Rail (full height, collapsible like acemusic.ai/create/) -->
     <aside class="rail" id="left-rail">
       <div class="rail-head">
-        <a class="brand" data-backend-link href="http://127.0.0.1:23765/" target="_blank" rel="noopener">
+        <div class="brand">
           <img src="/logo.jpg" alt="ACE Music" onerror="this.style.display='none'">
           <span>ACE Music</span>
-        </a>
+        </div>
         <button type="button" class="rail-toggle-btn" id="btn-rail-toggle" title="收起 / 展开侧边栏" aria-label="收起或展开侧边栏">
           <svg width="18" height="18" viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.5">
             <rect x="2.5" y="3" width="15" height="14" rx="4"/>
@@ -23,6 +23,16 @@
           </svg>
         </button>
       </div>
+
+      <button type="button" class="rail-model-btn" id="btn-rail-model" title="当前模型：ACE Music V1 Flash（点击查看或切换）" aria-haspopup="true" aria-expanded="false">
+        <span class="rail-ico rail-model-ico" aria-hidden="true">
+          <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M12 2 2 7l10 5 10-5-10-5Z"/><path d="m2 12 10 5 10-5"/><path d="m2 17 10 5 10-5"/></svg>
+        </span>
+        <span class="rail-lbl rail-model-name" id="txt-rail-model">ACE Music V1 Flash</span>
+        <span class="rail-lbl rail-model-chev" aria-hidden="true">
+          <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><path d="m6 9 6 6 6-6"/></svg>
+        </span>
+      </button>
 
       <nav class="rail-nav">
         <button type="button" class="rail-btn active" id="nav-create" title="创作">
@@ -32,7 +42,10 @@
           <span class="rail-ico"><svg width="16" height="16" viewBox="0 0 24 24" fill="currentColor"><circle cx="7" cy="7" r="3.2"/><circle cx="17" cy="7" r="3.2"/><circle cx="7" cy="17" r="3.2"/><circle cx="17" cy="17" r="3.2"/></svg></span><span class="rail-lbl">提示词库</span>
         </button>
         <button type="button" class="rail-btn" id="btn-lora-open" title="LoRA 挂载">
-          <span class="rail-ico"><svg width="16" height="16" viewBox="0 0 24 24" fill="currentColor"><path d="M13 2 4 14h7l-1 8 10-12h-7l0-8Z"/></svg></span><span class="rail-lbl">LoRA 挂载</span>
+          <span class="rail-ico"><svg width="16" height="16" viewBox="0 0 24 24" fill="currentColor"><path d="M13 2 4 14h7l-1 8 10-12h-7l0-8Z"/></svg><span class="rail-badge-dot" id="dot-lora-active" hidden></span></span><span class="rail-lbl">LoRA 挂载</span>
+        </button>
+        <button type="button" class="rail-btn" id="btn-logs-open" title="运行日志">
+          <span class="rail-ico"><svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8z"/><polyline points="14 2 14 8 20 8"/><line x1="8" y1="13" x2="16" y2="13"/><line x1="8" y1="17" x2="16" y2="17"/></svg></span><span class="rail-lbl">运行日志</span>
         </button>
         <button type="button" class="rail-btn" id="btn-settings-open" title="系统设置">
           <span class="rail-ico"><svg width="16" height="16" viewBox="0 0 24 24" fill="currentColor"><path d="M19.14 12.94c.04-.31.06-.63.06-.94s-.02-.63-.06-.94l2.03-1.58a.5.5 0 0 0 .12-.64l-1.92-3.32a.5.5 0 0 0-.6-.22l-2.39.96a7.2 7.2 0 0 0-1.63-.94l-.36-2.54a.5.5 0 0 0-.49-.42h-3.84a.5.5 0 0 0-.49.42l-.36 2.54c-.58.23-1.13.55-1.63.94l-2.39-.96a.5.5 0 0 0-.6.22L2.7 8.84a.5.5 0 0 0 .12.64l2.03 1.58c-.04.31-.06.63-.06.94s.02.63.06.94L2.82 14.52a.5.5 0 0 0-.12.64l1.92 3.32c.13.22.39.3.6.22l2.39-.96c.5.39 1.05.71 1.63.94l.36 2.54c.04.24.25.42.49.42h3.84c.24 0 .45-.18.49-.42l.36-2.54c.58-.23 1.13-.55 1.63-.94l2.39.96c.22.08.47 0 .6-.22l1.92-3.32a.5.5 0 0 0-.12-.64l-2.03-1.58ZM12 15.5a3.5 3.5 0 1 1 0-7 3.5 3.5 0 0 1 0 7Z"/></svg></span><span class="rail-lbl">系统设置</span>
@@ -45,6 +58,10 @@
       </button>
     </aside>
 
+    <div class="model-popover" id="model-popover" role="dialog" aria-label="生成模型说明与切换">
+      <div class="model-pop-list" id="model-pop-list"></div>
+    </div>
+
     <div class="status-popover" id="status-popover" role="dialog" aria-label="引擎状态详情">
       <div class="status-row">
         <span><span class="dot" id="dot-service"></span>服务</span>
@@ -54,7 +71,7 @@
         <span><span class="dot" id="dot-cover"></span>扒谱</span>
         <span id="txt-cover" class="muted">检查中</span>
       </div>
-      <div class="status-device" id="txt-device">V1 Flash 8-bit</div>
+      <div class="status-device" id="txt-device">ACE Music V1 Flash (8-bit)</div>
       <div class="rail-status-actions">
         <button type="button" class="mini-pill" id="btn-wake-model" title="唤醒/加载模型">唤醒模型</button>
       </div>
@@ -69,10 +86,10 @@
           <button type="button" class="seg-tab active" data-mode="inspire">灵感</button>
           <button type="button" class="seg-tab" data-mode="cover">翻唱</button>
           <button type="button" class="seg-tab" data-mode="create">自定义</button>
+          <button type="button" class="seg-tab" data-mode="retake">重绘</button>
         </div>
         <div class="create-top-tools">
           <button type="button" class="model-pill top-save-pill" id="btn-prompt-save" title="保存当前提示词到词库"><svg width="12" height="12" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true"><path d="M6 3h12a2 2 0 0 1 2 2v16l-8-4-8 4V5a2 2 0 0 1 2-2Z"/></svg><span>保存提示词</span></button>
-          <button type="button" class="model-pill" id="model-pill" title="切换模型或量化">V1 Flash 8-bit</button>
         </div>
       </div>
 
@@ -140,6 +157,40 @@
               <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><path d="M3 6h9M3 10h9M3 14h6"/><path d="M15 17V6l6-1.5V15"/><circle cx="13.5" cy="17.5" r="1.5"/><circle cx="19.5" cy="15.5" r="1.5"/></svg>
               <span>唱出乐谱</span>
             </button>
+          </div>
+        </div>
+
+        <!-- Dedicated Retake / Repair / Stem-Slice Launcher Tab -->
+        <div class="retake-studio" id="retake-section" hidden>
+          <div class="retake-dropzone" id="retake-dropzone">
+            <div class="retake-empty" id="retake-empty">
+              <div class="retake-empty-title">选择或拖入一首作品，打开宽屏精剪工作台</div>
+              <div class="retake-empty-sub">支持波形 16x 缩放、歌词时间戳一键定位、同曲好段修错字、AI 局部重绘、切分轨做参考</div>
+              <div class="retake-empty-actions">
+                <button type="button" class="pill-btn primary sm" id="btn-retake-pick">从作品库选择</button>
+                <button type="button" class="pill-btn sm" id="btn-retake-use-playing">载入当前播放</button>
+              </div>
+            </div>
+            <div class="retake-song-card" id="retake-song-card" hidden>
+              <img class="retake-song-cover" id="retake-song-cover" src="/logo.jpg" alt="">
+              <div class="retake-song-meta">
+                <div class="retake-song-title" id="retake-song-title">未选择作品</div>
+                <div class="retake-song-sub" id="retake-song-sub">0:00</div>
+              </div>
+              <div class="retake-song-actions">
+                <button type="button" class="mini-pill" id="btn-retake-change">换歌</button>
+                <button type="button" class="mini-pill" id="btn-retake-clear" title="清除">×</button>
+              </div>
+            </div>
+          </div>
+
+          <div class="retake-launcher-card" id="retake-launcher-card" hidden>
+            <div class="retake-launcher-desc">宽屏精剪支持 1x–16x 波形缩放、左右拖拽手柄、歌词逐句点选和实时 A/B 对比。</div>
+            <div class="retake-launcher-btns">
+              <button type="button" class="pill-btn primary" id="btn-retake-open-modal-clone">打开宽屏精剪 · 同曲克隆修错字</button>
+              <button type="button" class="pill-btn" id="btn-retake-open-modal-ai">AI 局部重绘 (Retake)</button>
+              <button type="button" class="pill-btn" id="btn-retake-open-modal-slice">切分轨 / 导出参考音频</button>
+            </div>
           </div>
         </div>
 
@@ -289,8 +340,12 @@
                 <button type="button" class="link-btn" id="btn-reset-form">清空</button>
               </div>
             </div>
-            <textarea id="caption" rows="3" placeholder="例如：古风史诗, 管弦乐, 悲壮苍凉, 二胡, 古筝, 电影配乐"></textarea>
+            <div class="slash-anchor">
+              <textarea id="caption" rows="3" placeholder="例如：古风史诗, 管弦乐, 悲壮苍凉, 二胡, 古筝, 电影配乐（输入 / 可呼出 LoRA 触发词）"></textarea>
+              <div class="slash-menu" id="caption-slash-menu" role="listbox" aria-label="LoRA 触发词" hidden></div>
+            </div>
             <div class="mini-tags" id="style-chips">
+              <button type="button" class="mini-tag lora-trigger-chip" id="chip-lora-hoppouai" data-trigger="hoppouai" title="HoppouAI Flash LM LoRA 触发词（也可在输入框打 / 呼出）" hidden>⚡ hoppouai</button>
               <button type="button" class="mini-tag" data-tag="古风史诗">古风史诗</button>
               <button type="button" class="mini-tag" data-tag="流行抒情">流行抒情</button>
               <button type="button" class="mini-tag" data-tag="赛博电子">赛博电子</button>
@@ -680,22 +735,13 @@
             </div>
           </div>
 
-          <details class="detail-adv" id="retake-panel">
-            <summary><span>局部重绘 (Retake)</span><span class="muted">从指定秒数续写</span></summary>
-            <div class="detail-adv-body">
-              <div class="grid-2">
-                <div class="field">
-                  <label for="retake-cut">起始秒数</label>
-                  <input type="number" id="retake-cut" min="0" step="0.5" value="0">
-                </div>
-                <div class="field">
-                  <label for="retake-seed">Seed (可选)</label>
-                  <input type="number" id="retake-seed" placeholder="随机">
-                </div>
-              </div>
-              <button type="button" class="pill-btn" id="btn-retake">从此处重新生成</button>
+          <div class="detail-retake-jump" id="retake-panel">
+            <div class="detail-retake-text">
+              <strong>重绘 / 局部修复</strong>
+              <span class="muted">同曲修错字、AI 局部重绘、切分轨做参考</span>
             </div>
-          </details>
+            <button type="button" class="pill-btn sm" id="btn-open-retake-tab">打开工作台</button>
+          </div>
 
           <details class="detail-adv">
             <summary><span>播放列表与日志</span><span class="muted">Trace</span></summary>
@@ -778,25 +824,92 @@
   </div>
 
   <div class="modal-backdrop" id="modal-lora">
-    <div class="modal-card">
+    <div class="modal-card lora-modal-card">
       <div class="modal-head">
-        <h3>LoRA 挂载</h3>
+        <h3>LoRA 挂载与管理</h3>
         <button type="button" class="circle-btn modal-close" aria-label="关闭"><svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round"><path d="M18 6 6 18M6 6l12 12"/></svg></button>
       </div>
       <div class="modal-body">
-        <div class="field">
-          <label for="lora-path">LoRA 文件或目录路径</label>
-          <input type="text" id="lora-path" placeholder="例如 ./loras/my_style">
+        <div class="lora-active-card" id="lora-active-card">
+          <div class="lora-active-head">
+            <span class="dot" id="lora-active-dot"></span>
+            <strong id="lora-active-title">检查中…</strong>
+          </div>
+          <div class="muted lora-active-sub" id="lora-active-sub"></div>
         </div>
-        <div class="field">
-          <label for="lora-scale">权重缩放 (<span id="lora-scale-val">1.0</span>)</label>
-          <input type="range" id="lora-scale" min="0" max="2" step="0.05" value="1">
+
+        <div class="lora-lib-section">
+          <div class="lora-lib-head">
+            <span>本地 LoRA 库 <code id="lora-dir-hint">loras/</code></span>
+            <div class="lora-lib-actions">
+              <input type="file" id="lora-file-input" accept=".safetensors" hidden>
+              <button type="button" class="pill-btn sm" id="btn-lora-import">导入文件</button>
+              <button type="button" class="pill-btn sm" id="btn-lora-refresh">刷新</button>
+            </div>
+          </div>
+          <div class="lora-list" id="lora-list"></div>
         </div>
+
+        <div class="field">
+          <div class="lora-field-head">
+            <label for="lora-path">LoRA 文件或目录路径</label>
+            <button type="button" class="link-btn" id="btn-lora-clear-path">清空</button>
+          </div>
+          <input type="text" id="lora-path" placeholder="从上方列表选择，或输入 .safetensors / 适配器目录路径">
+        </div>
+
+        <div class="field">
+          <div class="lora-scale-head">
+            <label for="lora-scale">权重缩放</label>
+            <div class="lora-scale-controls">
+              <div class="lora-presets" id="lora-presets">
+                <button type="button" class="pill-btn sm" data-lora-preset="0.5">0.5</button>
+                <button type="button" class="pill-btn sm" data-lora-preset="0.8">0.8</button>
+                <button type="button" class="pill-btn sm" data-lora-preset="1">1.0</button>
+                <button type="button" class="pill-btn sm" data-lora-preset="1.2">1.2</button>
+              </div>
+              <input type="number" id="lora-scale-num" class="lora-scale-num" min="0.05" max="2" step="0.05" value="1">
+            </div>
+          </div>
+          <input type="range" id="lora-scale" min="0.05" max="2" step="0.05" value="1">
+        </div>
+
+        <div class="lora-tip-box">
+          <div class="lora-tip-text">支持标准 PEFT 与 HoppouAI Flash LM LoRA（无需手动 merge，引擎自动适配当前量化模型）。若使用 HoppouAI LoRA，建议提示词开头加上 <code>hoppouai, </code>。</div>
+          <button type="button" class="pill-btn sm" id="btn-lora-insert-trigger">插入触发词</button>
+        </div>
+
         <div class="muted" id="lora-status"></div>
       </div>
       <div class="modal-foot">
         <button type="button" class="pill-btn" id="btn-lora-remove">卸载 LoRA</button>
         <button type="button" class="pill-btn primary" id="btn-lora-apply">加载应用</button>
+      </div>
+    </div>
+  </div>
+
+  <div class="modal-backdrop" id="modal-logs">
+    <div class="modal-card logs-modal-card">
+      <div class="modal-head">
+        <h3>运行日志</h3>
+        <button type="button" class="circle-btn modal-close" aria-label="关闭"><svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round"><path d="M18 6 6 18M6 6l12 12"/></svg></button>
+      </div>
+      <div class="modal-body">
+        <div class="log-sources" id="logs-sources"></div>
+        <div class="log-toolbar">
+          <div class="log-filters" id="logs-filters">
+            <button type="button" class="log-filter-btn active" data-level="all">全部</button>
+            <button type="button" class="log-filter-btn" data-level="error">错误</button>
+            <button type="button" class="log-filter-btn" data-level="warn">警告</button>
+            <button type="button" class="log-filter-btn" data-level="info">信息</button>
+          </div>
+          <span class="muted" id="logs-summary"></span>
+        </div>
+        <div class="log-list" id="logs-list">加载中...</div>
+      </div>
+      <div class="modal-foot">
+        <button type="button" class="pill-btn" id="btn-logs-copy">复制</button>
+        <button type="button" class="pill-btn primary" id="btn-logs-refresh">刷新</button>
       </div>
     </div>
   </div>
@@ -829,7 +942,7 @@
           <div class="model-cards" id="cfg-model-cards">
             <label class="model-card">
               <input type="radio" name="cfg-model" value="flash" checked>
-              <span class="mc-title">V1 Flash</span>
+              <span class="mc-title">ACE Music V1 Flash</span>
               <span class="mc-badge" data-installed-badge="flash">检测中</span>
             </label>
             <label class="model-card">
@@ -1358,10 +1471,306 @@
     </div>
   </div>
 
+  <!-- Wide-Screen Retake / Repair / Stem-Slice Studio Modal -->
+  <div class="modal-backdrop" id="modal-retake">
+    <div class="modal-card retake-modal-card">
+      <div class="modal-head retake-modal-head">
+        <div class="retake-modal-title-group">
+          <img class="retake-modal-cover" id="retake-modal-cover" src="/logo.jpg" alt="">
+          <div>
+            <h3 id="retake-modal-title">重绘 / 精剪修复工作台</h3>
+            <div class="muted retake-modal-sub" id="retake-modal-sub">0:00</div>
+          </div>
+        </div>
+        <div class="retake-modal-head-actions">
+          <button type="button" class="mini-pill" id="btn-retake-modal-change">换歌</button>
+          <button type="button" class="circle-btn modal-close" aria-label="关闭"><svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round"><path d="M18 6 6 18M6 6l12 12"/></svg></button>
+        </div>
+      </div>
+
+      <div class="modal-body retake-modal-body">
+        <!-- Top Track & Transport Bar -->
+        <div class="retake-topbar">
+          <div class="retake-topbar-left">
+            <div class="retake-track-pills" id="retake-track-pills">
+              <button type="button" class="retake-track-pill active" data-rtrack="full">整首歌</button>
+              <button type="button" class="retake-track-pill" data-rtrack="vocals" disabled>人声</button>
+              <button type="button" class="retake-track-pill" data-rtrack="instrumental" disabled>伴奏</button>
+              <button type="button" class="retake-track-pill" data-rtrack="drums" disabled>鼓</button>
+              <button type="button" class="retake-track-pill" data-rtrack="bass" disabled>贝斯</button>
+              <button type="button" class="retake-track-pill" data-rtrack="other" disabled>其他</button>
+            </div>
+            <button type="button" class="mini-pill" id="btn-retake-stems">提取分轨</button>
+          </div>
+          <div class="retake-topbar-right">
+            <span class="retake-zoom-lbl">缩放</span>
+            <div class="retake-zoom-pills" id="retake-zoom-pills">
+              <button type="button" class="retake-zoom-btn active" data-zoom="1">1x</button>
+              <button type="button" class="retake-zoom-btn" data-zoom="2">2x</button>
+              <button type="button" class="retake-zoom-btn" data-zoom="4">4x</button>
+              <button type="button" class="retake-zoom-btn" data-zoom="8">8x</button>
+              <button type="button" class="retake-zoom-btn" data-zoom="16">16x</button>
+            </div>
+          </div>
+        </div>
+
+        <!-- Wide Interactive Waveform + Ruler + Transport -->
+        <div class="retake-wave-stage">
+          <div class="retake-transport-bar">
+            <div class="retake-wave-controls">
+              <button type="button" class="circle-btn sm" id="btn-retake-play" title="播放/暂停选区 (Space)">▶</button>
+              <button type="button" class="mini-pill" id="btn-retake-loop" title="循环试听当前选区">循环: 关</button>
+              <button type="button" class="mini-pill active" id="btn-retake-snap" title="吸附到波形方块边界（拖动时按住 Alt 可临时自由微调）">吸附: 开</button>
+              <span class="retake-mark-clone" id="retake-mark-clone">
+                <span class="retake-mark-group dst">
+                  <span class="retake-mark-lbl"><span class="dot-tag dst"></span>坏段</span>
+                  <button type="button" class="mini-pill" id="btn-mark-dst-in" title="将当前播放位置设为坏段起点">[ 起点</button>
+                  <button type="button" class="mini-pill" id="btn-mark-dst-out" title="将当前播放位置设为坏段终点">] 终点</button>
+                  <button type="button" class="mini-pill retake-lock-btn" id="btn-lock-dst" title="锁定坏段，防止误操作">🔓</button>
+                </span>
+                <span class="retake-mark-group src">
+                  <span class="retake-mark-lbl"><span class="dot-tag src"></span>好段</span>
+                  <button type="button" class="mini-pill" id="btn-mark-src-in" title="将当前播放位置设为好段起点">[ 起点</button>
+                  <button type="button" class="mini-pill" id="btn-mark-src-out" title="将当前播放位置设为好段终点">] 终点</button>
+                  <button type="button" class="mini-pill retake-lock-btn" id="btn-lock-src" title="锁定好段，防止误操作">🔓</button>
+                </span>
+              </span>
+              <span class="retake-mark-single" id="retake-mark-single" hidden>
+                <button type="button" class="mini-pill" id="btn-retake-mark-in" title="将当前播放位置设为选区起点 (快捷键 [)">[ 设起点</button>
+                <button type="button" class="mini-pill" id="btn-retake-mark-out" title="将当前播放位置设为选区终点 (快捷键 ])">] 设终点</button>
+              </span>
+            </div>
+            <span class="retake-wave-hint" id="retake-wave-hint">滚轮缩放 · Shift+滚轮或右键拖动平移 · 点击时间尺跳转</span>
+            <span class="retake-wave-time" id="retake-wave-time">0:00.00 / 0:00.00</span>
+          </div>
+          <div class="retake-wave-scroll" id="retake-wave-scroll">
+            <div class="retake-wave-canvas-wrap" id="retake-wave-wrap">
+              <canvas id="retake-waveform" width="1100" height="148"></canvas>
+            </div>
+          </div>
+          <div class="retake-minimap-wrap" id="retake-minimap-wrap" title="全曲缩略导航条：点击或拖动白框快速定位">
+            <canvas id="retake-minimap" width="1100" height="24"></canvas>
+          </div>
+        </div>
+
+        <!-- Bottom 2-Column Workspace: Left Lyrics Locator | Right Tools & A/B -->
+        <div class="retake-modal-grid">
+          <!-- Left: Lyrics Timestamp Locator -->
+          <div class="retake-card retake-lyrics-card">
+            <div class="retake-row-head">
+              <span class="retake-label">歌词时间轴定位</span>
+              <button type="button" class="mini-pill" id="btn-retake-align-lyrics">AI 对齐歌词</button>
+            </div>
+            <div class="retake-lyrics-list" id="retake-lyrics-list">
+              <div class="retake-lyrics-empty">加载歌词中...</div>
+            </div>
+          </div>
+
+          <!-- Right: Mode Switcher + Controls + A/B -->
+          <div class="retake-tools-col">
+            <div class="retake-subtabs" id="retake-subtabs">
+              <button type="button" class="retake-subtab active" data-rmode="clone">同曲克隆修复</button>
+              <button type="button" class="retake-subtab" data-rmode="ai">AI 局部重绘</button>
+              <button type="button" class="retake-subtab" data-rmode="slice">切片 / 参考</button>
+            </div>
+
+            <!-- Mode A: Same-Song Clone Repair -->
+            <div class="retake-card retake-pane" id="retake-pane-clone">
+              <div class="retake-clone-pickers">
+                <button type="button" class="retake-region-btn dst active" id="btn-pick-dst">
+                  <span><span class="dot-tag dst"></span>坏段（要修）<span class="retake-lock-badge" id="badge-lock-dst" hidden>🔒</span></span>
+                  <strong id="lbl-dst-span">0:00.00 - 0:04.00</strong>
+                </button>
+                <button type="button" class="retake-region-btn src" id="btn-pick-src">
+                  <span><span class="dot-tag src"></span>好段（唱对）<span class="retake-lock-badge" id="badge-lock-src" hidden>🔒</span></span>
+                  <strong id="lbl-src-span">0:08.00 - 0:12.00</strong>
+                </button>
+              </div>
+
+              <div class="retake-grid-2">
+                <div class="field">
+                  <label for="clone-dst-start">坏段起始 (分:秒)</label>
+                  <div class="retake-nudge-row">
+                    <button type="button" class="nudge-btn" data-nudge="dstStart" data-delta="-0.1">-0.1</button>
+                    <input type="text" inputmode="decimal" id="clone-dst-start" value="0:00.00">
+                    <button type="button" class="nudge-btn" data-nudge="dstStart" data-delta="0.1">+0.1</button>
+                  </div>
+                </div>
+                <div class="field">
+                  <label for="clone-dst-end">坏段结束 (分:秒)</label>
+                  <div class="retake-nudge-row">
+                    <button type="button" class="nudge-btn" data-nudge="dstEnd" data-delta="-0.1">-0.1</button>
+                    <input type="text" inputmode="decimal" id="clone-dst-end" value="0:04.00">
+                    <button type="button" class="nudge-btn" data-nudge="dstEnd" data-delta="0.1">+0.1</button>
+                  </div>
+                </div>
+              </div>
+              <div class="retake-grid-2">
+                <div class="field">
+                  <label for="clone-src-start">好段起始 (分:秒)</label>
+                  <div class="retake-nudge-row">
+                    <button type="button" class="nudge-btn" data-nudge="srcStart" data-delta="-0.1">-0.1</button>
+                    <input type="text" inputmode="decimal" id="clone-src-start" value="0:08.00">
+                    <button type="button" class="nudge-btn" data-nudge="srcStart" data-delta="0.1">+0.1</button>
+                  </div>
+                </div>
+                <div class="field">
+                  <label for="clone-src-end">好段结束 (分:秒)</label>
+                  <div class="retake-nudge-row">
+                    <button type="button" class="nudge-btn" data-nudge="srcEnd" data-delta="-0.1">-0.1</button>
+                    <input type="text" inputmode="decimal" id="clone-src-end" value="0:12.00">
+                    <button type="button" class="nudge-btn" data-nudge="srcEnd" data-delta="0.1">+0.1</button>
+                  </div>
+                </div>
+              </div>
+
+              <div class="retake-inline-row">
+                <span class="retake-label">替换轨道</span>
+                <div class="retake-radio-group">
+                  <label class="radio-pill"><input type="radio" name="clone_track" value="vocals" checked><span>仅换人声（留原伴奏）</span></label>
+                  <label class="radio-pill"><input type="radio" name="clone_track" value="full"><span>整段替换</span></label>
+                  <label class="radio-pill"><input type="radio" name="clone_track" value="instrumental"><span>仅换伴奏</span></label>
+                </div>
+              </div>
+
+              <div class="retake-sliders-3">
+                <div class="retake-slider-row">
+                  <label for="clone-offset">时间对齐 <span id="clone-offset-val">0ms</span></label>
+                  <input type="range" id="clone-offset" min="-500" max="500" step="10" value="0">
+                </div>
+                <div class="retake-slider-row">
+                  <label for="clone-fade">淡入淡出 <span id="clone-fade-val">30ms</span></label>
+                  <input type="range" id="clone-fade" min="0" max="300" step="10" value="30">
+                </div>
+                <div class="retake-slider-row">
+                  <label for="clone-gain">音量微调 <span id="clone-gain-val">0.0dB</span></label>
+                  <input type="range" id="clone-gain" min="-12" max="12" step="0.5" value="0">
+                </div>
+              </div>
+
+              <label class="radio-pill" style="align-self:flex-start" title="自动把好段整体响度对齐到坏段（音量微调滑块仍可在此基础上继续增减）">
+                <input type="checkbox" id="clone-match-loudness" checked>
+                <span>自动匹配坏段音量</span>
+              </label>
+
+              <div class="retake-action-row">
+                <button type="button" class="pill-btn sm" id="btn-clone-audition-dst">听坏段</button>
+                <button type="button" class="pill-btn sm" id="btn-clone-audition-src">听好段</button>
+                <button type="button" class="pill-btn primary" id="btn-clone-apply">生成修复预览</button>
+              </div>
+            </div>
+
+            <!-- Mode B: AI Retake -->
+            <div class="retake-card retake-pane" id="retake-pane-ai" hidden>
+              <div class="retake-warn" id="retake-ai-unsupported" hidden></div>
+              <div class="retake-inline-row">
+                <span class="retake-label">重绘方式</span>
+                <div class="retake-radio-group">
+                  <label class="radio-pill"><input type="radio" name="ai_retake_scope" value="continue" checked><span>从起点续写到结尾</span></label>
+                  <label class="radio-pill"><input type="radio" name="ai_retake_scope" value="range"><span>区间重绘拼回原曲</span></label>
+                </div>
+              </div>
+
+              <div class="retake-grid-2">
+                <div class="field">
+                  <label for="ai-retake-start">起始时间 (0.08s 对齐)</label>
+                  <div class="retake-nudge-row">
+                    <button type="button" class="nudge-btn" data-nudge="aiStart" data-delta="-0.08">-0.08</button>
+                    <input type="text" inputmode="decimal" id="ai-retake-start" value="0:00.00">
+                    <button type="button" class="nudge-btn" data-nudge="aiStart" data-delta="0.08">+0.08</button>
+                  </div>
+                </div>
+                <div class="field" id="ai-retake-end-field" hidden>
+                  <label for="ai-retake-end">结束时间 (分:秒)</label>
+                  <div class="retake-nudge-row">
+                    <button type="button" class="nudge-btn" data-nudge="aiEnd" data-delta="-0.08">-0.08</button>
+                    <input type="text" inputmode="decimal" id="ai-retake-end" value="0:08.00">
+                    <button type="button" class="nudge-btn" data-nudge="aiEnd" data-delta="0.08">+0.08</button>
+                  </div>
+                </div>
+                <div class="field" id="ai-retake-seed-field">
+                  <label for="ai-retake-seed">Seed (可选)</label>
+                  <input type="number" id="ai-retake-seed" placeholder="随机">
+                </div>
+              </div>
+
+              <div id="ai-retake-range-opts" hidden>
+                <div class="retake-inline-row">
+                  <span class="retake-label">拼回轨道</span>
+                  <div class="retake-radio-group">
+                    <label class="radio-pill"><input type="radio" name="ai_range_track" value="full" checked><span>整首歌</span></label>
+                    <label class="radio-pill"><input type="radio" name="ai_range_track" value="vocals"><span>仅人声</span></label>
+                    <label class="radio-pill"><input type="radio" name="ai_range_track" value="instrumental"><span>仅伴奏</span></label>
+                  </div>
+                </div>
+                <div class="retake-slider-row">
+                  <label for="ai-retake-fade">接缝淡化 <span id="ai-retake-fade-val">80ms</span></label>
+                  <input type="range" id="ai-retake-fade" min="0" max="300" step="10" value="80">
+                </div>
+              </div>
+
+              <div class="retake-action-row">
+                <button type="button" class="pill-btn sm" id="btn-retake-open-score" hidden>按乐谱小节重绘</button>
+                <button type="button" class="pill-btn primary" id="btn-ai-retake-run">开始 AI 重绘</button>
+              </div>
+            </div>
+
+            <!-- Mode C: Slice / Reference Export -->
+            <div class="retake-card retake-pane" id="retake-pane-slice" hidden>
+              <div class="retake-grid-2">
+                <div class="field">
+                  <label for="slice-start">切片起始 (分:秒)</label>
+                  <div class="retake-nudge-row">
+                    <button type="button" class="nudge-btn" data-nudge="sliceStart" data-delta="-0.1">-0.1</button>
+                    <input type="text" inputmode="decimal" id="slice-start" value="0:00.00">
+                    <button type="button" class="nudge-btn" data-nudge="sliceStart" data-delta="0.1">+0.1</button>
+                  </div>
+                </div>
+                <div class="field">
+                  <label for="slice-end">切片结束 (分:秒)</label>
+                  <div class="retake-nudge-row">
+                    <button type="button" class="nudge-btn" data-nudge="sliceEnd" data-delta="-0.1">-0.1</button>
+                    <input type="text" inputmode="decimal" id="slice-end" value="0:10.00">
+                    <button type="button" class="nudge-btn" data-nudge="sliceEnd" data-delta="0.1">+0.1</button>
+                  </div>
+                </div>
+              </div>
+              <div class="muted retake-slice-info" id="retake-slice-info">将截取当前选中轨道的该区间音频</div>
+              <div class="retake-slice-btns">
+                <button type="button" class="pill-btn primary" id="btn-slice-to-cover">切出并设为「翻唱」参考</button>
+                <button type="button" class="pill-btn" id="btn-slice-to-create">切出并设为「自定义」参考</button>
+                <button type="button" class="pill-btn" id="btn-slice-download">下载当前切片 (WAV)</button>
+              </div>
+            </div>
+
+            <!-- A/B Result Preview Bar -->
+            <div class="retake-card retake-result" id="retake-result" hidden>
+              <div class="retake-row-head">
+                <span class="retake-label">修复结果 A/B 对比</span>
+                <span class="muted" id="retake-result-meta"></span>
+              </div>
+              <div class="retake-ab-bar">
+                <button type="button" class="pill-btn sm active" id="btn-ab-patched">听修复版</button>
+                <button type="button" class="pill-btn sm" id="btn-ab-orig">听原版</button>
+                <button type="button" class="pill-btn sm" id="btn-ab-seam">从接缝前 2s 试听</button>
+              </div>
+              <div class="retake-action-row">
+                <button type="button" class="pill-btn sm" id="btn-result-discard" title="放弃当前预览，返回继续调整选区或参数">返回重调</button>
+                <a class="pill-btn sm" id="btn-result-download" download>下载 WAV</a>
+                <button type="button" class="pill-btn primary sm" id="btn-result-save-lib">确认保存到作品库</button>
+              </div>
+            </div>
+          </div>
+        </div>
+      </div>
+    </div>
+  </div>
+
   <audio id="audio" preload="metadata"></audio>
   <!-- Floating Song Context Menu (...) -->
   <div class="song-ctx-menu" id="song-ctx-menu">
     <button type="button" class="ctx-item" data-ctx="stems"><svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><path d="M4 12h2m3-5v10m4-14v18m4-13v8m3-5v2"/></svg><span>提取分轨</span></button>
+    <button type="button" class="ctx-item" data-ctx="retake"><svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M3 12a9 9 0 1 0 3-6.7L3 8"/><path d="M3 3v5h5"/><path d="M12 7v5l3 2"/></svg><span>重绘 / 修复</span></button>
     <button type="button" class="ctx-item" data-ctx="score"><svg width="14" height="14" viewBox="0 0 24 24" fill="currentColor"><path d="M12 3v10.55A4 4 0 1 0 14 17V7h4V3h-6Z"/></svg><span>查看乐谱</span></button>
     <div class="ctx-sub-wrap">
       <button type="button" class="ctx-item ctx-has-sub" data-ctx="create"><svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M15 3h4a2 2 0 0 1 2 2v14a2 2 0 0 1-2 2h-4"/><polyline points="10 17 15 12 10 7"/><line x1="15" y1="12" x2="3" y2="12"/></svg><span>用于创作</span><span class="ctx-chev"><svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><path d="m9 18 6-6-6-6"/></svg></span></button>

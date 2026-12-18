@@ -1,6 +1,6 @@
 use serde::Serialize;
 use std::fs;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -100,6 +100,17 @@ pub fn read_local_engine_version(cfg: &StudioConfig) -> Option<String> {
     if text.is_empty() { None } else { Some(text) }
 }
 
+fn read_log_tail(path: &Path, max_lines: usize) -> Option<String> {
+    let bytes = fs::read(path).ok()?;
+    let text = String::from_utf8_lossy(&bytes);
+    let lines: Vec<&str> = text.lines().collect();
+    if lines.is_empty() {
+        return None;
+    }
+    let start = lines.len().saturating_sub(max_lines);
+    Some(lines[start..].join("\n"))
+}
+
 pub fn export_diagnostics(cfg: &StudioConfig) -> Result<PathBuf, String> {
     let base_dir = cfg
         .data_dir
@@ -137,7 +148,7 @@ pub fn export_diagnostics(cfg: &StudioConfig) -> Result<PathBuf, String> {
         .map(sanitize_proxy_url)
         .unwrap_or_else(|| "未配置".to_string());
 
-    let content = format!(
+    let mut content = format!(
         "=== ACE Music Studio Diagnostics ===\n\
          Timestamp: {ts}\n\
          App Version: {}\n\
@@ -173,6 +184,22 @@ pub fn export_diagnostics(cfg: &StudioConfig) -> Result<PathBuf, String> {
         check.models_ready,
         check.missing_items,
     );
+
+    let logs_dir = cfg
+        .resolved_out_dir()
+        .unwrap_or_else(|| base_dir.join("output"))
+        .join("logs");
+    for name in [
+        "studio.log",
+        "desktop-ui.log",
+        "desktop-engine.log",
+        "audio.log",
+        "lm.log",
+    ] {
+        if let Some(tail) = read_log_tail(&logs_dir.join(name), 120) {
+            content.push_str(&format!("\n=== Log Tail: {name} ===\n{tail}\n"));
+        }
+    }
 
     fs::write(&report_path, content).map_err(|e| format!("写入诊断报告失败：{e}"))?;
     let _ = platform::process::open_in_file_manager(&tmp_dir);

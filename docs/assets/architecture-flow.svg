@@ -1,0 +1,90 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1100 360" width="100%" role="img" aria-label="ACE Music Studio Architecture Flow">
+  <defs>
+    <linearGradient id="arch-bg" x1="0%" y1="0%" x2="100%" y2="100%">
+      <stop offset="0%" stop-color="#0B0F19"/>
+      <stop offset="100%" stop-color="#111827"/>
+    </linearGradient>
+    <linearGradient id="wire-cyan" x1="0%" y1="0%" x2="100%" y2="0%">
+      <stop offset="0%" stop-color="#22D3EE"/>
+      <stop offset="100%" stop-color="#38BDF8"/>
+    </linearGradient>
+    <linearGradient id="wire-violet" x1="0%" y1="0%" x2="100%" y2="0%">
+      <stop offset="0%" stop-color="#38BDF8"/>
+      <stop offset="100%" stop-color="#A78BFA"/>
+    </linearGradient>
+  </defs>
+
+  <style>
+    .h { font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif; font-weight: 700; font-size: 16px; }
+    .p { font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif; font-size: 12px; }
+    .m { font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; font-size: 11px; }
+    .dash { stroke-dasharray: 6 6; animation: dashmove 1.8s linear infinite; }
+    @keyframes dashmove {
+      to { stroke-dashoffset: -24; }
+    }
+  </style>
+
+  <rect width="1100" height="360" rx="14" fill="url(#arch-bg)" stroke="#334155" stroke-width="1"/>
+  <text x="32" y="34" fill="#94A3B8" class="m">SYSTEM ARCHITECTURE &amp; DATA FLOW (LOCAL ISOLATED RUNTIME)</text>
+
+  <!-- Node 1: Tauri Desktop Shell -->
+  <g transform="translate(36, 72)">
+    <rect width="260" height="220" rx="12" fill="#0F172A" stroke="#22D3EE" stroke-width="1.5"/>
+    <rect x="0" y="0" width="260" height="36" rx="12" fill="#164E63" fill-opacity="0.45"/>
+    <text x="16" y="23" fill="#22D3EE" class="h">1. Tauri v2 桌面壳</text>
+    <text x="16" y="60" fill="#CBD5E1" class="p">• 引导页 &amp; 数据目录隔离</text>
+    <text x="16" y="84" fill="#CBD5E1" class="p">• 网络探测 &amp; SHA-256 校验</text>
+    <text x="16" y="108" fill="#CBD5E1" class="p">• 进程守护 (supervisor.rs)</text>
+    <text x="16" y="132" fill="#CBD5E1" class="p">• 系统托盘 / 缓存清理 / 诊断</text>
+    <rect x="16" y="164" width="228" height="36" rx="8" fill="#1E293B"/>
+    <text x="28" y="186" fill="#38BDF8" class="m">src-tauri/ + desktop/index.html</text>
+  </g>
+
+  <!-- Node 2: WebUI & Proxy -->
+  <g transform="translate(410, 72)">
+    <rect width="280" height="220" rx="12" fill="#0F172A" stroke="#38BDF8" stroke-width="1.5"/>
+    <rect x="0" y="0" width="280" height="36" rx="12" fill="#1E3A8A" fill-opacity="0.45"/>
+    <text x="16" y="23" fill="#38BDF8" class="h">2. 增强版 WebUI 工作台</text>
+    <text x="16" y="60" fill="#CBD5E1" class="p">• 零依赖反代 &amp; Range 流媒体</text>
+    <text x="16" y="84" fill="#CBD5E1" class="p">• 钢琴卷帘 (ABC / Web MIDI)</text>
+    <text x="16" y="108" fill="#CBD5E1" class="p">• Retake 修复 &amp; 分轨 / 对齐</text>
+    <text x="16" y="132" fill="#CBD5E1" class="p">• LLM 创作助手 (Ollama/API)</text>
+    <rect x="16" y="164" width="248" height="36" rx="8" fill="#1E293B"/>
+    <text x="28" y="186" fill="#38BDF8" class="m">ui/server.py · 127.0.0.1:23766</text>
+  </g>
+
+  <!-- Node 3: Inference Engine & Storage -->
+  <g transform="translate(804, 72)">
+    <rect width="260" height="220" rx="12" fill="#0F172A" stroke="#A78BFA" stroke-width="1.5"/>
+    <rect x="0" y="0" width="260" height="36" rx="12" fill="#4C1D95" fill-opacity="0.45"/>
+    <text x="16" y="23" fill="#A78BFA" class="h">3. 本地推理引擎 &amp; 数据</text>
+    <text x="16" y="60" fill="#CBD5E1" class="p">• ACE-Music-V1-Flash CLI</text>
+    <text x="16" y="84" fill="#CBD5E1" class="p">• 独立 uv Python 运行环境</text>
+    <text x="16" y="108" fill="#CBD5E1" class="p">• DiT / LM / Decoder / LoRA</text>
+    <text x="16" y="132" fill="#CBD5E1" class="p">• 量化: auto/int8/int4/fp8/bf16</text>
+    <rect x="16" y="164" width="228" height="36" rx="8" fill="#1E293B"/>
+    <text x="28" y="186" fill="#A78BFA" class="m">acemusic · 127.0.0.1:23765</text>
+  </g>
+
+  <!-- Connection 1 -> 2 -->
+  <path id="p12" d="M 296 168 L 410 168" fill="none" stroke="url(#wire-cyan)" stroke-width="2.5" class="dash"/>
+  <path id="p21" d="M 410 198 L 296 198" fill="none" stroke="#334155" stroke-width="2"/>
+  <circle r="4.5" fill="#22D3EE">
+    <animateMotion dur="1.8s" repeatCount="indefinite" path="M 296 168 L 410 168"/>
+  </circle>
+  <text x="353" y="156" text-anchor="middle" fill="#94A3B8" class="m">启动 / 托管</text>
+
+  <!-- Connection 2 -> 3 -->
+  <path id="p23" d="M 690 168 L 804 168" fill="none" stroke="url(#wire-violet)" stroke-width="2.5" class="dash"/>
+  <path id="p32" d="M 804 198 L 690 198" fill="none" stroke="#38BDF8" stroke-width="2" stroke-opacity="0.5"/>
+  <circle r="4.5" fill="#A78BFA">
+    <animateMotion dur="1.6s" repeatCount="indefinite" path="M 690 168 L 804 168"/>
+  </circle>
+  <circle r="4" fill="#34D399">
+    <animateMotion dur="2.1s" repeatCount="indefinite" path="M 804 198 L 690 198"/>
+  </circle>
+  <text x="747" y="156" text-anchor="middle" fill="#94A3B8" class="m">HTTP / 流式音频</text>
+
+  <!-- Bottom footer note -->
+  <text x="550" y="332" text-anchor="middle" fill="#64748B" class="m">所有模型权重、Python 运行时与生成作品均隔离在用户自定义数据目录内 · 零系统环境污染</text>
+</svg>

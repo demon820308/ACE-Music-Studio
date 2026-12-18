@@ -1,5 +1,6 @@
 // Full-featured Piano Roll Melody & Chord Editor with lossless ABC parser/serializer,
 // Web Audio synth (vocal + instrument + chord backing + metronome), QWERTY & Web MIDI live recording.
+import { showDialog, triggerDownload } from "/core.js";
 
 const TICKS_PER_BEAT = 8; // L:1/32 => quarter note = 8 ticks
 const MIN_MIDI = 36;      // C2
@@ -888,8 +889,8 @@ export class MelodyEditor {
     this.el("fab-note").onclick = (e) => { e.stopPropagation(); this._togglePopover("fab-menu"); };
 
     // Key signature edit
-    this.el("key-badge").onclick = () => {
-      const next = window.prompt("输入调号（如 C, G, D, F, Bb, Eb, Ab, Am, Dm, Fm）：", this.model.key || "C");
+    this.el("key-badge").onclick = async () => {
+      const next = await showDialog({ title: "修改调号", message: "输入调号（如 C, G, D, F, Bb, Eb, Ab, Am, Dm, Fm）：", inputDefault: this.model.key || "C" });
       if (next && next.trim()) {
         this._pushHistory();
         this.model.key = next.trim();
@@ -950,11 +951,7 @@ export class MelodyEditor {
       this._closePopovers();
       const abc = this.getAbc();
       const blob = new Blob([abc], { type: "text/plain;charset=utf-8" });
-      const a = document.createElement("a");
-      a.href = URL.createObjectURL(blob);
-      a.download = `${(this.model.title || "melody").replace(/[\\/:*?"<>|]/g, "_")}.abc`;
-      a.click();
-      setTimeout(() => URL.revokeObjectURL(a.href), 1000);
+      triggerDownload(blob, `${(this.model.title || "melody").replace(/[\\/:*?"<>|]/g, "_")}.abc`);
     };
     this.el("chk-backing").onchange = (e) => { this.chordBacking = e.target.checked; };
     this.el("chk-show-other").onchange = (e) => {
@@ -1632,7 +1629,7 @@ export class MelodyEditor {
   _bindRulerEvents() {
     const c = this.rulerCanvas;
 
-    c.addEventListener("pointerdown", (e) => {
+    c.addEventListener("pointerdown", async (e) => {
       if (e.button !== 0) return;
       const rect = c.getBoundingClientRect();
       const x = e.clientX - rect.left;
@@ -1657,7 +1654,7 @@ export class MelodyEditor {
           return x >= x1 && x <= x2;
         });
         if (hit) {
-          const next = window.prompt("编辑和弦名称（留空则删除，如 Ab, Fm7, Db, Ebsus4, Eb/G）：", hit.name);
+          const next = await showDialog({ title: "编辑和弦", message: "编辑和弦名称（留空则删除，如 Ab, Fm7, Db, Ebsus4, Eb/G）：", inputDefault: hit.name });
           if (next === null) return;
           this._pushHistory();
           if (!next.trim()) this.model.chords = this.model.chords.filter((ch) => ch.id !== hit.id);
@@ -1672,7 +1669,7 @@ export class MelodyEditor {
       const bar = Math.floor(tick / meterInfo.barTicks);
       const hitSec = this.model.sections.find((s) => s.bar === bar);
       if (hitSec) {
-        const next = window.prompt("重命名段落（留空则删除，如 Intro, Verse, Pre-Chorus, Chorus, Bridge, Outro）：", hitSec.name);
+        const next = await showDialog({ title: "重命名段落", message: "重命名段落（留空则删除，如 Intro, Verse, Pre-Chorus, Chorus, Bridge, Outro）：", inputDefault: hitSec.name });
         if (next === null) return;
         this._pushHistory();
         if (!next.trim()) this.model.sections = this.model.sections.filter((s) => s.id !== hitSec.id);
@@ -1682,7 +1679,7 @@ export class MelodyEditor {
       }
     });
 
-    c.addEventListener("dblclick", (e) => {
+    c.addEventListener("dblclick", async (e) => {
       const rect = c.getBoundingClientRect();
       const x = e.clientX - rect.left;
       const y = e.clientY - rect.top;
@@ -1691,7 +1688,7 @@ export class MelodyEditor {
 
       if (y >= 22 && y < 52) {
         const snapTick = Math.round(tick / meterInfo.beatTicks) * meterInfo.beatTicks;
-        const name = window.prompt("添加和弦（如 C, Am7, Fmaj7, G7, Ab, Fm7）：", "C");
+        const name = await showDialog({ title: "添加和弦", message: "添加和弦（如 C, Am7, Fmaj7, G7, Ab, Fm7）：", inputDefault: "C" });
         if (name && name.trim()) {
           this._pushHistory();
           this.model.chords.push({ id: this._nextId(), tick: snapTick, name: name.trim() });
@@ -1701,7 +1698,7 @@ export class MelodyEditor {
         }
       } else if (y < 22) {
         const bar = Math.max(0, Math.floor(tick / meterInfo.barTicks));
-        const name = window.prompt(`在第 ${bar + 1} 小节插入段落（如 Intro, Verse, Chorus, Bridge, Outro）：`, "Chorus");
+        const name = await showDialog({ title: "插入段落", message: `在第 ${bar + 1} 小节插入段落（如 Intro, Verse, Chorus, Bridge, Outro）：`, inputDefault: "Chorus" });
         if (name && name.trim()) {
           this._pushHistory();
           this.model.sections = this.model.sections.filter((s) => s.bar !== bar);

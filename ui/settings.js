@@ -1,0 +1,954 @@
+import { $, activeModel, state, isWholeSongModel, WHOLE_SONG_MODELS, supportsStreaming, supportsReference, api, MODEL_LABELS, showError, toast, openModal, audio, showDialog } from "/core.js";
+import { clearReference, setMode } from "/composer.js";
+import { loadLlmConfig } from "/llm.js";
+
+export function syncYue2CoverState() {
+  const group = $("yue2-plan");
+  const direct = $("yue2-direct");
+  if (!group || !direct) return;
+  const cover = activeModel() === "yue2" && state.mode !== "inspire" && Boolean(state.reference);
+  const checked = document.querySelector('input[name="yue2_cot"]:checked');
+  if (cover && !direct.disabled) {
+    group.dataset.original = checked?.value || "full";
+    if (checked?.value === "off") {
+      const mel = document.querySelector('input[name="yue2_cot"][value="melody"]');
+      if (mel) mel.checked = true;
+    }
+  } else if (!cover && direct.disabled && group.dataset.original) {
+    const prev = document.querySelector(`input[name="yue2_cot"][value="${group.dataset.original}"]`);
+    if (prev) prev.checked = true;
+  }
+  direct.disabled = cover;
+}
+
+export function syncRetakeVisibility() {
+  const recordedModel = state.activeDetail?.options?.model;
+  const planOnly = state.activeDetail?.options?.music === false;
+  const hide = isWholeSongModel() || WHOLE_SONG_MODELS.has(recordedModel) || planOnly;
+  if ($("btn-score-retake")) $("btn-score-retake").hidden = hide;
+  import("/retake-studio.js").then((m) => m.syncRetakeAiCompatibility?.()).catch(() => {});
+}
+
+function syncModelFormUI(info) {
+  const model = activeModel(info);
+  const whole = isWholeSongModel(model);
+  const isYue2 = model === "yue2";
+  const isStep10 = model === "ace-step-1.0";
+  const canStream = supportsStreaming(info);
+  const canRef = supportsReference(model);
+
+  if (whole) {
+    const audioRadio = document.querySelector('input[name="output_mode"][value="audio"]');
+    if (audioRadio) audioRadio.checked = true;
+    if ($("streaming").dataset.model !== model) $("streaming").checked = false;
+  } else if ($("streaming").dataset.model) {
+    $("streaming").checked = true;
+  }
+  $("streaming").dataset.model = whole ? model : "";
+
+  if ($("yue2-plan")) $("yue2-plan").hidden = !isYue2;
+  if ($("output-choice-group")) $("output-choice-group").hidden = whole;
+  if ($("streaming-choice")) $("streaming-choice").hidden = !canStream;
+  if ($("output-mode-row")) $("output-mode-row").hidden = !canStream && !isYue2 && whole;
+
+  const coverTab = document.querySelector('.seg-tab[data-mode="cover"]');
+  if (coverTab) coverTab.hidden = !canRef;
+  if ($("quick-cover")) $("quick-cover").hidden = !canRef;
+  if (!canRef && state.mode === "cover") {
+    clearReference();
+    setMode("create");
+  }
+
+  if ($("plan-flash-fields")) $("plan-flash-fields").hidden = whole;
+  if ($("plan-title")) $("plan-title").textContent = whole ? "时长与语言" : "音乐规划 (Plan)";
+  const hideTheory = isYue2 || isStep10 || model === "audiocpp";
+  if ($("plan-subtitle")) {
+    $("plan-subtitle").textContent = !whole ? "语言 · 时长 · BPM · 调性 · 拍号" : (hideTheory ? "语言 · 时长" : "语言 · 时长 · BPM · 调性 · 拍号");
+  }
+  for (const [fieldId, inputId] of [["field-bpm", "bpm"], ["field-keyscale", "keyscale"], ["field-timesignature", "timesignature"]]) {
+    if ($(fieldId)) $(fieldId).hidden = hideTheory;
+    if ($(inputId)) $(inputId).disabled = hideTheory;
+  }
+
+  for (const input of [$("duration"), $("max_duration")]) {
+    if (!input) continue;
+    input.min = isYue2 ? "1" : (whole ? "10" : "0.08");
+    input.max = isStep10 ? "240" : (isYue2 ? "360" : "600");
+    input.step = whole ? "1" : "0.01";
+  }
+  if ($("duration")) {
+    if (whole) $("duration").min = "-1";
+    $("duration").placeholder = whole ? "-1 · 自动" : "自动";
+  }
+
+  document.querySelectorAll(".flash-only-field").forEach((el) => { el.hidden = whole; });
+  if ($("sampling-table")) $("sampling-table").hidden = whole;
+  if ($("sampling-title")) $("sampling-title").textContent = whole ? "随机种子 (Seed)" : "采样与推理参数";
+  if ($("sampling-subtitle")) $("sampling-subtitle").textContent = whole ? "固定种子复现结果" : "Seed · 并发 · Sampler · 15 项采样超参";
+
+  syncYue2CoverState();
+  syncRetakeVisibility();
+}
+
+// --- Service & Cover Health ---
+export async function refreshStatus() {
+  let serviceState = "err";
+  let serviceLabel = "服务未连接";
+  try {
+    const info = await api("/api/info");
+    state.modelInfo = info;
+    const modelName = MODEL_LABELS[info.model || "flash"] || info.model || "ACE Music V1 Flash";
+    const prec = (!info.model || info.model === "flash") && info.flash_precision ? ` (${info.flash_precision})` : "";
+    const isReady = info.readiness === "ready";
+    serviceState = isReady ? "ok" : "warn";
+    serviceLabel = isReady ? "引擎就绪" : (info.readiness === "idle" ? "模型待唤醒" : (info.readiness || "启动中"));
+    $("dot-service").className = `dot ${serviceState}`;
+    $("txt-service").textContent = isReady ? "就绪" : (info.readiness || "启动中");
+    $("txt-device").textContent = `${modelName}${prec} · ${info.audio_device || ""}`.trim();
+    if ($("txt-rail-model")) $("txt-rail-model").textContent = `${modelName}${prec}`.trim();
+    if ($("btn-rail-model")) $("btn-rail-model").title = `当前模型：${`${modelName}${prec}`.trim()}（点击查看或切换）`;
+    syncLoraBadge(info.lora);
+    syncModelFormUI(info);
+  } catch {
+    $("dot-service").className = "dot err";
+    $("txt-service").textContent = "未连接";
+    syncLoraBadge(null);
+  }
+  let coverReady = false;
+  try {
+    const cov = await api("/api/cover");
+    coverReady = !!cov.ready;
+    $("dot-cover").className = `dot ${coverReady ? "ok" : "warn"}`;
+    $("txt-cover").textContent = coverReady ? `就绪 (${cov.device})` : "未就绪";
+    $("txt-cover").title = coverReady ? "" : (cov.error || "未安装或未就绪");
+  } catch {
+    $("dot-cover").className = "dot err";
+    $("txt-cover").textContent = "不可用";
+  }
+  const overallState = serviceState !== "ok" ? serviceState : (coverReady ? "ok" : "warn");
+  const overallText = serviceState !== "ok" ? serviceLabel : (coverReady ? "引擎就绪" : "扒谱未就绪");
+  $("dot-overall").className = `dot ${overallState}`;
+  $("txt-overall").textContent = overallText;
+  $("btn-status-pill").title = `引擎状态：${overallText}（点击查看详情）`;
+}
+
+function setStatusPopoverOpen(open) {
+  const pop = $("status-popover");
+  const btn = $("btn-status-pill");
+  if (open) {
+    const r = btn.getBoundingClientRect();
+    pop.style.left = `${Math.max(12, r.left)}px`;
+    pop.style.bottom = `${window.innerHeight - r.top + 8}px`;
+  }
+  pop.classList.toggle("open", open);
+  btn.setAttribute("aria-expanded", String(open));
+}
+$("btn-status-pill").onclick = (e) => {
+  e.stopPropagation();
+  setStatusPopoverOpen(!$("status-popover").classList.contains("open"));
+};
+document.addEventListener("click", (e) => {
+  const pop = $("status-popover");
+  if (pop.classList.contains("open") && !pop.contains(e.target) && !$("btn-status-pill").contains(e.target)) {
+    setStatusPopoverOpen(false);
+  }
+  const mPop = $("model-popover");
+  if (mPop?.classList.contains("open") && !mPop.contains(e.target) && !$("btn-rail-model").contains(e.target)) {
+    setModelPopoverOpen(false);
+  }
+});
+document.addEventListener("keydown", (e) => {
+  if (e.key === "Escape") {
+    if ($("status-popover").classList.contains("open")) setStatusPopoverOpen(false);
+    if ($("model-popover")?.classList.contains("open")) setModelPopoverOpen(false);
+  }
+});
+
+const MODEL_CATALOG = [
+  { id: "flash", label: "ACE Music V1 Flash", desc: "综合首选，支持流式生成与局部重绘，风格均衡、指令遵循强。" },
+  { id: "yue2", label: "YuE2", desc: "中文流行与人声表现首选，支持旋律规划与整曲生成。" },
+  { id: "ace-step-1.5", label: "ACE-Step 1.5", desc: "开源整曲生成模型，支持 2B / 4B (XL) 与 Turbo 加速。" },
+  { id: "ace-step-1.0", label: "ACE-Step 1.0", desc: "开源经典整曲模型，轻量稳定。" },
+];
+let _installedModelsCache = null;
+
+function isModelInstalled(id, installed) {
+  if (!installed) return null;
+  if (id === "ace-step-1.5") return Array.isArray(installed.step15) && installed.step15.length > 0;
+  if (id === "ace-step-1.0") return Boolean(installed.step10);
+  return Boolean(installed[id]);
+}
+
+function renderModelPopover(installed) {
+  const list = $("model-pop-list");
+  if (!list) return;
+  const cur = activeModel();
+  list.innerHTML = "";
+  for (const item of MODEL_CATALOG) {
+    const isActive = item.id === cur;
+    const ok = isModelInstalled(item.id, installed);
+    const btn = document.createElement("button");
+    btn.type = "button";
+    btn.className = `model-pop-item${isActive ? " active" : ""}`;
+    btn.innerHTML = `
+      <div class="model-pop-head">
+        <span class="model-pop-title-wrap">
+          <span class="model-pop-title">${item.label}</span>
+          ${isActive ? '<span class="model-pop-check" aria-label="当前使用"><svg width="10" height="10" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="3.2" stroke-linecap="round" stroke-linejoin="round"><polyline points="20 6 9 17 4 12"/></svg></span>' : ""}
+        </span>
+        ${ok !== null ? `<span class="model-pop-tag${ok ? " ok" : ""}">${ok ? "已安装" : "未安装"}</span>` : ""}
+      </div>
+      <div class="model-pop-desc">${item.desc}</div>
+    `;
+    btn.onclick = () => switchModelFromRail(item, ok);
+    list.appendChild(btn);
+  }
+}
+
+async function switchModelFromRail(item, installed) {
+  setModelPopoverOpen(false);
+  if (item.id === activeModel()) return;
+  try {
+    const launch = launchPlanCache || await api("/api/launch").catch(() => null);
+    if (launch?.model_source === "cli") {
+      showError("当前以命令行参数固定了模型，需修改启动参数后切换。");
+      return;
+    }
+    const warn = installed === false ? `\n注意：${item.label} 当前显示未安装，切换可能导致启动失败。` : "";
+    const ok = await showDialog({
+      title: `切换到 ${item.label}`,
+      message: `切换模型需要保存配置并重启本地推理服务，确定继续吗？${warn}`,
+    });
+    if (!ok) return;
+    const nextLaunch = { mode: "auto", ...(launch?.saved || {}), model: item.id };
+    if (item.id === "ace-step-1.5") {
+      nextLaunch.step_lm = nextLaunch.step_lm || "4B";
+      nextLaunch.step_vae = nextLaunch.step_vae || "official";
+      nextLaunch.step_dit = nextLaunch.step_dit || "xl-sft";
+    }
+    await api("/api/settings", { launch: nextLaunch });
+    toast(`正在切换到 ${item.label}，服务重启中...`);
+    waitForServiceRestart();
+  } catch (err) {
+    showError(err.message);
+  }
+}
+
+function setModelPopoverOpen(open) {
+  const pop = $("model-popover");
+  const btn = $("btn-rail-model");
+  if (!pop || !btn) return;
+  if (open) {
+    const r = btn.getBoundingClientRect();
+    const collapsed = $("left-rail")?.classList.contains("collapsed");
+    pop.style.left = `${Math.max(12, collapsed ? r.right + 10 : r.left)}px`;
+    pop.style.top = `${Math.max(12, collapsed ? r.top : r.bottom + 8)}px`;
+    renderModelPopover(_installedModelsCache);
+    Promise.all([
+      api("/api/models/installed").catch(() => null),
+      api("/api/launch").catch(() => null),
+    ]).then(([installed, launch]) => {
+      if (installed) _installedModelsCache = installed;
+      if (launch) launchPlanCache = launch;
+      if (pop.classList.contains("open")) renderModelPopover(_installedModelsCache);
+    });
+  }
+  pop.classList.toggle("open", open);
+  btn.setAttribute("aria-expanded", String(open));
+}
+
+if ($("btn-rail-model")) {
+  $("btn-rail-model").onclick = (e) => {
+    e.stopPropagation();
+    setStatusPopoverOpen(false);
+    setModelPopoverOpen(!$("model-popover").classList.contains("open"));
+  };
+}
+
+$("btn-wake-model").onclick = async () => {
+  try {
+    await api("/api/model/wake", {});
+    refreshStatus();
+  } catch (err) { showError(err.message); }
+};
+$("btn-runtime-wake").onclick = () => $("btn-wake-model").click();
+
+let _lastLaunchWarning = "";
+export function reportLaunchIssues(launch) {
+  if (!launch) return;
+  const parts = [];
+  if (launch.lora_error) parts.push(`LoRA 加载失败：${launch.lora_error}`);
+  if (launch.model_restored) {
+    const logNote = launch.log ? `（日志：${launch.log}）` : "";
+    parts.push(`模型切换失败，已自动恢复原模型${logNote}`);
+  }
+  const msg = parts.join("；");
+  if (msg && msg !== _lastLaunchWarning) {
+    _lastLaunchWarning = msg;
+    showError(msg);
+  }
+}
+
+function syncLoraBadge(lora) {
+  const dot = $("dot-lora-active");
+  const btn = $("btn-lora-open");
+  if (dot) dot.hidden = !lora;
+  if (btn) {
+    btn.title = lora
+      ? `LoRA 已挂载：${lora.name} (缩放 ${lora.scale ?? 1})`
+      : "LoRA 挂载";
+  }
+  const loadedName = (lora?.name || "").toLowerCase();
+  document.querySelectorAll("#style-chips .mini-tag[data-trigger]").forEach((c) => {
+    c.hidden = !loadedName.includes(c.dataset.trigger.toLowerCase());
+  });
+}
+
+function formatBytes(bytes) {
+  if (!bytes) return "";
+  if (bytes >= 1024 * 1024 * 1024) return `${(bytes / (1024 * 1024 * 1024)).toFixed(2)} GB`;
+  if (bytes >= 1024 * 1024) return `${(bytes / (1024 * 1024)).toFixed(1)} MB`;
+  if (bytes >= 1024) return `${(bytes / 1024).toFixed(0)} KB`;
+  return `${bytes} B`;
+}
+
+function setLoraScaleValue(val) {
+  const num = Math.min(2, Math.max(0.05, Number(val) || 1));
+  const rounded = Math.round(num * 20) / 20;
+  $("lora-scale").value = String(rounded);
+  $("lora-scale-num").value = String(rounded);
+  for (const b of document.querySelectorAll("[data-lora-preset]")) {
+    b.classList.toggle("active", Math.abs(Number(b.dataset.loraPreset) - rounded) < 0.001);
+  }
+}
+
+function renderLoraActiveCard(info, launch) {
+  const active = info?.lora || null;
+  const saved = launch?.saved || {};
+  const dot = $("lora-active-dot");
+  const title = $("lora-active-title");
+  const sub = $("lora-active-sub");
+  if (launch?.lora_error) {
+    dot.className = "dot err";
+    title.textContent = "LoRA 加载失败";
+    sub.textContent = launch.lora_error;
+    return;
+  }
+  if (active) {
+    dot.className = "dot ok";
+    title.textContent = `当前生效：${active.name}`;
+    const sha = active.sha256 ? ` · SHA256 ${String(active.sha256).slice(0, 8)}` : "";
+    sub.textContent = `缩放 ${active.scale ?? 1}${sha}`;
+  } else if (saved.lora) {
+    dot.className = "dot warn";
+    title.textContent = "已保存 LoRA 配置（待重启生效）";
+    sub.textContent = `${saved.lora}（缩放 ${saved.lora_scale ?? 1}）`;
+  } else {
+    dot.className = "dot";
+    title.textContent = "当前未挂载 LoRA";
+    sub.textContent = "正在使用原版基础模型生成";
+  }
+}
+
+function renderLoraLibrary(lib) {
+  const list = $("lora-list");
+  if (!list) return;
+  if (lib?.dir && $("lora-dir-hint")) {
+    $("lora-dir-hint").textContent = lib.dir;
+    $("lora-dir-hint").title = lib.dir;
+  }
+  const items = lib?.items || [];
+  const curPath = ($("lora-path").value || "").trim().toLowerCase();
+  list.innerHTML = "";
+  if (!items.length) {
+    const empty = document.createElement("div");
+    empty.className = "lora-empty muted";
+    empty.textContent = "未在本地 LoRA 目录发现权重。可点击右上角「导入文件」，或直接将 .safetensors 放入该目录后点「刷新」。";
+    list.appendChild(empty);
+    return;
+  }
+  for (const item of items) {
+    const row = document.createElement("button");
+    row.type = "button";
+    const isSelected = curPath && (curPath === item.path.toLowerCase() || curPath.endsWith(`/${item.filename.toLowerCase()}`) || curPath.endsWith(`\\${item.filename.toLowerCase()}`));
+    row.className = `lora-item${isSelected ? " selected" : ""}`;
+
+    const main = document.createElement("div");
+    main.className = "lora-item-main";
+    const name = document.createElement("div");
+    name.className = "lora-item-name";
+    name.textContent = item.name;
+    const metaParts = [];
+    if (item.size_bytes) metaParts.push(formatBytes(item.size_bytes));
+    if (item.rank) metaParts.push(`Rank ${item.rank}`);
+    if (item.alpha) metaParts.push(`Alpha ${item.alpha}`);
+    if (item.base_model) metaParts.push(item.base_model.split("/").pop());
+    const meta = document.createElement("div");
+    meta.className = "lora-item-meta muted";
+    meta.textContent = metaParts.join(" · ") || item.path;
+    main.append(name, meta);
+
+    const badge = document.createElement("span");
+    badge.className = "lora-item-tag";
+    badge.textContent = isSelected ? "已选" : (item.kind === "dir" ? "目录" : "权重");
+
+    row.append(main, badge);
+    row.onclick = () => {
+      $("lora-path").value = item.path;
+      renderLoraLibrary(lib);
+    };
+    list.appendChild(row);
+  }
+}
+
+let _loraLibCache = null;
+async function loadLoraModalData() {
+  const [launch, info, lib] = await Promise.all([
+    api("/api/launch"),
+    api("/api/info").catch(() => null),
+    api("/api/studio/loras").catch(() => null),
+  ]);
+  reportLaunchIssues(launch);
+  if (info) {
+    state.modelInfo = info;
+    syncLoraBadge(info.lora);
+  }
+  const saved = launch.saved || {};
+  if (!$("lora-path").value.trim() || saved.lora) {
+    $("lora-path").value = saved.lora || $("lora-path").value || "";
+  }
+  setLoraScaleValue(saved.lora_scale ?? info?.lora?.scale ?? 1);
+  renderLoraActiveCard(info, launch);
+  _loraLibCache = lib;
+  renderLoraLibrary(lib);
+  if (launch.model_source === "cli") {
+    $("lora-status").textContent = "当前以命令行 --models 启动，修改 LoRA 需重启服务生效。";
+  }
+}
+
+$("btn-lora-open").onclick = async () => {
+  openModal("modal-lora");
+  $("lora-status").textContent = "";
+  $("lora-path").value = "";
+  try {
+    await loadLoraModalData();
+  } catch (err) { $("lora-status").textContent = err.message; }
+};
+$("btn-lora-refresh").onclick = async () => {
+  $("lora-status").textContent = "正在扫描本地 LoRA 目录…";
+  try {
+    _loraLibCache = await api("/api/studio/loras");
+    renderLoraLibrary(_loraLibCache);
+    $("lora-status").textContent = `已刷新，共发现 ${_loraLibCache.items?.length || 0} 个可用项`;
+  } catch (err) { $("lora-status").textContent = err.message; }
+};
+$("btn-lora-import").onclick = () => $("lora-file-input")?.click();
+$("lora-file-input").onchange = async (e) => {
+  const file = e.target.files?.[0];
+  e.target.value = "";
+  if (!file) return;
+  const btn = $("btn-lora-import");
+  btn.disabled = true;
+  $("lora-status").textContent = `正在导入 ${file.name} (${formatBytes(file.size)})…`;
+  try {
+    const res = await fetch("/api/studio/loras/import", {
+      method: "POST",
+      headers: { "X-Filename": encodeURIComponent(file.name) },
+      body: file,
+    });
+    const data = await res.json();
+    if (!res.ok) throw new Error(data.error || `HTTP ${res.status}`);
+    $("lora-path").value = data.path;
+    _loraLibCache = await api("/api/studio/loras").catch(() => _loraLibCache);
+    renderLoraLibrary(_loraLibCache);
+    $("lora-status").textContent = `已导入到 ${data.path}，点击「加载应用」即可挂载`;
+  } catch (err) {
+    $("lora-status").textContent = err.message;
+  } finally {
+    btn.disabled = false;
+  }
+};
+$("btn-lora-clear-path").onclick = () => {
+  $("lora-path").value = "";
+  renderLoraLibrary(_loraLibCache);
+};
+$("lora-path").oninput = () => renderLoraLibrary(_loraLibCache);
+$("lora-scale").oninput = () => setLoraScaleValue($("lora-scale").value);
+$("lora-scale-num").onchange = () => setLoraScaleValue($("lora-scale-num").value);
+for (const b of document.querySelectorAll("[data-lora-preset]")) {
+  b.onclick = () => setLoraScaleValue(b.dataset.loraPreset);
+}
+$("btn-lora-insert-trigger").onclick = () => {
+  const cap = $("caption");
+  if (!cap) return;
+  const val = cap.value.trimStart();
+  if (!val.toLowerCase().startsWith("hoppouai,")) {
+    cap.value = val ? `hoppouai, ${val}` : "hoppouai, ";
+    cap.dispatchEvent(new Event("input", { bubbles: true }));
+  }
+  $("lora-status").textContent = "已在风格提示词开头加入触发词 hoppouai, ";
+};
+
+let _logFile = "studio.log";
+let _logLevel = "all";
+let _logEntries = [];
+
+function formatLogSize(bytes) {
+  if (!bytes) return "0 B";
+  if (bytes < 1024) return `${bytes} B`;
+  if (bytes < 1024 * 1024) return `${(bytes / 1024).toFixed(1)} KB`;
+  return `${(bytes / (1024 * 1024)).toFixed(1)} MB`;
+}
+
+function renderLogSources(sources) {
+  const wrap = $("logs-sources");
+  wrap.innerHTML = "";
+  for (const src of sources || []) {
+    const btn = document.createElement("button");
+    btn.type = "button";
+    btn.className = `log-src-btn${src.file === _logFile ? " active" : ""}${src.exists ? "" : " empty"}`;
+    const meta = src.exists ? formatLogSize(src.size) : "未生成";
+    btn.innerHTML = `<span>${src.label}</span><span class="log-src-meta">${meta}</span>`;
+    btn.onclick = () => {
+      _logFile = src.file;
+      loadStudioLogs();
+    };
+    wrap.appendChild(btn);
+  }
+}
+
+function renderLogEntries() {
+  const list = $("logs-list");
+  const filtered = _logLevel === "all"
+    ? _logEntries
+    : _logEntries.filter((e) => e.level === _logLevel);
+
+  const errCount = _logEntries.filter((e) => e.level === "error").length;
+  const warnCount = _logEntries.filter((e) => e.level === "warn").length;
+  $("logs-summary").textContent = `共 ${_logEntries.length} 条 · 错误 ${errCount} · 警告 ${warnCount}`;
+
+  list.innerHTML = "";
+  if (!filtered.length) {
+    list.innerHTML = `<div class="log-empty">${_logEntries.length ? "当前筛选条件下无记录" : "暂无日志内容"}</div>`;
+    return;
+  }
+
+  const labelMap = { error: "ERROR", warn: "WARN", info: "INFO" };
+  for (const item of filtered) {
+    const row = document.createElement("div");
+    row.className = `log-row is-${item.level}`;
+
+    const head = document.createElement("div");
+    head.className = "log-row-head";
+    const badge = document.createElement("span");
+    badge.className = `log-badge ${item.level}`;
+    badge.textContent = labelMap[item.level] || "INFO";
+    head.appendChild(badge);
+
+    if (item.time) {
+      const ts = document.createElement("span");
+      ts.className = "log-time";
+      ts.textContent = item.time;
+      head.appendChild(ts);
+    }
+
+    const msg = document.createElement("span");
+    msg.className = "log-msg";
+    msg.textContent = item.message;
+    head.appendChild(msg);
+    row.appendChild(head);
+
+    if (item.detail) {
+      const det = document.createElement("details");
+      det.className = "log-detail";
+      const sum = document.createElement("summary");
+      sum.textContent = "查看堆栈 / 详情";
+      const pre = document.createElement("pre");
+      pre.textContent = item.detail;
+      det.appendChild(sum);
+      det.appendChild(pre);
+      row.appendChild(det);
+    }
+    list.appendChild(row);
+  }
+  list.scrollTop = list.scrollHeight;
+}
+
+async function loadStudioLogs() {
+  const list = $("logs-list");
+  list.innerHTML = '<div class="log-empty">加载中...</div>';
+  try {
+    const res = await api(`/api/studio/logs?file=${encodeURIComponent(_logFile)}&lines=200`);
+    renderLogSources(res.sources);
+    _logEntries = res.entries || [];
+    if (!res.exists) {
+      $("logs-summary").textContent = `尚未生成 ${res.file}`;
+      list.innerHTML = `<div class="log-empty">尚未生成 ${res.file}</div>`;
+      return;
+    }
+    renderLogEntries();
+  } catch (err) {
+    $("logs-summary").textContent = "";
+    list.innerHTML = `<div class="log-empty">读取失败：${err.message}</div>`;
+  }
+}
+
+$("btn-logs-open").onclick = () => {
+  openModal("modal-logs");
+  loadStudioLogs();
+};
+$("logs-filters").onclick = (e) => {
+  const btn = e.target.closest(".log-filter-btn");
+  if (!btn) return;
+  _logLevel = btn.dataset.level || "all";
+  for (const b of $("logs-filters").querySelectorAll(".log-filter-btn")) {
+    b.classList.toggle("active", b === btn);
+  }
+  renderLogEntries();
+};
+$("btn-logs-refresh").onclick = loadStudioLogs;
+$("btn-logs-copy").onclick = async () => {
+  try {
+    const filtered = _logLevel === "all"
+      ? _logEntries
+      : _logEntries.filter((e) => e.level === _logLevel);
+    const text = filtered
+      .map((e) => `${e.time ? e.time + " " : ""}[${e.level.toUpperCase()}] ${e.message}${e.detail ? "\n" + e.detail : ""}`)
+      .join("\n");
+    await navigator.clipboard.writeText(text);
+    const btn = $("btn-logs-copy");
+    btn.textContent = "已复制";
+    setTimeout(() => { btn.textContent = "复制"; }, 1200);
+  } catch (err) {
+    showError(`复制失败：${err.message}`);
+  }
+};
+
+async function applyLora(unload) {
+  const applyBtn = $("btn-lora-apply");
+  const removeBtn = $("btn-lora-remove");
+  const pathVal = $("lora-path").value.trim();
+  const scaleVal = Number($("lora-scale").value);
+  if (!unload && !pathVal) {
+    $("lora-status").textContent = "请先选择或输入 LoRA 路径";
+    return;
+  }
+  if (!unload && !(scaleVal > 0 && scaleVal <= 2)) {
+    $("lora-status").textContent = "权重缩放需在 0.05 ~ 2.0 之间";
+    return;
+  }
+  applyBtn.disabled = true;
+  removeBtn.disabled = true;
+  try {
+    const [launch, settings] = await Promise.all([api("/api/launch"), api("/api/settings")]);
+    const next = { mode: "auto", ...(launch.saved || {}), lora: unload ? null : pathVal };
+    if (unload) delete next.lora_scale;
+    else next.lora_scale = scaleVal;
+    await api("/api/settings", { models: settings.models, audio: settings.audio, launch: next });
+    if (unload) {
+      if (state.modelInfo) state.modelInfo.lora = null;
+      syncLoraBadge(null);
+    }
+    $("lora-status").textContent = unload ? "已卸载 LoRA，正在重启推理服务…" : "已保存并应用 LoRA，正在重启推理服务…";
+    setTimeout(() => {
+      refreshStatus().catch(() => {});
+      if ($("modal-lora")?.classList.contains("open")) {
+        loadLoraModalData().catch(() => {});
+      }
+    }, 2500);
+  } catch (err) {
+    $("lora-status").textContent = err.message;
+  } finally {
+    applyBtn.disabled = false;
+    removeBtn.disabled = false;
+  }
+}
+$("btn-lora-apply").onclick = () => applyLora(false);
+$("btn-lora-remove").onclick = () => applyLora(true);
+
+const LAUNCH_SWITCH_LABELS = {
+  low_vram: "低显存模式",
+  split_vocab: "词表拆分",
+  decoder_half: "半精度解码器",
+};
+let launchPlanCache = null;
+
+function pickPrimaryGpu(gpus = []) {
+  return gpus.find((g) => ["nvidia", "apple", "amd", "musa"].includes(g.vendor)) || gpus[0] || null;
+}
+function selectedSettingsModel() {
+  return document.querySelector('input[name="cfg-model"]:checked')?.value || "flash";
+}
+function selectedLaunchMode() {
+  return document.querySelector('input[name="cfg-launch-mode"]:checked')?.value || "auto";
+}
+function fillManualFields(choices) {
+  $("cfg-precision").value = choices.precision ?? "";
+  $("cfg-staged").value = String(Boolean(choices.staged));
+  $("cfg-low-vram").checked = Boolean(choices.low_vram);
+  $("cfg-split-vocab").checked = Boolean(choices.split_vocab);
+  $("cfg-decoder-half").checked = Boolean(choices.decoder_half);
+  $("cfg-audio-vram").value = choices.audio_vram_gib ?? "";
+  $("cfg-gpu-util").value = choices.gpu_memory_utilization ?? "";
+  $("cfg-kv-mib").value = choices.kv_cache_memory_bytes ? String(choices.kv_cache_memory_bytes / (1024 * 1024)) : "";
+  $("cfg-audio-vram").disabled = !$("cfg-low-vram").checked;
+}
+function syncLaunchModeUI() {
+  const isManual = selectedLaunchMode() === "manual";
+  if (!isManual && launchPlanCache?.recommended) {
+    fillManualFields({
+      ...launchPlanCache.recommended,
+      precision: "",
+      gpu_memory_utilization: null,
+      kv_cache_memory_bytes: null,
+    });
+  }
+  $("cfg-manual-fieldset").disabled = !isManual;
+  if (isManual) $("cfg-audio-vram").disabled = !$("cfg-low-vram").checked;
+}
+function syncModelSectionUI() {
+  const model = selectedSettingsModel();
+  $("cfg-step15-box").hidden = model !== "ace-step-1.5";
+  $("cfg-flash-box").hidden = model !== "flash";
+}
+
+function renderRuntimeSummary(info, launch) {
+  const gpu = pickPrimaryGpu(launch?.hardware?.gpus);
+  const appliedPrec = (launch?.applied?.precision || info?.flash_precision || "").toUpperCase();
+  const modelName = MODEL_LABELS[info?.model || launch?.model || "flash"] || info?.model || "ACE Music V1 Flash";
+  $("runtime-summary").textContent = [gpu?.name, appliedPrec || modelName].filter(Boolean).join(" · ") || "—";
+  $("runtime-info").textContent = [
+    `状态: ${info?.readiness || "—"}`,
+    `模型: ${modelName}${info?.flash_precision ? ` (${info.flash_precision})` : ""}`,
+    info?.loop_depth ? `循环: ×${info.loop_depth}` : null,
+    `设备: ${info?.audio_device || "—"}`,
+    info?.lora?.name ? `LoRA: ${info.lora.name} × ${info.lora.scale}` : null,
+  ].filter(Boolean).join(" · ");
+}
+
+async function refreshRuntimeInfo() {
+  try {
+    const info = await api("/api/info");
+    renderRuntimeSummary(info, launchPlanCache);
+  } catch (err) {
+    $("runtime-info").textContent = err.message;
+  }
+}
+$("btn-runtime-refresh").onclick = refreshRuntimeInfo;
+
+function renderInstalledBadges(installed) {
+  const map = {
+    flash: Boolean(installed?.flash),
+    yue2: Boolean(installed?.yue2),
+    "ace-step-1.5": Array.isArray(installed?.step15) && installed.step15.length > 0,
+    "ace-step-1.0": Boolean(installed?.step10),
+  };
+  for (const el of document.querySelectorAll("[data-installed-badge]")) {
+    const ok = map[el.dataset.installedBadge];
+    el.textContent = ok ? "已安装" : "未安装";
+    el.classList.toggle("ok", ok);
+  }
+}
+
+function buildLaunchPayload() {
+  if (!launchPlanCache) return undefined;
+  const depthEl = $("cfg-loop-depth");
+  const loop_depth = depthEl.disabled ? launchPlanCache.saved?.loop_depth : Number(depthEl.value);
+  const shared = { ...(loop_depth ? { loop_depth } : {}) };
+  const modelLocked = launchPlanCache.model_source === "cli";
+  const model = selectedSettingsModel();
+
+  if (!modelLocked && model) {
+    shared.model = model;
+    if (model === "yue2" || model === "ace-step-1.0") {
+      return { mode: "auto", ...(launchPlanCache.saved || {}), ...shared };
+    }
+    if (model === "ace-step-1.5") {
+      const size = $("cfg-step-size").value;
+      const variant = $("cfg-step-variant").value;
+      return {
+        mode: "auto",
+        ...(launchPlanCache.saved || {}),
+        ...shared,
+        step_lm: $("cfg-step-lm").value,
+        step_vae: $("cfg-step-vae").value,
+        step_dit: (size === "4B" ? "xl-" : "") + variant,
+      };
+    }
+  }
+
+  if (!launchPlanCache.recommended) {
+    return { ...(launchPlanCache.saved || {}), mode: launchPlanCache.mode || "auto", ...shared };
+  }
+  const chosen = selectedLaunchMode();
+  if (chosen !== "manual") return { mode: chosen, ...shared };
+
+  const manual = { mode: "manual", ...shared, staged: $("cfg-staged").value === "true" };
+  for (const key of ["with_drafter", "compile_audio"]) {
+    if (typeof launchPlanCache.saved?.[key] === "boolean") manual[key] = launchPlanCache.saved[key];
+  }
+  if (launchPlanCache.recommended.runtime === "mlx") return manual;
+
+  const precision = $("cfg-precision").value;
+  const budget = Number($("cfg-audio-vram").value);
+  const share = Number($("cfg-gpu-util").value);
+  const cache = Number($("cfg-kv-mib").value);
+  return {
+    ...manual,
+    ...(precision ? { precision } : {}),
+    low_vram: $("cfg-low-vram").checked,
+    split_vocab: $("cfg-split-vocab").checked,
+    decoder_half: $("cfg-decoder-half").checked,
+    ...($("cfg-low-vram").checked && budget > 0 ? { audio_vram_gib: budget } : {}),
+    ...(share > 0 ? { gpu_memory_utilization: share } : {}),
+    ...(cache > 0 ? { kv_cache_memory_bytes: Math.round(cache * 1024 * 1024) } : {}),
+  };
+}
+
+function waitForServiceRestart() {
+  const timer = setInterval(async () => {
+    try {
+      const res = await fetch("/api/settings");
+      if (!res.ok) return;
+      const data = await res.json();
+      if (!data?.models) return;
+      clearInterval(timer);
+      window.location.reload();
+    } catch { /* service restarting */ }
+  }, 1500);
+}
+
+export async function openSettingsModal(expandLlm = false) {
+  openModal("modal-settings");
+  $("settings-status").textContent = "";
+  $("btn-settings-save").disabled = false;
+  if ($("llm-settings-details")) $("llm-settings-details").open = Boolean(expandLlm);
+  loadLlmConfig();
+  try {
+    const [cfg, launch, info, installed] = await Promise.all([
+      api("/api/settings"),
+      api("/api/launch"),
+      api("/api/info").catch(() => null),
+      api("/api/models/installed").catch(() => null),
+    ]);
+    launchPlanCache = launch;
+    reportLaunchIssues(launch);
+    renderRuntimeSummary(info, launch);
+    renderInstalledBadges(installed);
+
+    $("cfg-models-dir").value = cfg.models || "";
+    $("cfg-audio-dir").value = cfg.audio || "";
+
+    const curModel = launch.model || "flash";
+    const modelLocked = launch.model_source === "cli";
+    for (const radio of document.querySelectorAll('input[name="cfg-model"]')) {
+      radio.checked = radio.value === curModel;
+      radio.disabled = modelLocked;
+    }
+    const dit = launch.step_dit || launch.saved?.step_dit || "xl-sft";
+    $("cfg-step-lm").value = launch.step_lm || launch.saved?.step_lm || "4B";
+    $("cfg-step-vae").value = launch.step_vae || launch.saved?.step_vae || "official";
+    $("cfg-step-size").value = dit.startsWith("xl-") ? "4B" : "2B";
+    $("cfg-step-variant").value = dit.endsWith("turbo") ? "turbo" : "sft";
+    for (const el of $("cfg-step15-box").querySelectorAll("select")) el.disabled = modelLocked;
+    $("cfg-model-hint").textContent = modelLocked
+      ? "当前以命令行参数固定了模型，需修改启动参数后切换。"
+      : "Flash：综合首选，风格均衡、指令遵循强。YuE2：中文流行首选。";
+
+    $("cfg-loop-depth").value = String(launch.loop_depth ?? 2);
+    $("cfg-loop-depth").disabled = ["cli", "env"].includes(launch.loop_depth_source);
+
+    const plan = launch.recommended;
+    const gpu = pickPrimaryGpu(launch.hardware?.gpus);
+    $("cfg-gpu-line").textContent = gpu?.total_bytes
+      ? `${gpu.name} · ${(gpu.total_bytes / 1024 ** 3).toFixed(1)} GiB`
+      : (gpu?.name || "");
+
+    const hasRec = Boolean(plan);
+    $("cfg-launch-modes").hidden = !hasRec;
+    $("cfg-manual-fieldset").hidden = !hasRec;
+
+    if (plan) {
+      const mlx = plan.runtime === "mlx";
+      const recParts = [
+        ...(mlx ? [] : [String(plan.precision || "").toUpperCase()]),
+        plan.staged ? "分阶段" : "流式",
+        ...Object.entries(LAUNCH_SWITCH_LABELS).filter(([k]) => plan[k]).map(([, label]) => label),
+      ].filter(Boolean);
+      $("cfg-recommended-summary").textContent = recParts.join(" · ");
+      $("cfg-precision").options[0].textContent = plan.precision
+        ? `推荐 (${String(plan.precision).toUpperCase()})`
+        : "推荐";
+      $("cfg-gpu-util").placeholder = plan.gpu_memory_utilization ? String(plan.gpu_memory_utilization) : "推荐";
+      $("cfg-kv-mib").placeholder = plan.kv_cache_memory_bytes ? String(plan.kv_cache_memory_bytes / (1024 * 1024)) : "推荐";
+
+      $("cfg-precision-wrap").hidden = mlx;
+      $("cfg-low-vram-wrap").hidden = mlx;
+      $("cfg-audio-vram-row").hidden = mlx;
+      $("cfg-vllm-row").hidden = mlx;
+
+      const mode = launch.mode === "manual" ? "manual" : "auto";
+      document.querySelector(`input[name="cfg-launch-mode"][value="${mode}"]`).checked = true;
+      const saved = launch.saved || {};
+      fillManualFields(mode === "manual"
+        ? {
+            ...plan,
+            ...saved,
+            precision: saved.precision ?? "",
+            gpu_memory_utilization: saved.gpu_memory_utilization ?? "",
+            kv_cache_memory_bytes: saved.kv_cache_memory_bytes ?? null,
+          }
+        : { ...plan, precision: "", gpu_memory_utilization: null, kv_cache_memory_bytes: null });
+      syncLaunchModeUI();
+    }
+    syncModelSectionUI();
+  } catch (err) {
+    $("settings-status").textContent = err.message;
+  }
+}
+
+$("btn-settings-open").onclick = openSettingsModal;
+for (const radio of document.querySelectorAll('input[name="cfg-model"]')) {
+  radio.onchange = syncModelSectionUI;
+}
+for (const radio of document.querySelectorAll('input[name="cfg-launch-mode"]')) {
+  radio.onchange = syncLaunchModeUI;
+}
+$("cfg-low-vram").onchange = () => {
+  $("cfg-audio-vram").disabled = !$("cfg-low-vram").checked;
+};
+
+$("btn-settings-save").onclick = async () => {
+  if (selectedSettingsModel() === "flash" && selectedLaunchMode() === "manual" && !$("cfg-vllm-row").hidden) {
+    for (const el of [$("cfg-gpu-util"), $("cfg-kv-mib")]) {
+      if (!el.reportValidity()) return;
+    }
+  }
+  const launch = buildLaunchPayload();
+  if (launch) {
+    delete launch.lora;
+    delete launch.lora_scale;
+  }
+  try {
+    await api("/api/settings", {
+      models: $("cfg-models-dir").value.trim(),
+      audio: $("cfg-audio-dir").value.trim(),
+      launch,
+    });
+    $("btn-settings-save").disabled = true;
+    $("settings-status").textContent = "配置已保存，正在重启服务，恢复后将自动刷新页面...";
+    waitForServiceRestart();
+  } catch (err) {
+    $("settings-status").textContent = err.message;
+  }
+};
+
+$("btn-stop-service").onclick = async () => {
+  const ok = await showDialog({ title: "停止后台服务", message: "确定停止本地 ACE Music 后台推理服务吗？" });
+  if (!ok) return;
+  try {
+    await api("/api/shutdown", {});
+    $("settings-status").textContent = "已发送停止服务指令";
+  } catch (err) { $("settings-status").textContent = err.message; }
+};
+
