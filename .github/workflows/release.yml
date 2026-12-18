@@ -79,7 +79,7 @@ jobs:
       - name: Install Tauri CLI v2
         uses: taiki-e/install-action@v2
         with:
-          tool: tauri-cli@^2
+          tool: tauri-cli@2
 
       - name: Run unit tests before bundling
         run: cargo test --manifest-path src-tauri/Cargo.toml
