@@ -4,6 +4,7 @@ use std::process::{Child, Command};
 /// Cross-platform child process handle whose process tree is terminated on drop or explicit kill.
 pub struct ManagedProcess {
     child: Child,
+    detached: bool,
     #[cfg(windows)]
     job: Option<WinJob>,
 }
@@ -38,6 +39,7 @@ impl ManagedProcess {
 
         Ok(Self {
             child,
+            detached: false,
             #[cfg(windows)]
             job,
         })
@@ -63,11 +65,21 @@ impl ManagedProcess {
             self.job.take();
         }
     }
+
+    pub fn detach(&mut self) {
+        self.detached = true;
+        #[cfg(windows)]
+        if let Some(job) = self.job.take() {
+            job.clear_kill_on_close();
+        }
+    }
 }
 
 impl Drop for ManagedProcess {
     fn drop(&mut self) {
-        self.terminate();
+        if !self.detached {
+            self.terminate();
+        }
     }
 }
 
@@ -142,6 +154,23 @@ impl WinJob {
                 return Err("AssignProcessToJobObject failed".to_string());
             }
             Ok(Self { handle: job })
+        }
+    }
+
+    fn clear_kill_on_close(&self) {
+        use windows_sys::Win32::System::JobObjects::{
+            JobObjectExtendedLimitInformation, SetInformationJobObject,
+            JOBOBJECT_EXTENDED_LIMIT_INFORMATION,
+        };
+        unsafe {
+            let mut info: JOBOBJECT_EXTENDED_LIMIT_INFORMATION = std::mem::zeroed();
+            info.BasicLimitInformation.LimitFlags = 0;
+            SetInformationJobObject(
+                self.handle,
+                JobObjectExtendedLimitInformation,
+                &info as *const _ as *const _,
+                std::mem::size_of::<JOBOBJECT_EXTENDED_LIMIT_INFORMATION>() as u32,
+            );
         }
     }
 }

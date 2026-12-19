@@ -59,21 +59,14 @@ export async function openDetail(id, autoplay = false) {
     $("detail-caption-block").hidden = !cap;
     const capEl = $("detail-caption");
     capEl.textContent = cap;
-    capEl.classList.add("clamped");
+    capEl.classList.remove("clamped");
     const toggleCap = $("toggle-caption");
-    const isLongCap = cap.length > 110 || cap.split(/\r?\n/).length > 3;
-    toggleCap.hidden = !isLongCap;
-    const chevDown = '<svg width="11" height="11" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><path d="m6 9 6 6 6-6"/></svg>';
-    const chevUp = '<svg width="11" height="11" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><path d="m18 15-6-6-6 6"/></svg>';
-    toggleCap.innerHTML = `<span>展开</span>${chevDown}`;
-    toggleCap.onclick = () => {
-      const clamped = capEl.classList.toggle("clamped");
-      toggleCap.innerHTML = clamped ? `<span>展开</span>${chevDown}` : `<span>收起</span>${chevUp}`;
-    };
+    if (toggleCap) toggleCap.hidden = true;
 
     const rawLyrics = (opts.lyrics || "").trim();
     const effectiveLyrics = (detail.studio_lrc || rawLyrics).trim();
-    $("detail-lyrics").textContent = effectiveLyrics || "暂无歌词";
+    let currentLyrics = effectiveLyrics;
+    $("detail-lyrics").textContent = formatLyricsForDisplay(currentLyrics) || "暂无歌词";
     const editor = $("detail-lyrics-editor");
     const lyricsInput = $("detail-lyrics-input");
     if (editor) editor.hidden = true;
@@ -81,7 +74,8 @@ export async function openDetail(id, autoplay = false) {
     const applySavedLyrics = async (text) => {
       const res = await api("/api/studio/save-lyrics", { id, lyrics: text });
       const saved = (res?.lyrics || "").trim();
-      $("detail-lyrics").textContent = saved || "暂无歌词";
+      currentLyrics = saved;
+      $("detail-lyrics").textContent = formatLyricsForDisplay(saved) || "暂无歌词";
       saveLyricCal(id, { offset: 0, anchors: [] });
       renderDetailLyrics(id, saved, song.seconds || (state.playingId === id ? audio.duration : 0), song.title, cap || src);
       toast(saved ? "歌词已保存，可点击“自动对齐”" : "已清空自定义歌词", "ok");
@@ -167,7 +161,7 @@ export async function openDetail(id, autoplay = false) {
 
     $("copy-plan").onclick = () => navigator.clipboard?.writeText(planText);
     $("copy-caption").onclick = () => navigator.clipboard?.writeText(cap);
-    $("copy-lyrics").onclick = () => navigator.clipboard?.writeText($("detail-lyrics").textContent);
+    $("copy-lyrics").onclick = () => navigator.clipboard?.writeText(currentLyrics || "暂无歌词");
     $("detail-share").onclick = () => {
       const text = [song.title || "未命名作品", cap, rawLyrics].filter(Boolean).join("\n\n");
       navigator.clipboard?.writeText(text);
@@ -238,6 +232,16 @@ function saveLyricCal(id, cal) {
       localStorage.setItem(`acemusic_lrc_cal_${id}`, JSON.stringify(cal));
     }
   } catch {}
+}
+
+function formatLyricsForDisplay(raw) {
+  const out = [];
+  for (const line of String(raw || "").split(/\r?\n/)) {
+    const clean = line.replace(/^\[\d{1,2}:\d{2}(?:\.\d{1,3})?\]\s*/, "").trimEnd();
+    if (/^\[[^\]]+\]$/.test(clean.trim()) && out.length && out[out.length - 1] !== "") out.push("");
+    out.push(clean);
+  }
+  return out.join("\n").trim();
 }
 
 function parseLyricsTimeline(rawLyrics, durationSec, cal = null) {

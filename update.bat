@@ -16,34 +16,21 @@ if exist "%ROOT%\config.env" (
 set "ENGINE=%ACEMUSIC_INSTALL_DIR%\acemusic.exe"
 
 if not exist "%ENGINE%" (
-    echo 未检测到 %ENGINE%，将直接下载最新版本...
+    echo 未检测到 %ENGINE%，将下载当前项目支持的引擎版本...
     powershell -NoProfile -ExecutionPolicy Bypass -File "%ROOT%\scripts\install-engine.ps1" -InstallDir "%ACEMUSIC_INSTALL_DIR%" -CacheDir "%ROOT%\tmp"
     pause
     exit /b %errorlevel%
 )
 
-echo 正在检查 ACE-Music 引擎更新...
-"%ENGINE%" update > "%TEMP%\acemusic_update.txt"
-if errorlevel 1 (
-    type "%TEMP%\acemusic_update.txt"
-    del /q "%TEMP%\acemusic_update.txt" >nul 2>&1
-    echo 检查更新失败。
-    pause
-    exit /b 1
-)
-type "%TEMP%\acemusic_update.txt"
-findstr /c:"is available" "%TEMP%\acemusic_update.txt" >nul
-set "HAS_UPDATE=%errorlevel%"
-del /q "%TEMP%\acemusic_update.txt" >nul 2>&1
-if not "%HAS_UPDATE%"=="0" goto :end
-
+echo 当前本地引擎版本：
+"%ENGINE%" --version
 echo.
-choice /c YN /n /m "发现新版本，是否立即更新（会先停止运行中的服务）? [Y/N]: "
+choice /c YN /n /m "将安装/同步当前项目已验证的引擎版本（会先停止运行中的服务），是否继续? [Y/N]: "
 if errorlevel 2 goto :end
 
 echo 正在停止 ACE-Music 服务...
 "%ENGINE%" service stop >nul 2>&1
-echo 正在下载并校验最新版本到 %ACEMUSIC_INSTALL_DIR% ...
+echo 正在下载并校验已验证版本到 %ACEMUSIC_INSTALL_DIR% ...
 powershell -NoProfile -ExecutionPolicy Bypass -File "%ROOT%\scripts\install-engine.ps1" -InstallDir "%ACEMUSIC_INSTALL_DIR%" -CacheDir "%ROOT%\tmp"
 if errorlevel 1 (
     echo 更新失败，原版本未被破坏。

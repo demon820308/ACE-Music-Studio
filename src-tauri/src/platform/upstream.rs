@@ -3,6 +3,41 @@ use sha2::{Digest, Sha256};
 use super::{TargetArch, TargetOs};
 
 pub const UPSTREAM_REPO: &str = "ACE-Music/ACE-Music-V1-Flash";
+pub const SUPPORTED_ENGINE_VERSION: &str = "v0.3.2";
+
+pub fn engine_release_base() -> String {
+    format!("https://github.com/{UPSTREAM_REPO}/releases/download/{SUPPORTED_ENGINE_VERSION}")
+}
+
+pub fn normalize_engine_version(raw: &str) -> String {
+    raw.split_whitespace()
+        .find(|tok| tok.trim_start_matches('v').chars().next().is_some_and(|c| c.is_ascii_digit()))
+        .unwrap_or(raw)
+        .trim()
+        .trim_start_matches('v')
+        .to_string()
+}
+
+pub fn compare_engine_versions(a: &str, b: &str) -> Option<std::cmp::Ordering> {
+    let parse = |s: &str| -> Option<Vec<u64>> {
+        let norm = normalize_engine_version(s);
+        let parts: Vec<u64> = norm
+            .split('.')
+            .map(|p| p.parse::<u64>().ok())
+            .collect::<Option<Vec<_>>>()?;
+        (!parts.is_empty()).then_some(parts)
+    };
+    let va = parse(a)?;
+    let vb = parse(b)?;
+    let max_len = va.len().max(vb.len());
+    for i in 0..max_len {
+        let ord = va.get(i).copied().unwrap_or(0).cmp(&vb.get(i).copied().unwrap_or(0));
+        if ord != std::cmp::Ordering::Equal {
+            return Some(ord);
+        }
+    }
+    Some(std::cmp::Ordering::Equal)
+}
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct EngineAsset {
@@ -11,7 +46,7 @@ pub struct EngineAsset {
     pub binary_name: &'static str,
 }
 
-/// Maps current process OS/arch to official ACE-Music release assets (verified against v0.3.1).
+/// Maps current process OS/arch to official ACE-Music release assets (verified against v0.3.2).
 pub fn resolve_engine_asset(os: TargetOs, arch: TargetArch) -> Result<EngineAsset, String> {
     match (os, arch) {
         (TargetOs::Windows, TargetArch::X86_64) => Ok(EngineAsset {
@@ -95,5 +130,20 @@ mod tests {
         assert!(verify_sha256_bytes(b"hello", manifest).is_ok());
         assert!(verify_sha256_bytes(b"world", manifest).is_err());
         assert!(parse_sha256_manifest("not-a-hash").is_err());
+    }
+
+    #[test]
+    fn pins_release_base_and_compares_versions() {
+        assert_eq!(
+            engine_release_base(),
+            format!("https://github.com/ACE-Music/ACE-Music-V1-Flash/releases/download/{SUPPORTED_ENGINE_VERSION}")
+        );
+        assert_eq!(normalize_engine_version("acemusic 0.3.2 (ACE Music V1 Flash)"), "0.3.2");
+        assert_eq!(normalize_engine_version("v0.3.5"), "0.3.5");
+        assert_eq!(compare_engine_versions("0.3.2", "v0.3.5"), Some(std::cmp::Ordering::Less));
+        assert_eq!(compare_engine_versions("0.3.2", "0.3.10"), Some(std::cmp::Ordering::Less));
+        assert_eq!(compare_engine_versions("v0.3.2", "0.3.2"), Some(std::cmp::Ordering::Equal));
+        assert_eq!(compare_engine_versions("0.3.6", "0.3.5"), Some(std::cmp::Ordering::Greater));
+        assert_eq!(compare_engine_versions("dev", "0.3.2"), None);
     }
 }

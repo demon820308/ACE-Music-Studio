@@ -1,4 +1,4 @@
-import { state, $, activeModel, supportsReference, showError, fmtTime, SOURCE_LABEL, closeAllModals, onModalClose, openModal, api, SONG_DRAG_TYPE, isWholeSongModel, supportsStreaming, showDialog, toast, triggerDownload } from "/core.js";
+import { state, $, activeModel, MODEL_LABELS, supportsReference, showError, fmtTime, SOURCE_LABEL, closeAllModals, onModalClose, openModal, api, SONG_DRAG_TYPE, isWholeSongModel, supportsStreaming, showDialog, toast, triggerDownload } from "/core.js";
 import { t } from "/i18n.js";
 import { syncYue2CoverState, openSettingsModal } from "/settings.js";
 import { applyMashupSelection, openScoreUploadModal, renderMashupChips, openMediaSongModal } from "/score-tools.js";
@@ -73,7 +73,9 @@ export function setMode(mode) {
   const isRetake = mode === "retake";
   if ($("inspire-section")) $("inspire-section").hidden = !isInspire;
   if ($("retake-section")) $("retake-section").hidden = !isRetake;
-  if ($("quick-bar")) $("quick-bar").hidden = !isCreate;
+  if ($("sw-panel") && !isCreate) $("sw-panel").hidden = true;
+  const swOpen = isCreate && $("sw-panel") && !$("sw-panel").hidden;
+  if ($("quick-bar")) $("quick-bar").hidden = !isCreate || swOpen;
   if ($("composer-box")) $("composer-box").hidden = isInspire || isRetake;
   if ($("cover-section")) $("cover-section").hidden = !(isCover || (isCreate && Boolean(state.reference)));
   if ($("plan-editor")) $("plan-editor").hidden = isInspire || isRetake;
@@ -419,6 +421,22 @@ $("style-chips").onclick = (e) => {
   syncStyleChips();
 };
 
+const styleChipsEl = $("style-chips");
+const styleChipsPrev = $("style-chips-prev");
+const styleChipsNext = $("style-chips-next");
+function syncStyleChipsNav() {
+  if (!styleChipsEl || !styleChipsPrev || !styleChipsNext) return;
+  styleChipsPrev.hidden = styleChipsEl.scrollLeft <= 1;
+  styleChipsNext.hidden = styleChipsEl.scrollLeft + styleChipsEl.clientWidth >= styleChipsEl.scrollWidth - 1;
+}
+if (styleChipsEl) {
+  styleChipsEl.addEventListener("scroll", syncStyleChipsNav, { passive: true });
+  styleChipsPrev?.addEventListener("click", () => styleChipsEl.scrollBy({ left: -180, behavior: "smooth" }));
+  styleChipsNext?.addEventListener("click", () => styleChipsEl.scrollBy({ left: 180, behavior: "smooth" }));
+  if (typeof ResizeObserver !== "undefined") new ResizeObserver(syncStyleChipsNav).observe(styleChipsEl);
+  requestAnimationFrame(syncStyleChipsNav);
+}
+
 export function syncStyleChips() {
   const parts = $("caption").value.split(/[,，]/).map((s) => s.trim()).filter(Boolean);
   const partSet = new Set(parts);
@@ -432,6 +450,7 @@ export function syncStyleChips() {
     c.hidden = !loadedName.includes(trig);
     c.classList.toggle("active", !c.hidden && lowerSet.has(trig));
   });
+  requestAnimationFrame(syncStyleChipsNav);
 }
 
 const slashMenuState = { open: false, items: [], activeIdx: 0, matchStart: 0, matchEnd: 0 };
@@ -1658,9 +1677,6 @@ document.addEventListener("click", (e) => {
     $("inspire-add-menu").hidden = true;
   }
 });
-if ($("btn-inspire-keyboard")) {
-  $("btn-inspire-keyboard").onclick = () => openKeyboardModal();
-}
 if ($("inspire-llm-pill")) {
   $("inspire-llm-pill").onclick = () => runInspireLlmWrite();
   $("inspire-llm-pill").oncontextmenu = (e) => {

@@ -20,8 +20,9 @@ if ($env:PROCESSOR_ARCHITECTURE -ne "AMD64") {
 }
 
 $repo = "ACE-Music/ACE-Music-V1-Flash"
+$engineVersion = "v0.3.2"
 $asset = "acemusic-windows-amd64.zip"
-$officialBase = "https://github.com/$repo/releases/latest/download"
+$officialBase = "https://github.com/$repo/releases/download/$engineVersion"
 
 # Build ordered candidate list: explicit user override -> official -> verified public mirrors
 $candidates = [System.Collections.Generic.List[string]]::new()

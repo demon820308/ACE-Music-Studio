@@ -210,6 +210,13 @@ impl ServiceSupervisor {
         self.running_ui_url = None;
     }
 
+    pub fn detach_all(&mut self) {
+        if let Some(mut proc) = self.ui_process.take() {
+            proc.detach();
+        }
+        self.running_ui_url = None;
+    }
+
     pub fn stop_all(&mut self, cfg: &StudioConfig) {
         self.stop_ui_only();
 

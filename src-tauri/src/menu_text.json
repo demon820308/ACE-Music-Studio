@@ -4,6 +4,7 @@
     "show": "显示 ACE Music Studio",
     "settings": "设置与环境管理",
     "open_output": "打开作品目录",
+    "quit_keep_service": "退出（保持服务运行）",
     "quit": "彻底退出并释放显存"
   },
   "en-US": {
@@ -11,6 +12,7 @@
     "show": "Show ACE Music Studio",
     "settings": "Settings & Environment",
     "open_output": "Open Output Folder",
+    "quit_keep_service": "Quit (Keep Services Running)",
     "quit": "Quit & Free VRAM"
   }
 }

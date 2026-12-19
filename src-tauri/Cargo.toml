@@ -1,6 +1,6 @@
 [package]
 name = "ace-music-studio"
-version = "0.1.0"
+version = "0.1.1"
 description = "ACE Music Studio cross-platform desktop application"
 authors = ["ACE Music Studio Contributors"]
 edition = "2021"

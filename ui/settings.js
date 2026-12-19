@@ -61,11 +61,9 @@ function syncModelFormUI(info) {
   }
 
   if ($("plan-flash-fields")) $("plan-flash-fields").hidden = whole;
-  if ($("plan-title")) $("plan-title").textContent = whole ? "时长与语言" : "音乐规划 (Plan)";
+  if ($("plan-title")) $("plan-title").textContent = whole ? "时长与语言" : "音乐规划";
   const hideTheory = isYue2 || isStep10 || model === "audiocpp";
-  if ($("plan-subtitle")) {
-    $("plan-subtitle").textContent = !whole ? "语言 · 时长 · BPM · 调性 · 拍号" : (hideTheory ? "语言 · 时长" : "语言 · 时长 · BPM · 调性 · 拍号");
-  }
+  if ($("plan-subtitle")) $("plan-subtitle").textContent = "";
   for (const [fieldId, inputId] of [["field-bpm", "bpm"], ["field-keyscale", "keyscale"], ["field-timesignature", "timesignature"]]) {
     if ($(fieldId)) $(fieldId).hidden = hideTheory;
     if ($(inputId)) $(inputId).disabled = hideTheory;
@@ -84,8 +82,8 @@ function syncModelFormUI(info) {
 
   document.querySelectorAll(".flash-only-field").forEach((el) => { el.hidden = whole; });
   if ($("sampling-table")) $("sampling-table").hidden = whole;
-  if ($("sampling-title")) $("sampling-title").textContent = whole ? "随机种子 (Seed)" : "采样与推理参数";
-  if ($("sampling-subtitle")) $("sampling-subtitle").textContent = whole ? "固定种子复现结果" : "Seed · 并发 · Sampler · 15 项采样超参";
+  if ($("sampling-title")) $("sampling-title").textContent = whole ? "随机种子" : "采样参数";
+  if ($("sampling-subtitle")) $("sampling-subtitle").textContent = "";
 
   syncYue2CoverState();
   syncRetakeVisibility();

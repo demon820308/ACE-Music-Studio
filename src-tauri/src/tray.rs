@@ -11,10 +11,11 @@ pub fn setup_tray(app: &AppHandle) -> tauri::Result<()> {
     let show_item = MenuItem::with_id(app, "show", &txt.show, true, None::<&str>)?;
     let settings_item = MenuItem::with_id(app, "settings", &txt.settings, true, None::<&str>)?;
     let open_out_item = MenuItem::with_id(app, "open_output", &txt.open_output, true, None::<&str>)?;
+    let quit_keep_item = MenuItem::with_id(app, "quit_keep_service", &txt.quit_keep_service, true, None::<&str>)?;
     let quit_item = MenuItem::with_id(app, "quit", &txt.quit, true, None::<&str>)?;
     let menu = Menu::with_items(
         app,
-        &[&show_item, &settings_item, &open_out_item, &quit_item],
+        &[&show_item, &settings_item, &open_out_item, &quit_keep_item, &quit_item],
     )?;
 
     let mut builder = TrayIconBuilder::new()
@@ -29,6 +30,11 @@ pub fn setup_tray(app: &AppHandle) -> tauri::Result<()> {
                 if let Some(dir) = cfg.resolved_out_dir() {
                     let _ = platform::process::open_in_file_manager(&dir);
                 }
+            }
+            "quit_keep_service" => {
+                let state = app.state::<AppState>();
+                state.supervisor.lock().unwrap().detach_all();
+                app.exit(0);
             }
             "quit" => {
                 let state = app.state::<AppState>();

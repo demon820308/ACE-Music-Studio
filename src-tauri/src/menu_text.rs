@@ -10,6 +10,7 @@ pub struct TrayText {
     pub show: String,
     pub settings: String,
     pub open_output: String,
+    pub quit_keep_service: String,
     pub quit: String,
 }
 

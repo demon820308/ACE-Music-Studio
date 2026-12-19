@@ -16,10 +16,6 @@ use crate::config::StudioConfig;
 use crate::diagnostics::read_local_engine_version;
 use crate::platform::{self, upstream};
 
-const OFFICIAL_RELEASE_BASE: &str =
-    "https://github.com/ACE-Music/ACE-Music-V1-Flash/releases/latest/download";
-const LATEST_RELEASE_API: &str =
-    "https://api.github.com/repos/ACE-Music/ACE-Music-V1-Flash/releases/latest";
 const GH_MIRRORS: &[&str] = &[
     "https://gh-proxy.com",
     "https://v6.gh-proxy.org",
@@ -85,12 +81,13 @@ pub fn probe_network(proxy: Option<&str>) -> Result<NetworkProbeResult, String> 
     let using_proxy = proxy.map(|s| !s.trim().is_empty()).unwrap_or(false);
     let client = build_http_client(proxy, 8)?;
 
+    let release_base_official = upstream::engine_release_base();
     if using_proxy {
         return Ok(NetworkProbeResult {
             using_proxy: true,
             github_direct_ok: true,
             huggingface_direct_ok: true,
-            recommended_release_base: OFFICIAL_RELEASE_BASE.to_string(),
+            recommended_release_base: release_base_official,
             recommended_model_source: "huggingface".to_string(),
             recommended_hf_endpoint: None,
             recommended_pypi_index: None,
@@ -103,12 +100,12 @@ pub fn probe_network(proxy: Option<&str>) -> Result<NetworkProbeResult, String> 
         .map(|a| a.sha256_name)
         .unwrap_or("acemusic-windows-amd64.zip.sha256");
 
-    let gh_direct = url_reachable(&client, &format!("{OFFICIAL_RELEASE_BASE}/{asset}"));
-    let mut release_base = OFFICIAL_RELEASE_BASE.to_string();
+    let gh_direct = url_reachable(&client, &format!("{release_base_official}/{asset}"));
+    let mut release_base = release_base_official.clone();
     let mut uv_mirror = None;
     if !gh_direct {
         for m in GH_MIRRORS {
-            let candidate = format!("{m}/{OFFICIAL_RELEASE_BASE}");
+            let candidate = format!("{m}/{release_base_official}");
             if url_reachable(&client, &format!("{candidate}/{asset}")) {
                 release_base = candidate;
                 uv_mirror = Some(format!(
@@ -158,50 +155,45 @@ pub fn probe_network(proxy: Option<&str>) -> Result<NetworkProbeResult, String> 
 }
 
 pub fn normalize_version(raw: &str) -> String {
-    raw.split_whitespace()
-        .last()
-        .unwrap_or(raw)
-        .trim()
-        .trim_start_matches('v')
-        .to_string()
+    upstream::normalize_engine_version(raw)
 }
 
 pub fn check_engine_update(cfg: &StudioConfig) -> Result<EngineUpdateInfo, String> {
     let local_version = read_local_engine_version(cfg);
-    let client = build_http_client(cfg.http_proxy.as_deref(), 12)?;
+    let target = upstream::SUPPORTED_ENGINE_VERSION.to_string();
 
-    let resp = client.get(LATEST_RELEASE_API).send();
-    let latest_version = match resp {
-        Ok(r) if r.status().is_success() => r
-            .json::<serde_json::Value>()
-            .ok()
-            .and_then(|v| v.get("tag_name").and_then(|t| t.as_str()).map(String::from)),
-        _ => None,
-    };
-
-    let Some(latest) = latest_version else {
-        return Ok(EngineUpdateInfo {
-            local_version,
-            latest_version: None,
-            update_available: false,
-            message: "无法连接 GitHub API 获取最新版本号（仍可直接点击下载/更新引擎，将自动尝试国内镜像）。".to_string(),
-        });
-    };
-
-    let update_available = match &local_version {
-        Some(local) => normalize_version(local) != normalize_version(&latest),
-        None => true,
-    };
-
-    let message = match (&local_version, update_available) {
-        (None, _) => format!("本地未安装引擎，最新版本为 {latest}。"),
-        (Some(loc), true) => format!("发现新版本 {latest}（当前：{loc}）。"),
-        (Some(loc), false) => format!("当前已是最新版本（{loc}）。"),
+    let (update_available, message) = match &local_version {
+        None => (
+            true,
+            format!("本地未安装引擎，当前客户端支持版本为 {target}。"),
+        ),
+        Some(loc) => match upstream::compare_engine_versions(loc, &target) {
+            Some(std::cmp::Ordering::Less) => (
+                true,
+                format!("发现当前客户端适配的新引擎 {target}（本地：{loc}）。"),
+            ),
+            Some(std::cmp::Ordering::Equal) => (
+                false,
+                format!("当前引擎已是本客户端支持的版本（{loc}）。"),
+            ),
+            Some(std::cmp::Ordering::Greater) => (
+                false,
+                format!("本地引擎（{loc}）高于当前客户端已验证版本 {target}，可能存在兼容风险。"),
+            ),
+            None if normalize_version(loc) == normalize_version(&target) => (
+                false,
+                format!("当前引擎已是本客户端支持的版本（{loc}）。"),
+            ),
+            None => (
+                true,
+                format!("无法识别本地引擎版本（{loc}），建议重新安装本客户端支持版本 {target}。"),
+            ),
+        },
     };
 
     Ok(EngineUpdateInfo {
         local_version,
-        latest_version: Some(latest),
+        latest_version: Some(target),
         update_available,
         message,
     })
@@ -315,10 +307,11 @@ pub fn install_or_update_engine(app: &AppHandle, cfg: &StudioConfig) -> Result<P
     let part_path = cache_dir.join(format!("{}.part", asset.archive_name));
     let client = build_http_client(cfg.http_proxy.as_deref(), 60)?;
 
-    let mut candidates = vec![OFFICIAL_RELEASE_BASE.to_string()];
+    let release_base_official = upstream::engine_release_base();
+    let mut candidates = vec![release_base_official.clone()];
     if cfg.http_proxy.as_deref().map(str::trim).unwrap_or("").is_empty() {
         for m in GH_MIRRORS {
-            candidates.push(format!("{m}/{OFFICIAL_RELEASE_BASE}"));
+            candidates.push(format!("{m}/{release_base_official}"));
         }
     }
 

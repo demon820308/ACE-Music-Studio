@@ -1166,7 +1166,7 @@ function bindRetakeStudioEvents() {
       const id = state.playingId || state.activeId || state.sessions[0]?.id;
       const song = state.sessions.find((s) => s.id === id);
       if (!song) return toast("作品库里还没有可载入的作品", "err");
-      loadRetakeSong(song, { startSec: globalAudio.currentTime || 0, openModal: true });
+      loadRetakeSong(song, { startSec: globalAudio.currentTime || 0, openModal: false });
     };
   }
 
@@ -1178,7 +1178,7 @@ function bindRetakeStudioEvents() {
   // Drag-and-drop song onto left launcher (both pointer-drag from library & native HTML5 drag)
   registerRetakeDropHandler((dropped) => {
     const full = state.sessions.find((s) => s.id === dropped.id) || dropped;
-    loadRetakeSong(full, { openModal: true });
+    loadRetakeSong(full, { openModal: false });
   });
   const dz = $("retake-dropzone");
   if (dz) {
@@ -1198,7 +1198,7 @@ function bindRetakeStudioEvents() {
       try {
         const dropped = JSON.parse(raw);
         const full = state.sessions.find((s) => s.id === dropped.id) || dropped;
-        loadRetakeSong(full, { openModal: true });
+        loadRetakeSong(full, { openModal: false });
       } catch { /* ignore */ }
     });
   }

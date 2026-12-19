@@ -447,39 +447,152 @@ export async function applyMashupSelection(picked) {
   }
 }
 
-// --- Songwriting Helper (Chords -> ABC & MelodyEditor) ---
+// --- Inline Songwriting Assistant (Chords -> ABC & MelodyEditor, online parity) ---
 const CHORD_NOTES = {
-  C: [60, 64, 67], Cm: [60, 63, 67], Cmaj7: [60, 64, 67, 71],
-  D: [62, 66, 69], Dm: [62, 65, 69], Dm7: [62, 65, 69, 72],
-  E: [64, 68, 71], Em: [64, 67, 71], Em7: [64, 67, 71, 74],
-  F: [65, 69, 72], Fm: [65, 68, 72], Fmaj7: [65, 69, 72, 76],
-  G: [67, 71, 74], Gm: [67, 70, 74], G7: [67, 71, 74, 77],
-  A: [69, 73, 76], Am: [69, 72, 76], Am7: [69, 72, 76, 79],
-  Bdim: [71, 74, 77], Bb: [70, 74, 77],
+  C: [60, 64, 67], Cm: [60, 63, 67], Cmaj7: [60, 64, 67, 71], Cm7: [60, 63, 67, 70], C7: [60, 64, 67, 70], Cadd9: [60, 64, 67, 74], Csus4: [60, 65, 67],
+  "C#m": [61, 64, 68], "C#m7": [61, 64, 68, 71],
+  D: [62, 66, 69], Dm: [62, 65, 69], Dmaj7: [62, 66, 69, 73], Dm7: [62, 65, 69, 72], D7: [62, 66, 69, 72], Dadd9: [62, 66, 69, 76], Dsus2: [62, 64, 69],
+  Eb: [63, 67, 70], Ebmaj7: [63, 67, 70, 74],
+  E: [64, 68, 71], Em: [64, 67, 71], Emaj7: [64, 68, 71, 75], Em7: [64, 67, 71, 74], E7: [64, 68, 71, 74],
+  F: [65, 69, 72], Fm: [65, 68, 72], Fmaj7: [65, 69, 72, 76], Fm7: [65, 68, 72, 75], F7: [65, 69, 72, 75],
+  "F#m": [66, 69, 73], "F#m7": [66, 69, 73, 76],
+  G: [67, 71, 74], Gm: [67, 70, 74], Gmaj7: [67, 71, 74, 78], Gm7: [67, 70, 74, 77], G7: [67, 71, 74, 77], Gadd9: [67, 71, 74, 79], Gsus4: [67, 72, 74],
+  Ab: [68, 72, 75], Abmaj7: [68, 72, 75, 79],
+  A: [69, 73, 76], Am: [69, 72, 76], Amaj7: [69, 73, 76, 80], Am7: [69, 72, 76, 79], A7: [69, 73, 76, 79], Asus2: [69, 71, 76],
+  Bb: [70, 74, 77], Bbmaj7: [70, 74, 77, 81],
+  B: [71, 75, 78], Bm: [71, 74, 78], Bm7: [71, 74, 78, 81], B7: [71, 75, 78, 81], Bdim: [71, 74, 77],
 };
 const SW_POOLS = {
-  pop: [["C", "G", "Am", "F"], ["C", "Am", "F", "G"], ["F", "G", "Em", "Am"]],
-  energetic: [["Am", "F", "C", "G"], ["Em", "C", "G", "D"], ["Am", "G", "F", "G"]],
-  epic: [["Am", "F", "G", "Em"], ["Dm", "Bb", "C", "Am"], ["Am", "C", "G", "F"]],
+  simple: [["C", "G", "Am", "F"], ["G", "D", "Em", "C"], ["D", "A", "Bm", "G"]],
+  energetic: [["Am", "F", "C", "G"], ["Em", "C", "G", "D"], ["A", "E", "F#m", "D"]],
+  cinematic: [["Dm", "Bb", "F", "C"], ["Am", "Fmaj7", "C", "G"], ["Em", "Cmaj7", "G", "D"]],
+  uplifting: [["D", "A", "Bm", "G"], ["C", "G", "Am", "F"], ["F", "C", "Dm", "Bb"]],
+  retro: [["C", "Am", "F", "G"], ["Fmaj7", "G7", "Em7", "Am7"], ["G", "Em", "C", "D7"]],
+  campfire: [["G", "Em", "C", "D"], ["C", "Am", "F", "G"], ["D", "Bm", "G", "A"]],
+  calm: [["Dmaj7", "Em7", "F#m7", "Gmaj7"], ["Fmaj7", "Cmaj7", "Dm7", "G7"], ["Cmaj7", "Am7", "Fmaj7", "Gmaj7"]],
+  epic: [["Am", "F", "G", "Em"], ["Dm", "Bb", "C", "Am"], ["Em", "C", "D", "Bm"]],
+  dark: [["Am", "Fm", "C", "E7"], ["Dm", "Gm", "Bb", "A7"], ["Em", "C", "Am", "B7"]],
   lofi: [["Fmaj7", "Em7", "Dm7", "Cmaj7"], ["Dm7", "G7", "Cmaj7", "Am7"], ["Am7", "Dm7", "G7", "Cmaj7"]],
-  romantic: [["Cmaj7", "Am7", "Fmaj7", "G7"], ["Fmaj7", "G", "Em7", "Am7"], ["C", "Em", "F", "G"]],
+  romantic: [["Cmaj7", "Am7", "Fmaj7", "G7"], ["Fmaj7", "G", "Em7", "Am7"], ["Dmaj7", "Bm7", "Em7", "A7"]],
+  dreamy: [["Dmaj7", "Gmaj7", "Em7", "A7"], ["Cmaj7", "Fmaj7", "Ebmaj7", "Abmaj7"], ["Amaj7", "Dmaj7", "C#m7", "F#m7"]],
+  bittersweet: [["Am7", "Fmaj7", "Cmaj7", "G"], ["F#m7", "Dmaj7", "A", "E"], ["Em7", "Cmaj7", "G", "D"]],
+  coastal: [["G", "Dadd9", "Em7", "Cadd9"], ["Dmaj7", "Gmaj7", "Bm7", "Asus2"], ["F", "C", "G", "Am"]],
+  sunday: [["Dmaj7", "Em7", "F#m7", "Gmaj7"], ["Gmaj7", "Am7", "Bm7", "Cmaj7"], ["Cmaj7", "Dm7", "Em7", "Fmaj7"]],
 };
-const swState = { mood: "pop", bars: 4, boldness: 1, chords: ["C", "G", "Am", "F"] };
+const SW_BOLDNESS_MAX = 30;
+const swState = {
+  mood: "",
+  bars: 4,
+  boldness: 9,
+  chords: ["Dmaj7", "Em7", "F#m7", "Gmaj7"],
+  locked: new Set(),
+  playing: false,
+  playTimers: [],
+  activeIdx: -1,
+  pickerIdx: -1,
+};
 const ALL_CHORD_NAMES = Object.keys(CHORD_NOTES);
 
+function upgradeChordByBoldness(ch, boldness) {
+  if (boldness <= 8) {
+    return ch.replace(/maj7|add9|sus2|sus4|7$/g, "");
+  }
+  if (boldness >= 22) {
+    const extMap = { C: "Cmaj7", Dm: "Dm7", Em: "Em7", F: "Fmaj7", G: "Gmaj7", Am: "Am7", D: "Dmaj7", A: "Amaj7", E: "Emaj7", Bm: "Bm7", "F#m": "F#m7", "C#m": "C#m7" };
+    if (extMap[ch] && Math.random() > 0.25) return extMap[ch];
+    if (Math.random() > 0.72) {
+      const spicy = ["Ebmaj7", "Abmaj7", "Bbmaj7", "Fm7", "Gm7", "Cm7", "A7", "B7", "E7", "Dadd9", "Gadd9"];
+      return spicy[Math.floor(Math.random() * spicy.length)];
+    }
+  } else if (boldness >= 13 && !ch.includes("7") && Math.random() > 0.5) {
+    const cand = CHORD_NOTES[`${ch}maj7`] ? `${ch}maj7` : `${ch}7`;
+    if (CHORD_NOTES[cand]) return cand;
+  }
+  return CHORD_NOTES[ch] ? ch : "C";
+}
+
+function stopSwPlayback() {
+  swState.playTimers.forEach((id) => clearTimeout(id));
+  swState.playTimers = [];
+  swState.playing = false;
+  swState.activeIdx = -1;
+  syncSwPlayBtn();
+  document.querySelectorAll("#sw-chord-slots .sw-chord-card.playing").forEach((el) => el.classList.remove("playing"));
+}
+
+function syncSwPlayBtn() {
+  const btn = $("btn-sw-play");
+  const icon = $("sw-play-icon");
+  if (!btn || !icon) return;
+  btn.classList.toggle("playing", swState.playing);
+  const label = t(swState.playing ? "sw.stopTitle" : "sw.playTitle");
+  btn.title = label;
+  btn.setAttribute("aria-label", label);
+  icon.innerHTML = swState.playing
+    ? '<rect x="6.5" y="6.5" width="11" height="11" rx="2"/>'
+    : '<path d="M7 5.5v13a1 1 0 0 0 1.5.86l11-6.5a1 1 0 0 0 0-1.72l-11-6.5A1 1 0 0 0 7 5.5Z"/>';
+}
+
+function closeSwChordPopover() {
+  swState.pickerIdx = -1;
+  const pop = $("sw-chord-popover");
+  if (pop) pop.hidden = true;
+}
+
+function openSwChordPopover(idx, anchorEl) {
+  const pop = $("sw-chord-popover");
+  const panel = $("sw-panel");
+  if (!pop || !panel) return;
+  if (swState.pickerIdx === idx && !pop.hidden) {
+    closeSwChordPopover();
+    return;
+  }
+  swState.pickerIdx = idx;
+  pop.innerHTML = "";
+  const grid = document.createElement("div");
+  grid.className = "sw-chord-pop-grid";
+  ALL_CHORD_NAMES.forEach((name) => {
+    const item = document.createElement("button");
+    item.type = "button";
+    item.className = `sw-chord-pop-item${swState.chords[idx] === name ? " active" : ""}`;
+    item.textContent = name;
+    item.onclick = (e) => {
+      e.stopPropagation();
+      swState.chords[idx] = name;
+      closeSwChordPopover();
+      renderSwChords();
+      playSwChord(name, 0, 0.75);
+    };
+    grid.appendChild(item);
+  });
+  pop.appendChild(grid);
+  pop.hidden = false;
+  const pr = panel.getBoundingClientRect();
+  const ar = anchorEl.getBoundingClientRect();
+  const popW = Math.min(320, Math.max(180, pr.width - 24));
+  const left = Math.max(12, Math.min(pr.width - popW - 12, ar.left - pr.left + (ar.width - popW) / 2));
+  pop.style.left = `${left}px`;
+  pop.style.top = `${ar.bottom - pr.top + 6}px`;
+}
+
 function pickSwChords() {
-  const pool = SW_POOLS[swState.mood] || SW_POOLS.pop;
+  stopSwPlayback();
+  closeSwChordPopover();
+  const pool = SW_POOLS[swState.mood] || SW_POOLS.calm;
   const base = pool[Math.floor(Math.random() * pool.length)];
   const out = [];
   for (let i = 0; i < swState.bars; i++) {
-    let ch = base[i % base.length];
-    if (swState.boldness === 2 && !ch.includes("7") && Math.random() > 0.45) {
-      const cand = `${ch}7`;
-      if (CHORD_NOTES[cand]) ch = cand;
+    if (swState.locked.has(i) && swState.chords[i]) {
+      out.push(swState.chords[i]);
+      continue;
     }
-    out.push(ch);
+    const raw = base[i % base.length];
+    out.push(upgradeChordByBoldness(raw, swState.boldness));
   }
   swState.chords = out;
+  for (const idx of [...swState.locked]) {
+    if (idx >= swState.bars) swState.locked.delete(idx);
+  }
   renderSwChords();
 }
 
@@ -494,7 +607,7 @@ function playSwChord(name, delaySec = 0, durSec = 0.75) {
     osc.type = "triangle";
     osc.frequency.value = 440 * Math.pow(2, (m - 69) / 12);
     g.gain.setValueAtTime(0.001, t0);
-    g.gain.exponentialRampToValueAtTime(0.11, t0 + 0.02);
+    g.gain.exponentialRampToValueAtTime(0.1, t0 + 0.02);
     g.gain.exponentialRampToValueAtTime(0.0001, t0 + durSec);
     osc.connect(g);
     g.connect(ctx.destination);
@@ -514,71 +627,254 @@ function swChordsToAbc() {
   return `X:1\nT:写歌助手和弦进行\nM:4/4\nL:1/8\nQ:1/4=110\nK:C\n${bars.join(" | ")} |]`;
 }
 
+function renderSwBoldnessBar() {
+  const bar = $("sw-boldness-bar");
+  if (!bar) return;
+  if (bar.children.length !== SW_BOLDNESS_MAX) {
+    bar.innerHTML = "";
+    for (let i = 0; i < SW_BOLDNESS_MAX; i++) {
+      const tick = document.createElement("span");
+      tick.className = "sw-seg-tick";
+      bar.appendChild(tick);
+    }
+  }
+  bar.setAttribute("aria-valuenow", String(swState.boldness));
+  Array.from(bar.children).forEach((el, i) => {
+    el.classList.toggle("active", i < swState.boldness);
+  });
+}
+
+function syncSwBarsUI() {
+  document.querySelectorAll("#sw-bars-tags .sw-bar-opt").forEach((el) => {
+    el.classList.toggle("active", Number(el.dataset.swBars) === swState.bars);
+  });
+}
+
 function renderSwChords() {
   const wrap = $("sw-chord-slots");
   if (!wrap) return;
+  wrap.className = `sw-chord-slots bars-${swState.chords.length <= 2 ? 2 : swState.chords.length <= 4 ? 4 : 8}`;
   wrap.innerHTML = "";
   swState.chords.forEach((ch, idx) => {
+    const isLocked = swState.locked.has(idx);
     const card = document.createElement("div");
-    card.className = "sw-chord-card";
-    card.onclick = () => playSwChord(ch);
+    card.className = `sw-chord-card${isLocked ? " locked" : ""}${swState.activeIdx === idx ? " playing" : ""}`;
+    card.onclick = () => {
+      playSwChord(ch);
+      card.classList.add("playing");
+      setTimeout(() => { if (swState.activeIdx !== idx) card.classList.remove("playing"); }, 420);
+    };
+
+    const tools = document.createElement("div");
+    tools.className = "sw-chord-tools";
+
+    const lockBtn = document.createElement("button");
+    lockBtn.type = "button";
+    lockBtn.className = `sw-chord-tool${isLocked ? " active" : ""}`;
+    lockBtn.title = t(isLocked ? "sw.unlockTitle" : "sw.lockTitle");
+    lockBtn.innerHTML = isLocked
+      ? '<svg width="11" height="11" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round"><rect x="5" y="11" width="14" height="10" rx="2"/><path d="M8 11V7a4 4 0 0 1 8 0v4"/></svg>'
+      : '<svg width="11" height="11" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><rect x="5" y="11" width="14" height="10" rx="2"/><path d="M8 11V7a4 4 0 0 1 7.6-1.6"/></svg>';
+    lockBtn.onclick = (e) => {
+      e.stopPropagation();
+      if (swState.locked.has(idx)) swState.locked.delete(idx);
+      else swState.locked.add(idx);
+      renderSwChords();
+    };
+    tools.appendChild(lockBtn);
+
+    if (swState.chords.length > 2) {
+      const delBtn = document.createElement("button");
+      delBtn.type = "button";
+      delBtn.className = "sw-chord-tool";
+      delBtn.title = t("sw.removeTitle");
+      delBtn.innerHTML = '<svg width="11" height="11" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.3" stroke-linecap="round"><path d="M18 6 6 18M6 6l12 12"/></svg>';
+      delBtn.onclick = (e) => {
+        e.stopPropagation();
+        swState.chords.splice(idx, 1);
+        const nextLocked = new Set();
+        swState.locked.forEach((l) => {
+          if (l < idx) nextLocked.add(l);
+          else if (l > idx) nextLocked.add(l - 1);
+        });
+        swState.locked = nextLocked;
+        swState.bars = swState.chords.length <= 2 ? 2 : swState.chords.length <= 4 ? 4 : 8;
+        syncSwBarsUI();
+        renderSwChords();
+      };
+      tools.appendChild(delBtn);
+    }
+
     const nameEl = document.createElement("div");
     nameEl.className = "sw-chord-name";
     nameEl.textContent = ch;
-    const acts = document.createElement("div");
-    acts.className = "sw-chord-actions";
-    const cycleBtn = document.createElement("button");
-    cycleBtn.type = "button";
-    cycleBtn.textContent = "切换";
-    cycleBtn.onclick = (e) => {
+
+    const caretBtn = document.createElement("button");
+    caretBtn.type = "button";
+    caretBtn.className = "sw-chord-caret";
+    caretBtn.title = t("sw.pickChordTitle");
+    caretBtn.innerHTML = '<svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><path d="m6 9 6 6 6-6"/></svg>';
+    caretBtn.onclick = (e) => {
       e.stopPropagation();
-      const cur = ALL_CHORD_NAMES.indexOf(ch);
-      swState.chords[idx] = ALL_CHORD_NAMES[(cur + 1) % ALL_CHORD_NAMES.length];
-      renderSwChords();
-      playSwChord(swState.chords[idx]);
+      openSwChordPopover(idx, card);
     };
-    acts.appendChild(cycleBtn);
-    card.append(nameEl, acts);
+
+    card.append(tools, nameEl, caretBtn);
+
+    if (swState.chords.length < 8 && idx < swState.chords.length - 1) {
+      const addBtn = document.createElement("button");
+      addBtn.type = "button";
+      addBtn.className = "sw-chord-add";
+      addBtn.title = t("sw.addChordTitle");
+      addBtn.textContent = "+";
+      addBtn.onclick = (e) => {
+        e.stopPropagation();
+        swState.chords.splice(idx + 1, 0, upgradeChordByBoldness("Am", swState.boldness));
+        swState.bars = swState.chords.length <= 2 ? 2 : swState.chords.length <= 4 ? 4 : 8;
+        syncSwBarsUI();
+        renderSwChords();
+      };
+      card.appendChild(addBtn);
+    }
+
     wrap.appendChild(card);
   });
 }
 
 function openSongwritingHelper() {
-  renderSwChords();
-  openModal("modal-songwriting-helper");
+  const panel = $("sw-panel");
+  if (!panel) return;
+  const opening = panel.hidden;
+  panel.hidden = !opening;
+  if ($("quick-bar")) $("quick-bar").hidden = opening;
+  if (opening) {
+    $("detail-panel")?.classList.remove("open");
+    renderSwBoldnessBar();
+    syncSwBarsUI();
+    renderSwChords();
+    syncSwPlayBtn();
+  } else {
+    stopSwPlayback();
+    closeSwChordPopover();
+  }
+}
+
+function closeSongwritingHelper() {
+  const panel = $("sw-panel");
+  if (!panel) return;
+  stopSwPlayback();
+  closeSwChordPopover();
+  panel.hidden = true;
+  if ($("quick-bar") && state.mode === "create") $("quick-bar").hidden = false;
 }
 
 if ($("quick-songwriting")) $("quick-songwriting").onclick = openSongwritingHelper;
+if ($("btn-sw-skip")) $("btn-sw-skip").onclick = closeSongwritingHelper;
+if ($("btn-sw-close")) $("btn-sw-close").onclick = closeSongwritingHelper;
+
+document.querySelectorAll(".seg-tab[data-mode]").forEach((btn) => {
+  btn.addEventListener("click", () => {
+    stopSwPlayback();
+    closeSwChordPopover();
+  });
+});
+
+document.addEventListener("click", (e) => {
+  const pop = $("sw-chord-popover");
+  if (!pop || pop.hidden) return;
+  if (!e.target.closest("#sw-chord-popover") && !e.target.closest(".sw-chord-caret")) {
+    closeSwChordPopover();
+  }
+});
+
 if ($("sw-mood-tags")) {
   $("sw-mood-tags").onclick = (e) => {
     const b = e.target.closest("[data-sw-mood]");
     if (!b) return;
     swState.mood = b.dataset.swMood;
-    document.querySelectorAll("#sw-mood-tags .mini-tag").forEach((el) => el.classList.toggle("active", el === b));
+    document.querySelectorAll("#sw-mood-tags .sw-mood-pill").forEach((el) => el.classList.toggle("active", el === b));
     pickSwChords();
   };
 }
+if ($("btn-sw-refresh")) $("btn-sw-refresh").onclick = pickSwChords;
 if ($("sw-bars-tags")) {
   $("sw-bars-tags").onclick = (e) => {
     const b = e.target.closest("[data-sw-bars]");
     if (!b) return;
     swState.bars = Number(b.dataset.swBars) || 4;
-    document.querySelectorAll("#sw-bars-tags .mini-tag").forEach((el) => el.classList.toggle("active", el === b));
+    syncSwBarsUI();
     pickSwChords();
   };
 }
-if ($("sw-boldness")) {
-  $("sw-boldness").oninput = (e) => { swState.boldness = Number(e.target.value) || 0; pickSwChords(); };
+
+if ($("sw-boldness-bar")) {
+  const bar = $("sw-boldness-bar");
+  let dragging = false;
+  const setFromClientX = (clientX) => {
+    const rect = bar.getBoundingClientRect();
+    const ratio = Math.max(0, Math.min(1, (clientX - rect.left) / Math.max(1, rect.width)));
+    const next = Math.round(ratio * SW_BOLDNESS_MAX);
+    if (next !== swState.boldness) {
+      swState.boldness = next;
+      renderSwBoldnessBar();
+    }
+  };
+  bar.onpointerdown = (e) => {
+    dragging = true;
+    bar.setPointerCapture?.(e.pointerId);
+    setFromClientX(e.clientX);
+  };
+  bar.onpointermove = (e) => {
+    if (dragging) setFromClientX(e.clientX);
+  };
+  bar.onpointerup = () => {
+    if (!dragging) return;
+    dragging = false;
+    pickSwChords();
+  };
+  bar.onpointercancel = () => { dragging = false; };
+  bar.onkeydown = (e) => {
+    if (e.key === "ArrowLeft" || e.key === "ArrowDown") {
+      e.preventDefault();
+      swState.boldness = Math.max(0, swState.boldness - 1);
+      renderSwBoldnessBar();
+      pickSwChords();
+    } else if (e.key === "ArrowRight" || e.key === "ArrowUp") {
+      e.preventDefault();
+      swState.boldness = Math.min(SW_BOLDNESS_MAX, swState.boldness + 1);
+      renderSwBoldnessBar();
+      pickSwChords();
+    }
+  };
 }
+
 if ($("btn-sw-shuffle")) $("btn-sw-shuffle").onclick = pickSwChords;
 if ($("btn-sw-play")) {
   $("btn-sw-play").onclick = () => {
-    swState.chords.forEach((ch, i) => playSwChord(ch, i * 0.85, 0.78));
+    if (swState.playing) {
+      stopSwPlayback();
+      return;
+    }
+    swState.playing = true;
+    syncSwPlayBtn();
+    const stepMs = 820;
+    swState.chords.forEach((ch, i) => {
+      playSwChord(ch, (i * stepMs) / 1000, 0.76);
+      const tId = setTimeout(() => {
+        swState.activeIdx = i;
+        document.querySelectorAll("#sw-chord-slots .sw-chord-card").forEach((el, idx) => {
+          el.classList.toggle("playing", idx === i);
+        });
+      }, i * stepMs);
+      swState.playTimers.push(tId);
+    });
+    const endId = setTimeout(() => stopSwPlayback(), swState.chords.length * stepMs + 80);
+    swState.playTimers.push(endId);
   };
 }
 function applySwChordsToRef(openEditor = false) {
   const abc = swChordsToAbc();
-  closeAllModals();
+  closeSongwritingHelper();
   setMode("create");
   state.mashupRefs = [];
   state.reference = {
@@ -604,7 +900,6 @@ function applySwChordsToRef(openEditor = false) {
     requestAnimationFrame(() => ed.resize());
   }
 }
-if ($("btn-sw-apply")) $("btn-sw-apply").onclick = () => applySwChordsToRef(false);
 if ($("btn-sw-melody")) $("btn-sw-melody").onclick = () => applySwChordsToRef(true);
 
 export function openScoreUploadModal() {

@@ -1,4 +1,4 @@
-import { $, SVG_PAUSE, SVG_PLAY, audio, showError, openModal, api, closeAllModals, onModalClose, state, triggerDownload } from "/core.js";
+import { $, fmtTime, SVG_PAUSE, SVG_PLAY, audio, showError, openModal, api, closeAllModals, onModalClose, state, triggerDownload } from "/core.js";
 import { t } from "/i18n.js";
 import { uploadAudioFile, setMode, renderRefCardVisuals, syncInspireHint } from "/composer.js";
 
@@ -392,7 +392,6 @@ async function toggleMicRecording() {
   }
 }
 
-if ($("btn-inspire-record")) $("btn-inspire-record").onclick = openRecordModal;
 if ($("quick-record")) $("quick-record").onclick = openRecordModal;
 if ($("btn-rec-toggle")) $("btn-rec-toggle").onclick = toggleMicRecording;
 if ($("btn-rec-reset")) $("btn-rec-reset").onclick = resetRecordModalUI;
