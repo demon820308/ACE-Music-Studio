@@ -43,6 +43,11 @@ document.querySelectorAll(".box-resize-handle").forEach((handle) => {
       const nextH = Math.max(64, Math.min(560, startH + (ev.clientY - startY)));
       target.style.height = `${Math.round(nextH)}px`;
       target.style.flex = "none";
+      const inspireBox = target.closest(".inspire-box");
+      if (inspireBox) {
+        inspireBox.style.flex = "none";
+        target.parentElement.style.flex = "none";
+      }
     };
     const onUp = () => {
       handle.classList.remove("dragging");

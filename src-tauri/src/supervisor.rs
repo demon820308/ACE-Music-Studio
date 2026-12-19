@@ -231,6 +231,18 @@ impl ServiceSupervisor {
     pub fn stop_all(&mut self, cfg: &StudioConfig) {
         self.stop_ui_only();
 
+        // Also ask any detached/reused ui/server.py (e.g. from "Quit keeping services") to exit cleanly.
+        if tcp_port_open(cfg.ui_port) {
+            let shutdown_url = format!("{}/api/studio/shutdown", cfg.ui_url());
+            if let Ok(client) = reqwest::blocking::Client::builder()
+                .timeout(Duration::from_secs(2))
+                .no_proxy()
+                .build()
+            {
+                let _ = client.post(shutdown_url).send();
+            }
+        }
+
         if let Some(data_dir) = &cfg.data_dir {
             let engine_path = platform::paths::engine_path_in(data_dir, platform::current_os());
             if engine_path.is_file() {

@@ -1337,6 +1337,14 @@ class StudioHandler(SimpleHTTPRequestHandler):
 
     def do_POST(self):
         path_only = self.path.split("?", 1)[0]
+        if path_only == "/api/studio/shutdown":
+            # Only allow loopback callers to stop the local UI server.
+            client_ip = self.client_address[0] if self.client_address else ""
+            if client_ip not in ("127.0.0.1", "::1"):
+                return self.send_error(HTTPStatus.FORBIDDEN)
+            self._send_json(HTTPStatus.OK, {"ok": True})
+            threading.Thread(target=self.server.shutdown, daemon=True).start()
+            return
         if path_only.startswith("/api/studio/llm/"):
             return self._handle_llm_post(path_only)
         if path_only == "/api/studio/align-lyrics":
