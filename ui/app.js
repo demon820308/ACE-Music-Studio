@@ -1,5 +1,5 @@
 import { $, state, api, showError } from "/core.js";
-import { initI18n, setLocale, getLocale } from "/i18n.js";
+import { initI18n, setLocale, getLocale, t } from "/i18n.js";
 import { setMode, syncInspireHint, syncInspireInstUI } from "/composer.js";
 import { loadLlmConfig } from "/llm.js";
 import { refreshStatus, reportLaunchIssues } from "/settings.js";
@@ -80,6 +80,52 @@ document.querySelectorAll(".box-resize-handle").forEach((handle) => {
       if (verEl && cfg?.app_version) {
         verEl.textContent = `v${cfg.app_version}`;
         verEl.hidden = false;
+      }
+      const checkBtn = $("btn-ui-check-update");
+      const installBtn = $("btn-ui-install-update");
+      const releaseBtn = $("btn-ui-open-release");
+      const statusEl = $("ui-app-update-status");
+      if (cfg?.update_bridge && checkBtn && installBtn && releaseBtn && statusEl) {
+        checkBtn.hidden = false;
+        checkBtn.addEventListener("click", async () => {
+          checkBtn.disabled = true;
+          installBtn.hidden = true;
+          releaseBtn.hidden = true;
+          statusEl.hidden = false;
+          statusEl.textContent = t("update.checking");
+          try {
+            const info = await api("/api/studio/app-update/check");
+            statusEl.textContent = info?.message || "";
+            if (info?.update_available) {
+              const canAuto = info.install_kind === "windows_nsis" || info.install_kind === "macos_dmg";
+              installBtn.hidden = !canAuto;
+              releaseBtn.hidden = !info.release_url;
+            }
+          } catch (err) {
+            statusEl.textContent = t("update.failed", { err: err?.message || String(err) });
+          } finally {
+            checkBtn.disabled = false;
+          }
+        });
+        installBtn.addEventListener("click", async () => {
+          installBtn.disabled = true;
+          statusEl.hidden = false;
+          statusEl.textContent = t("update.startingInstall");
+          try {
+            await api("/api/studio/app-update/install", { method: "POST" });
+          } catch (err) {
+            statusEl.textContent = t("update.failed", { err: err?.message || String(err) });
+            installBtn.disabled = false;
+          }
+        });
+        releaseBtn.addEventListener("click", async () => {
+          try {
+            await api("/api/studio/app-update/open-release", { method: "POST" });
+          } catch (err) {
+            statusEl.hidden = false;
+            statusEl.textContent = t("update.failed", { err: err?.message || String(err) });
+          }
+        });
       }
     })
     .catch(() => {});

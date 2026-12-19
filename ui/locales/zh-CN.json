@@ -815,5 +815,11 @@
   "sw.mood.dreamy": "梦幻",
   "sw.mood.bittersweet": "苦乐参半",
   "sw.mood.coastal": "海边",
-  "sw.mood.sunday": "周日早晨"
+  "sw.mood.sunday": "周日早晨",
+  "update.check": "检查更新",
+  "update.install": "下载并安装",
+  "update.release": "打开发布页",
+  "update.checking": "正在检查新版本...",
+  "update.startingInstall": "正在切换到更新窗口下载校验...",
+  "update.failed": "更新操作失败：{err}"
 }

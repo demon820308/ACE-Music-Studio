@@ -34,6 +34,7 @@ impl StopReport {
 pub struct ServiceSupervisor {
     ui_process: Option<ManagedProcess>,
     running_ui_url: Option<String>,
+    update_bridge_url: Option<String>,
 }
 
 impl Default for ServiceSupervisor {
@@ -41,11 +42,15 @@ impl Default for ServiceSupervisor {
         Self {
             ui_process: None,
             running_ui_url: None,
+            update_bridge_url: None,
         }
     }
 }
 
 impl ServiceSupervisor {
+    pub fn set_update_bridge_url(&mut self, url: String) {
+        self.update_bridge_url = Some(url);
+    }
     pub fn inspect(cfg: &StudioConfig) -> EnvironmentCheck {
         let os = platform::current_os();
         let arch = platform::current_arch();
@@ -195,6 +200,9 @@ impl ServiceSupervisor {
             let mut ui_cmd = Command::new(&python_path);
             ui_cmd.arg(&ui_server_path);
             apply_portable_env(&mut ui_cmd, &data_dir, &out_dir, cfg);
+            if let Some(bridge_url) = &self.update_bridge_url {
+                ui_cmd.env("ACEMUSIC_UPDATE_BRIDGE_URL", bridge_url);
+            }
             attach_log(&mut ui_cmd, &logs_dir.join("desktop-ui.log"));
             let managed = ManagedProcess::spawn(ui_cmd)?;
             self.ui_process = Some(managed);

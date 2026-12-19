@@ -87,7 +87,7 @@ pub fn open_settings_view(app: &AppHandle) {
     open_settings_view_with_hash(app, "settings");
 }
 
-fn open_settings_view_with_hash(app: &AppHandle, hash: &str) {
+pub(crate) fn open_settings_view_with_hash(app: &AppHandle, hash: &str) {
     if let Some(win) = app.get_webview_window("main") {
         let target = format!("{}#{hash}", desktop_base_url());
         if let Ok(url) = tauri::Url::parse(&target) {

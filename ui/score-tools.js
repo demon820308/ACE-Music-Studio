@@ -1,5 +1,5 @@
 import { Score } from "/score.js";
-import { t } from "/i18n.js";
+import { t, tr } from "/i18n.js";
 import { MelodyEditor } from "/melody-editor.js";
 import { parseMidiToAbc, parseMusicXmlToAbc } from "/score-import.js";
 import { triggerDownload } from "/core.js";
@@ -199,9 +199,20 @@ async function parseScoreFileToAbc(file) {
 const MEDIA_THEMES = ["自拍", "旅途瞬间", "深夜街景", "宠物日常", "夕阳风景"];
 let mediaThemeIdx = 0;
 
+function syncMediaThemeWidth(el) {
+  if (!el) return;
+  const text = el.value || el.placeholder || "";
+  const w = Array.from(text).reduce((sum, ch) => sum + (/[^\x00-\xff]/.test(ch) ? 1.02 : 0.6), 0);
+  el.style.width = `${Math.max(2.5, w + 0.15).toFixed(2)}em`;
+}
+
 export function openMediaSongModal() {
   mediaThemeIdx = (mediaThemeIdx + 1) % MEDIA_THEMES.length;
-  if ($("media-theme-word")) $("media-theme-word").textContent = MEDIA_THEMES[mediaThemeIdx];
+  const themeEl = $("media-theme-word");
+  if (themeEl) {
+    themeEl.value = tr(MEDIA_THEMES[mediaThemeIdx]);
+    syncMediaThemeWidth(themeEl);
+  }
   if ($("media-upload-status")) $("media-upload-status").textContent = "把视频或图片拖到这里";
   $("media-upload-dropzone")?.classList.remove("loading");
   openModal("modal-media-song");
@@ -276,7 +287,7 @@ async function handleMediaUploadFiles(fileList) {
     if (!images.length) throw new Error("请选择图片或视频文件");
     const res = await api("/api/studio/llm/analyze-media", {
       images: images.slice(0, 4),
-      hint: $("media-theme-word")?.textContent || "",
+      hint: ($("media-theme-word")?.value || "").trim(),
     });
     closeAllModals();
     if (state.mode === "inspire" && $("inspire-prompt")) {
@@ -314,6 +325,19 @@ if ($("media-upload-input")) {
     handleMediaUploadFiles(files);
     e.target.value = "";
   };
+}
+if ($("media-theme-word")) {
+  const themeInput = $("media-theme-word");
+  syncMediaThemeWidth(themeInput);
+  themeInput.addEventListener("input", () => syncMediaThemeWidth(themeInput));
+  // Empty theme reads as broken UI; fall back to the current preset on blur.
+  themeInput.addEventListener("blur", () => {
+    if (!themeInput.value.trim()) themeInput.value = tr(MEDIA_THEMES[mediaThemeIdx]);
+    syncMediaThemeWidth(themeInput);
+  });
+  themeInput.addEventListener("keydown", (e) => {
+    if (e.key === "Enter") { e.preventDefault(); themeInput.blur(); }
+  });
 }
 
 if ($("btn-ref-mashup")) {

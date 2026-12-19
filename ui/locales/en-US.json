@@ -815,5 +815,11 @@
   "sw.mood.dreamy": "Dreamy",
   "sw.mood.bittersweet": "Bittersweet",
   "sw.mood.coastal": "Coastal",
-  "sw.mood.sunday": "Sunday morning"
+  "sw.mood.sunday": "Sunday morning",
+  "update.check": "Check Updates",
+  "update.install": "Download & Install",
+  "update.release": "Release Page",
+  "update.checking": "Checking for updates...",
+  "update.startingInstall": "Switching to updater window to download and verify...",
+  "update.failed": "Update failed: {err}"
 }

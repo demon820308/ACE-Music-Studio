@@ -449,7 +449,7 @@
 
   ui.checkAppUpdateBtn.addEventListener("click", runCheckAppUpdate);
 
-  ui.installAppUpdateBtn.addEventListener("click", async () => {
+  async function runInstallAppUpdate() {
     if (!invoke) return;
     setBusy(true);
     setNotice(t("tools.appUpdate.downloading"), "warn");
@@ -460,7 +460,9 @@
     } finally {
       setBusy(false);
     }
-  });
+  }
+
+  ui.installAppUpdateBtn.addEventListener("click", runInstallAppUpdate);
 
   ui.openReleaseBtn.addEventListener("click", async () => {
     if (!invoke || !pendingAppUpdate || !pendingAppUpdate.release_url) return;
@@ -504,7 +506,8 @@
     if (ui.langSelect) ui.langSelect.value = activeLocale;
 
     const wantsUpdateCheck = window.location.hash === "#settings-update";
-    if (window.location.hash === "#settings" || wantsUpdateCheck) {
+    const wantsUpdateInstall = window.location.hash === "#settings-install";
+    if (window.location.hash === "#settings" || wantsUpdateCheck || wantsUpdateInstall) {
       switchTab("settings");
     }
     if (!invoke) {
@@ -549,8 +552,10 @@
       }
       const st = await invoke("get_bootstrap_state");
       const ready = renderState(st);
-      const stayInPanel = window.location.hash === "#settings" || wantsUpdateCheck;
-      if (wantsUpdateCheck) {
+      const stayInPanel = window.location.hash === "#settings" || wantsUpdateCheck || wantsUpdateInstall;
+      if (wantsUpdateInstall && pending && pending.update_available) {
+        await runInstallAppUpdate();
+      } else if (wantsUpdateCheck) {
         runCheckAppUpdate();
       } else if (ready && !st.needs_onboarding && !stayInPanel) {
         await tryLaunch();

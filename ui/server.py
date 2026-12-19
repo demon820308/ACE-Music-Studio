@@ -28,6 +28,7 @@ import llm_assistant
 
 OUT_DIR = Path(os.environ.get("ACEMUSIC_OUT_DIR", str(UI_DIR.parent / "output")))
 BACKEND_URL = os.environ.get("ACEMUSIC_BACKEND_URL", "http://127.0.0.1:23765").rstrip("/")
+UPDATE_BRIDGE_URL = os.environ.get("ACEMUSIC_UPDATE_BRIDGE_URL", "").rstrip("/")
 UI_HOST = os.environ.get("ACEMUSIC_UI_HOST", "127.0.0.1")
 UI_PORT = int(os.environ.get("ACEMUSIC_UI_PORT", "23766"))
 
@@ -1212,13 +1213,44 @@ class StudioHandler(SimpleHTTPRequestHandler):
             # Browser aborted range request or switched tracks mid-stream.
             pass
 
+    def _proxy_update_bridge(self, method: str, bridge_path: str):
+        if not UPDATE_BRIDGE_URL:
+            return self._send_json(HTTPStatus.NOT_FOUND, {"error": "更新桥接未启用（请通过桌面端启动）。"})
+        client_ip = self.client_address[0] if self.client_address else ""
+        if client_ip not in ("127.0.0.1", "::1"):
+            return self.send_error(HTTPStatus.FORBIDDEN)
+        req = urllib.request.Request(f"{UPDATE_BRIDGE_URL}{bridge_path}", method=method)
+        # Bypass any HTTP_PROXY env var for loopback bridge calls.
+        opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+        try:
+            with opener.open(req, timeout=20) as resp:
+                raw = resp.read()
+                self.send_response(resp.status)
+                self.send_header("Content-Type", "application/json; charset=utf-8")
+                self.send_header("Content-Length", str(len(raw)))
+                self.end_headers()
+                self.wfile.write(raw)
+        except urllib.error.HTTPError as err:
+            raw = err.read()
+            self.send_response(err.code)
+            self.send_header("Content-Type", "application/json; charset=utf-8")
+            self.send_header("Content-Length", str(len(raw)))
+            self.end_headers()
+            self.wfile.write(raw)
+        except Exception as err:
+            return self._send_json(HTTPStatus.BAD_GATEWAY, {"error": f"连接桌面端更新服务失败：{err}"})
+
     def do_GET(self):
-        if self.path.split("?", 1)[0] == "/api/studio-config":
+        path_only = self.path.split("?", 1)[0]
+        if path_only == "/api/studio/app-update/check":
+            return self._proxy_update_bridge("GET", "/check")
+        if path_only == "/api/studio-config":
             payload = json.dumps(
                 {
                     "backend_url": BACKEND_URL,
                     "ui_port": UI_PORT,
                     "app_version": os.environ.get("ACEMUSIC_APP_VERSION", ""),
+                    "update_bridge": bool(UPDATE_BRIDGE_URL),
                 },
                 ensure_ascii=False,
             ).encode("utf-8")
@@ -1337,6 +1369,10 @@ class StudioHandler(SimpleHTTPRequestHandler):
 
     def do_POST(self):
         path_only = self.path.split("?", 1)[0]
+        if path_only == "/api/studio/app-update/install":
+            return self._proxy_update_bridge("POST", "/install")
+        if path_only == "/api/studio/app-update/open-release":
+            return self._proxy_update_bridge("POST", "/open-release")
         if path_only == "/api/studio/shutdown":
             # Only allow loopback callers to stop the local UI server.
             client_ip = self.client_address[0] if self.client_address else ""

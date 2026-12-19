@@ -378,7 +378,7 @@ async fn install_app_update(app: AppHandle, state: State<'_, AppState>) -> Resul
             .supervisor
             .lock()
             .unwrap()
-            .stop_all_and_wait(&cfg_stop, Duration::from_secs(10))
+            .stop_all_and_wait(&cfg_stop, Duration::from_secs(30))
     })
     .await
     .map_err(|e| format!("停止后台服务任务异常：{e}"))?;
@@ -401,6 +401,114 @@ async fn install_app_update(app: AppHandle, state: State<'_, AppState>) -> Resul
     updater::launch_verified_installer(&installer_path, kind)?;
     app.exit(0);
     Ok(installer_path.to_string_lossy().to_string())
+}
+
+fn start_update_bridge(app: AppHandle) -> Option<String> {
+    use std::io::{Read, Write};
+    use std::net::TcpListener;
+
+    let listener = TcpListener::bind("127.0.0.1:0").ok()?;
+    let port = listener.local_addr().ok()?.port();
+    let url = format!("http://127.0.0.1:{port}");
+
+    std::thread::spawn(move || {
+        for stream in listener.incoming().flatten() {
+            let app = app.clone();
+            std::thread::spawn(move || {
+                let mut stream = stream;
+                let _ = stream.set_read_timeout(Some(Duration::from_secs(2)));
+                let mut buf = [0u8; 2048];
+                let n = match stream.read(&mut buf) {
+                    Ok(n) if n > 0 => n,
+                    _ => return,
+                };
+                let req = String::from_utf8_lossy(&buf[..n]);
+                let first_line = req.lines().next().unwrap_or("");
+                let mut parts = first_line.split_whitespace();
+                let method = parts.next().unwrap_or("");
+                let path = parts.next().unwrap_or("").split('?').next().unwrap_or("");
+
+                let (status, body) = match (method, path) {
+                    ("GET", "/check") => {
+                        let state = app.state::<AppState>();
+                        let cfg = state.config.lock().unwrap().clone();
+                        match updater::check_app_update(&cfg) {
+                            Ok(info) => {
+                                if info.update_available {
+                                    if let Some(ver) = &info.latest_version {
+                                        set_tray_update_tooltip(&app, ver);
+                                    }
+                                    *state.pending_app_update.lock().unwrap() = Some(info.clone());
+                                } else {
+                                    *state.pending_app_update.lock().unwrap() = None;
+                                }
+                                (
+                                    "200 OK",
+                                    serde_json::to_string(&info)
+                                        .unwrap_or_else(|_| "{}".to_string()),
+                                )
+                            }
+                            Err(err) => (
+                                "502 Bad Gateway",
+                                serde_json::json!({ "error": err }).to_string(),
+                            ),
+                        }
+                    }
+                    ("POST", "/install") => {
+                        let has_update = app
+                            .state::<AppState>()
+                            .pending_app_update
+                            .lock()
+                            .unwrap()
+                            .as_ref()
+                            .is_some_and(|i| i.update_available);
+                        if !has_update {
+                            (
+                                "400 Bad Request",
+                                serde_json::json!({ "error": "请先检查更新并确认有新版本。" }).to_string(),
+                            )
+                        } else {
+                            tray::open_settings_view_with_hash(&app, "settings-install");
+                            (
+                                "200 OK",
+                                serde_json::json!({ "ok": true }).to_string(),
+                            )
+                        }
+                    }
+                    ("POST", "/open-release") => {
+                        let release_url = app
+                            .state::<AppState>()
+                            .pending_app_update
+                            .lock()
+                            .unwrap()
+                            .as_ref()
+                            .map(|i| i.release_url.clone())
+                            .unwrap_or_else(updater::releases_page_url);
+                        match platform::process::open_external_url(&release_url) {
+                            Ok(()) => ("200 OK", serde_json::json!({ "ok": true }).to_string()),
+                            Err(err) => (
+                                "500 Internal Server Error",
+                                serde_json::json!({ "error": err }).to_string(),
+                            ),
+                        }
+                    }
+                    _ => (
+                        "404 Not Found",
+                        serde_json::json!({ "error": "Not found" }).to_string(),
+                    ),
+                };
+
+                let resp = format!(
+                    "HTTP/1.1 {status}\r\nContent-Type: application/json; charset=utf-8\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                let _ = stream.write_all(resp.as_bytes());
+                let _ = stream.flush();
+            });
+        }
+    });
+
+    Some(url)
 }
 
 #[tauri::command]
@@ -450,6 +558,14 @@ pub fn run() {
                 platform::paths::set_resource_dir(res_dir);
             }
             tray::setup_tray(app.handle())?;
+
+            if let Some(bridge_url) = start_update_bridge(app.handle().clone()) {
+                app.state::<AppState>()
+                    .supervisor
+                    .lock()
+                    .unwrap()
+                    .set_update_bridge_url(bridge_url);
+            }
 
             // Silent background update check on startup; notifies only when a newer version exists.
             let handle = app.handle().clone();
