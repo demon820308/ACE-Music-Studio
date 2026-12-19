@@ -4,13 +4,14 @@ use tauri::{
     AppHandle, Manager,
 };
 
-use crate::{platform, AppState};
+use crate::{menu_text, platform, AppState};
 
 pub fn setup_tray(app: &AppHandle) -> tauri::Result<()> {
-    let show_item = MenuItem::with_id(app, "show", "显示 ACE Music Studio", true, None::<&str>)?;
-    let settings_item = MenuItem::with_id(app, "settings", "设置与环境管理", true, None::<&str>)?;
-    let open_out_item = MenuItem::with_id(app, "open_output", "打开作品目录", true, None::<&str>)?;
-    let quit_item = MenuItem::with_id(app, "quit", "彻底退出并释放显存", true, None::<&str>)?;
+    let txt = menu_text::tray_text();
+    let show_item = MenuItem::with_id(app, "show", &txt.show, true, None::<&str>)?;
+    let settings_item = MenuItem::with_id(app, "settings", &txt.settings, true, None::<&str>)?;
+    let open_out_item = MenuItem::with_id(app, "open_output", &txt.open_output, true, None::<&str>)?;
+    let quit_item = MenuItem::with_id(app, "quit", &txt.quit, true, None::<&str>)?;
     let menu = Menu::with_items(
         app,
         &[&show_item, &settings_item, &open_out_item, &quit_item],
@@ -18,7 +19,7 @@ pub fn setup_tray(app: &AppHandle) -> tauri::Result<()> {
 
     let mut builder = TrayIconBuilder::new()
         .menu(&menu)
-        .tooltip("ACE Music Studio")
+        .tooltip(&txt.tooltip)
         .on_menu_event(|app, event| match event.id.as_ref() {
             "show" => show_main_window(app),
             "settings" => open_settings_view(app),

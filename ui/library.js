@@ -1,4 +1,5 @@
 import { state, $, api, fmtTime, audio, SVG_PAUSE, SVG_PLAY, SOURCE_LABEL, fmtMeter, SVG_LIKE, SVG_DISLIKE, SVG_SHARE, SVG_NOTE, SVG_DL, SVG_MORE, showDialog, showError, toast, triggerDownload } from "/core.js";
+import { t } from "/i18n.js";
 import { openDetail, playAudioSafe } from "/player-detail.js";
 import { setRunningUI, pollEvents, songDrag, setReference } from "/composer.js";
 import { openStemsModal } from "/audio-tools.js";
@@ -440,7 +441,7 @@ $("song-ctx-menu")?.addEventListener("click", async (e) => {
   } else if (action === "detail") {
     await openDetail(song.id, false);
   } else if (action === "delete") {
-    const ok = await showDialog({ title: "删除作品", message: `确定删除“${song.title || "未命名作品"}”吗？删除后无法恢复。` });
+    const ok = await showDialog({ title: t("lib.deleteTitle"), message: t("lib.deleteConfirm", { name: song.title || t("lib.untitled") }) });
     if (!ok) return;
     try {
       await api("/api/library", { action: "delete_song", id: song.id });

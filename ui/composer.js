@@ -1,4 +1,5 @@
 import { state, $, activeModel, supportsReference, showError, fmtTime, SOURCE_LABEL, closeAllModals, onModalClose, openModal, api, SONG_DRAG_TYPE, isWholeSongModel, supportsStreaming, showDialog, toast, triggerDownload } from "/core.js";
+import { t } from "/i18n.js";
 import { syncYue2CoverState, openSettingsModal } from "/settings.js";
 import { applyMashupSelection, openScoreUploadModal, renderMashupChips, openMediaSongModal } from "/score-tools.js";
 import { openRecordModal, makeWaveBars, openKeyboardModal } from "/audio-tools.js";
@@ -59,7 +60,7 @@ function syncCoverStyleUI() {
 
 export function setMode(mode) {
   if (mode === "cover" && !supportsReference()) {
-    showError(`${MODEL_LABELS[activeModel()] || activeModel()} 不支持翻唱参考音频`);
+    showError(t("comp.coverUnsupported", { model: MODEL_LABELS[activeModel()] || activeModel() }));
     mode = "create";
   }
   state.mode = mode;
@@ -118,7 +119,7 @@ function updatePickConfirmBtn() {
   if (btn) {
     const n = pickModalState.selectedIds.length;
     btn.disabled = n < 2;
-    btn.textContent = `完成 (${n}/${pickModalState.maxSelect})`;
+    btn.textContent = t("comp.pickDone", { n, max: pickModalState.maxSelect });
   }
   if ($("pick-song-upload-btn")) {
     $("pick-song-upload-btn").disabled = isMashup && pickModalState.selectedIds.length >= pickModalState.maxSelect;
@@ -293,7 +294,7 @@ if ($("btn-pick-confirm")) {
 $("quick-cover").onclick = (e) => {
   e.stopPropagation();
   if (!supportsReference()) {
-    showError(`${MODEL_LABELS[activeModel()] || activeModel()} 不支持翻唱参考音频`);
+    showError(t("comp.coverUnsupported", { model: MODEL_LABELS[activeModel()] || activeModel() }));
     return;
   }
   const menu = $("audio-add-menu");
@@ -712,7 +713,7 @@ function scoreReference(ref) {
 
 export async function setReference(song, targetMode = "cover") {
   if (!supportsReference()) {
-    showError(`${MODEL_LABELS[activeModel()] || activeModel()} 不支持翻唱参考音频`);
+    showError(t("comp.coverUnsupported", { model: MODEL_LABELS[activeModel()] || activeModel() }));
     return;
   }
   const direct = activeModel() === "ace-step-1.5";
@@ -843,7 +844,7 @@ export async function uploadAudioFile(file, useAsCover = false, forcedMode = nul
       const data = await uploadWithProgress(file, (loaded, total) => {
         if (state.reference !== ref) return;
         const pct = Math.min(100, Math.floor((100 * loaded) / total));
-        $("ref-status").textContent = `上传中 ${pct}%`;
+        $("ref-status").textContent = t("comp.uploadingPct", { pct });
         if (state.mode !== "inspire" || state.isRunning) {
           $("progress-wrap").hidden = false;
           setProgress("正在上传参考音频...", loaded, total);
@@ -1299,7 +1300,7 @@ $("btn-generate").onclick = async () => {
   if (needsRef) {
     if (!supportsReference(model)) {
       setRunningUI(false);
-      showError(`${MODEL_LABELS[model] || model} 不支持翻唱参考音频`);
+      showError(t("comp.coverUnsupported", { model: MODEL_LABELS[model] || model }));
       return;
     }
     const ref = state.reference;
@@ -1471,7 +1472,7 @@ function renderPromptList() {
       del.className = "pill-btn sm danger-soft";
       del.textContent = "删除";
       del.onclick = async () => {
-        const ok = await showDialog({ title: "删除提示词", message: `确定删除「${r.name || "该提示词"}」吗？` });
+        const ok = await showDialog({ title: t("comp.delPromptTitle"), message: t("comp.delPromptConfirm", { name: r.name || t("comp.thisPrompt") }) });
         if (!ok) return;
         await api("/api/prompts", { action: "delete", id: r.id });
         await ensurePromptsLoaded();

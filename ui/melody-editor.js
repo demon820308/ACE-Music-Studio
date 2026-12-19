@@ -1,6 +1,7 @@
 // Full-featured Piano Roll Melody & Chord Editor with lossless ABC parser/serializer,
 // Web Audio synth (vocal + instrument + chord backing + metronome), QWERTY & Web MIDI live recording.
 import { showDialog, triggerDownload } from "/core.js";
+import { t } from "/i18n.js";
 
 const TICKS_PER_BEAT = 8; // L:1/32 => quarter note = 8 ticks
 const MIN_MIDI = 36;      // C2
@@ -1698,7 +1699,7 @@ export class MelodyEditor {
         }
       } else if (y < 22) {
         const bar = Math.max(0, Math.floor(tick / meterInfo.barTicks));
-        const name = await showDialog({ title: "插入段落", message: `在第 ${bar + 1} 小节插入段落（如 Intro, Verse, Chorus, Bridge, Outro）：`, inputDefault: "Chorus" });
+        const name = await showDialog({ title: t("me.insertSection"), message: t("me.insertSectionPrompt", { bar: bar + 1 }), inputDefault: "Chorus" });
         if (name && name.trim()) {
           this._pushHistory();
           this.model.sections = this.model.sections.filter((s) => s.bar !== bar);
@@ -1883,8 +1884,8 @@ export class MelodyEditor {
             else if (cmd === 0x80 || (cmd === 0x90 && data2 === 0)) this._liveKeyUp(data1);
           };
         }
-        const txt = inputs.length ? `已连接 ${inputs.length} 台 MIDI 设备` : "未检测到 MIDI 键盘";
-        if (statusEl) statusEl.textContent = `MIDI 键盘：${txt}`;
+        const txt = inputs.length ? t("me.midiConnected", { n: inputs.length }) : t("me.midiNone");
+        if (statusEl) statusEl.textContent = t("me.midiStatus", { status: txt });
         if (tagEl) tagEl.textContent = inputs.length ? ` · MIDI: ${inputs[0].name}` : "";
       };
       bindInputs();

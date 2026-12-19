@@ -1,4 +1,5 @@
 import { Score } from "/score.js";
+import { t } from "/i18n.js";
 import { MelodyEditor } from "/melody-editor.js";
 import { parseMidiToAbc, parseMusicXmlToAbc } from "/score-import.js";
 import { triggerDownload } from "/core.js";
@@ -219,7 +220,7 @@ function imageFileToDataUrl(file, maxSide = 1024) {
       c.getContext("2d").drawImage(img, 0, 0, c.width, c.height);
       resolve(c.toDataURL("image/jpeg", 0.85));
     };
-    img.onerror = () => { URL.revokeObjectURL(url); reject(new Error(`无法读取图片：${file.name}`)); };
+    img.onerror = () => { URL.revokeObjectURL(url); reject(new Error(t("score.err.readImage", { name: file.name }))); };
     img.src = url;
   });
 }
@@ -249,7 +250,7 @@ function videoFileToKeyframes(file, maxFrames = 3) {
       URL.revokeObjectURL(url);
       resolve(frames);
     };
-    v.onerror = () => { URL.revokeObjectURL(url); reject(new Error(`无法读取视频：${file.name}`)); };
+    v.onerror = () => { URL.revokeObjectURL(url); reject(new Error(t("score.err.readVideo", { name: file.name }))); };
     v.src = url;
   });
 }
@@ -592,7 +593,7 @@ function applySwChordsToRef(openEditor = false) {
   $("cover-dropzone").hidden = true;
   $("ref-active").hidden = false;
   $("ref-title").textContent = state.reference.title;
-  $("ref-status").textContent = `写歌助手和弦就绪 · ${swState.bars} 小节`;
+  $("ref-status").textContent = t("score.swChordsReady", { bars: swState.bars });
   $("ref-shift-row").hidden = false;
   renderMashupChips();
   renderRefCardVisuals(state.reference);

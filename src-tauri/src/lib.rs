@@ -1,6 +1,7 @@
 pub mod config;
 pub mod diagnostics;
 pub mod installer;
+pub mod menu_text;
 pub mod platform;
 pub mod supervisor;
 pub mod tray;

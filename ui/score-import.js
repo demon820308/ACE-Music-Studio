@@ -1,4 +1,5 @@
 // Zero-dependency MIDI (.mid/.midi) and MusicXML (.xml/.musicxml) -> ABC converter
+import { t } from "/i18n.js";
 
 const NOTE_NAMES_SHARP = ["C", "^C", "D", "^D", "E", "F", "^F", "G", "^G", "A", "^A", "B"];
 const FIFTHS_MAJOR = ["Cb", "Gb", "Db", "Ab", "Eb", "Bb", "F", "C", "G", "D", "A", "E", "B", "F#", "C#"];
@@ -82,16 +83,16 @@ function quantizeNotesToEvents(notes, ticksPerQuarter, barEighths) {
   return events;
 }
 
-export function parseMidiToAbc(arrayBuffer, title = "导入 MIDI 乐谱") {
+export function parseMidiToAbc(arrayBuffer, title = t("score.import.midiTitle")) {
   const bytes = arrayBuffer instanceof Uint8Array ? arrayBuffer : new Uint8Array(arrayBuffer);
   const view = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
   if (bytes.length < 14 || String.fromCharCode(...bytes.slice(0, 4)) !== "MThd") {
-    throw new Error("无效的 MIDI 文件头 (缺少 MThd)");
+    throw new Error(t("score.import.invalidMidiHeader"));
   }
   const hdrLen = view.getUint32(4);
   const numTracks = view.getUint16(10);
   const division = view.getUint16(12);
-  if (division & 0x8000) throw new Error("暂不支持 SMPTE 时间码格式的 MIDI");
+  if (division & 0x8000) throw new Error(t("score.import.unsupportedSmpte"));
   const tpqn = division || 480;
 
   let offset = 8 + hdrLen;
@@ -172,7 +173,7 @@ export function parseMidiToAbc(arrayBuffer, title = "导入 MIDI 乐谱") {
     offset = end;
   }
 
-  if (!trackNotes.length) throw new Error("MIDI 文件中未检测到有效音符轨道");
+  if (!trackNotes.length) throw new Error(t("score.import.noMidiNotes"));
   // Pick the track with the most notes
   trackNotes.sort((a, b) => b.length - a.length);
   const barEighths = Math.max(2, Math.round((num * 8) / den));
@@ -183,13 +184,13 @@ export function parseMidiToAbc(arrayBuffer, title = "导入 MIDI 乐谱") {
 
 const STEP_SEMI = { C: 0, D: 2, E: 4, F: 5, G: 7, A: 9, B: 11 };
 
-export function parseMusicXmlToAbc(xmlText, title = "导入 MusicXML 乐谱", DomParserCtor = globalThis.DOMParser) {
-  if (!DomParserCtor) throw new Error("当前环境缺少 DOMParser");
+export function parseMusicXmlToAbc(xmlText, title = t("score.import.xmlTitle"), DomParserCtor = globalThis.DOMParser) {
+  if (!DomParserCtor) throw new Error(t("score.import.noDomParser"));
   const doc = new DomParserCtor().parseFromString(xmlText, "application/xml");
-  if (doc.querySelector("parsererror")) throw new Error("MusicXML 解析失败：XML 格式无效");
+  if (doc.querySelector("parsererror")) throw new Error(t("score.import.invalidXml"));
 
   const part = doc.querySelector("part");
-  if (!part) throw new Error("MusicXML 中未找到 <part> 声部");
+  if (!part) throw new Error(t("score.import.noXmlPart"));
 
   const workTitle = doc.querySelector("work-title")?.textContent?.trim()
     || doc.querySelector("movement-title")?.textContent?.trim()
@@ -262,7 +263,7 @@ export function parseMusicXmlToAbc(xmlText, title = "导入 MusicXML 乐谱", Do
     }
   }
 
-  if (!rawNotes.length) throw new Error("MusicXML 中未检测到有效音符");
+  if (!rawNotes.length) throw new Error(t("score.import.noXmlNotes"));
   const barEighths = Math.max(2, Math.round((num * 8) / den));
   const events = quantizeNotesToEvents(rawNotes, divisions, barEighths);
   const body = formatAbcBody(events, barEighths, lyrics);

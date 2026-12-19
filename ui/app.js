@@ -1,4 +1,5 @@
 import { $, state, api, showError } from "/core.js";
+import { initI18n, setLocale, getLocale } from "/i18n.js";
 import { setMode, syncInspireHint, syncInspireInstUI } from "/composer.js";
 import { loadLlmConfig } from "/llm.js";
 import { refreshStatus, reportLaunchIssues } from "/settings.js";
@@ -55,24 +56,32 @@ document.querySelectorAll(".box-resize-handle").forEach((handle) => {
   });
 });
 
-// Init
-api("/api/studio-config")
-  .then((cfg) => {
-    if (cfg?.backend_url) {
-      document.querySelectorAll("a[data-backend-link]").forEach((a) => {
-        a.href = cfg.backend_url.replace(/\/+$/, "") + "/";
-      });
-    }
-  })
-  .catch(() => {});
-const savedMode = (() => { try { return localStorage.getItem("acemusic_mode"); } catch { return null; } })();
-setMode(["inspire", "create", "cover", "retake"].includes(savedMode) ? savedMode : "inspire");
-syncInspireHint();
-syncInspireInstUI();
-loadLlmConfig();
-refreshStatus();
-api("/api/launch").then(reportLaunchIssues).catch(() => {});
-syncFilterUI();
-loadLibrary().catch((err) => showError(err.message));
-setInterval(refreshStatus, 15000);
+// Init i18n first so DOM and dynamic modules render in the active locale.
+(async () => {
+  await initI18n();
+  const langSelect = $("ui-lang-select");
+  if (langSelect) {
+    langSelect.value = getLocale();
+    langSelect.addEventListener("change", () => setLocale(langSelect.value));
+  }
+  api("/api/studio-config")
+    .then((cfg) => {
+      if (cfg?.backend_url) {
+        document.querySelectorAll("a[data-backend-link]").forEach((a) => {
+          a.href = cfg.backend_url.replace(/\/+$/, "") + "/";
+        });
+      }
+    })
+    .catch(() => {});
+  const savedMode = (() => { try { return localStorage.getItem("acemusic_mode"); } catch { return null; } })();
+  setMode(["inspire", "create", "cover", "retake"].includes(savedMode) ? savedMode : "inspire");
+  syncInspireHint();
+  syncInspireInstUI();
+  loadLlmConfig();
+  refreshStatus();
+  api("/api/launch").then(reportLaunchIssues).catch(() => {});
+  syncFilterUI();
+  loadLibrary().catch((err) => showError(err.message));
+  setInterval(refreshStatus, 15000);
+})();
 

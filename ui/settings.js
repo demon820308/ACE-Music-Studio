@@ -1,4 +1,5 @@
 import { $, activeModel, state, isWholeSongModel, WHOLE_SONG_MODELS, supportsStreaming, supportsReference, api, MODEL_LABELS, showError, toast, openModal, audio, showDialog } from "/core.js";
+import { t } from "/i18n.js";
 import { clearReference, setMode } from "/composer.js";
 import { loadLlmConfig } from "/llm.js";
 
@@ -106,7 +107,7 @@ export async function refreshStatus() {
     $("txt-service").textContent = isReady ? "就绪" : (info.readiness || "启动中");
     $("txt-device").textContent = `${modelName}${prec} · ${info.audio_device || ""}`.trim();
     if ($("txt-rail-model")) $("txt-rail-model").textContent = `${modelName}${prec}`.trim();
-    if ($("btn-rail-model")) $("btn-rail-model").title = `当前模型：${`${modelName}${prec}`.trim()}（点击查看或切换）`;
+    if ($("btn-rail-model")) $("btn-rail-model").title = t("settings.currentModelTitle", { model: `${modelName}${prec}`.trim() });
     syncLoraBadge(info.lora);
     syncModelFormUI(info);
   } catch {
@@ -129,7 +130,7 @@ export async function refreshStatus() {
   const overallText = serviceState !== "ok" ? serviceLabel : (coverReady ? "引擎就绪" : "扒谱未就绪");
   $("dot-overall").className = `dot ${overallState}`;
   $("txt-overall").textContent = overallText;
-  $("btn-status-pill").title = `引擎状态：${overallText}（点击查看详情）`;
+  $("btn-status-pill").title = t("settings.engineStatusTitle", { status: overallText });
 }
 
 function setStatusPopoverOpen(open) {
@@ -214,10 +215,10 @@ async function switchModelFromRail(item, installed) {
       showError("当前以命令行参数固定了模型，需修改启动参数后切换。");
       return;
     }
-    const warn = installed === false ? `\n注意：${item.label} 当前显示未安装，切换可能导致启动失败。` : "";
+    const warn = installed === false ? t("settings.modelNotInstalledWarn", { label: item.label }) : "";
     const ok = await showDialog({
-      title: `切换到 ${item.label}`,
-      message: `切换模型需要保存配置并重启本地推理服务，确定继续吗？${warn}`,
+      title: t("settings.switchModelTitle", { label: item.label }),
+      message: t("settings.switchModelMsg", { warn }),
     });
     if (!ok) return;
     const nextLaunch = { mode: "auto", ...(launch?.saved || {}), model: item.id };
@@ -227,7 +228,7 @@ async function switchModelFromRail(item, installed) {
       nextLaunch.step_dit = nextLaunch.step_dit || "xl-sft";
     }
     await api("/api/settings", { launch: nextLaunch });
-    toast(`正在切换到 ${item.label}，服务重启中...`);
+    toast(t("settings.switchingModel", { label: item.label }));
     waitForServiceRestart();
   } catch (err) {
     showError(err.message);
@@ -439,7 +440,7 @@ $("btn-lora-refresh").onclick = async () => {
   try {
     _loraLibCache = await api("/api/studio/loras");
     renderLoraLibrary(_loraLibCache);
-    $("lora-status").textContent = `已刷新，共发现 ${_loraLibCache.items?.length || 0} 个可用项`;
+    $("lora-status").textContent = t("settings.loraRefreshed", { n: _loraLibCache.items?.length || 0 });
   } catch (err) { $("lora-status").textContent = err.message; }
 };
 $("btn-lora-import").onclick = () => $("lora-file-input")?.click();
@@ -461,7 +462,7 @@ $("lora-file-input").onchange = async (e) => {
     $("lora-path").value = data.path;
     _loraLibCache = await api("/api/studio/loras").catch(() => _loraLibCache);
     renderLoraLibrary(_loraLibCache);
-    $("lora-status").textContent = `已导入到 ${data.path}，点击「加载应用」即可挂载`;
+    $("lora-status").textContent = t("settings.loraImported", { path: data.path });
   } catch (err) {
     $("lora-status").textContent = err.message;
   } finally {
@@ -525,7 +526,7 @@ function renderLogEntries() {
 
   const errCount = _logEntries.filter((e) => e.level === "error").length;
   const warnCount = _logEntries.filter((e) => e.level === "warn").length;
-  $("logs-summary").textContent = `共 ${_logEntries.length} 条 · 错误 ${errCount} · 警告 ${warnCount}`;
+  $("logs-summary").textContent = t("settings.logsSummary", { total: _logEntries.length, err: errCount, warn: warnCount });
 
   list.innerHTML = "";
   if (!filtered.length) {
@@ -589,7 +590,7 @@ async function loadStudioLogs() {
     renderLogEntries();
   } catch (err) {
     $("logs-summary").textContent = "";
-    list.innerHTML = `<div class="log-empty">读取失败：${err.message}</div>`;
+    list.innerHTML = `<div class="log-empty">${t("settings.logsReadFailed", { err: err.message })}</div>`;
   }
 }
 
@@ -620,7 +621,7 @@ $("btn-logs-copy").onclick = async () => {
     btn.textContent = "已复制";
     setTimeout(() => { btn.textContent = "复制"; }, 1200);
   } catch (err) {
-    showError(`复制失败：${err.message}`);
+    showError(t("settings.copyFailed", { err: err.message }));
   }
 };
 

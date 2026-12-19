@@ -1,4 +1,5 @@
 import { state, api, $, fmtShortDate, fmtTime, audio, toast, showError, SVG_PLAY, SVG_LOADING, SVG_PAUSE, SVG_MUTE, SVG_VOL, showDialog, triggerDownload } from "/core.js";
+import { t } from "/i18n.js";
 import { renderLibrary, loadLibrary, filteredSessions, openSongContextMenu } from "/library.js";
 import { syncRetakeVisibility } from "/settings.js";
 import { setReference, setMode, syncStyleChips, setRunningUI, pollEvents } from "/composer.js";
@@ -102,7 +103,7 @@ export async function openDetail(id, autoplay = false) {
           editor.hidden = true;
           $("detail-lyrics").hidden = false;
         } catch (err) {
-          toast(`保存失败: ${err.message || err}`, "err");
+          toast(t("detail.saveFailed", { err: err.message || err }), "err");
         }
       };
     }
@@ -115,7 +116,7 @@ export async function openDetail(id, autoplay = false) {
         try {
           await applySavedLyrics(await f.text());
         } catch (err) {
-          toast(`导入失败: ${err.message || err}`, "err");
+          toast(t("detail.importFailed", { err: err.message || err }), "err");
         }
       };
     }
@@ -162,7 +163,7 @@ export async function openDetail(id, autoplay = false) {
     }
     $("detail-trace").textContent = evs.length
       ? evs.map((e) => `[${e.event || "log"}] ${e.message || e.stage || JSON.stringify(e)}`).join("\n")
-      : `状态: ${detail.status || "—"}`;
+      : t("detail.statusLine", { status: detail.status || "—" });
 
     $("copy-plan").onclick = () => navigator.clipboard?.writeText(planText);
     $("copy-caption").onclick = () => navigator.clipboard?.writeText(cap);
@@ -514,7 +515,7 @@ function renderDetailLyrics(id, rawLyrics, durationSec, title, sub) {
         toast("歌词自动对齐完成", "ok");
       }
     } catch (err) {
-      toast(`对齐失败: ${err.message || err}`, "err");
+      toast(t("detail.alignFailed", { err: err.message || err }), "err");
     } finally {
       alignBtn.disabled = false;
       if (!ok) alignBtn.textContent = prevText;
@@ -644,7 +645,7 @@ export function playAudioSafe() {
   ensurePlayingLyricsVisible();
   audio.play().catch((err) => {
     if (err?.name !== "AbortError") {
-      showError(`播放失败：${err?.message || "音频无法加载"}`);
+      showError(t("detail.playFailed", { err: err?.message || t("detail.audioLoadErr") }));
       setPlayButtonsState(SVG_PLAY);
     }
   });
@@ -821,7 +822,7 @@ $("cover-upload-input").onchange = async (e) => {
       headers: { "Content-Type": file.type || "image/png" },
       body: file,
     });
-    if (!res.ok) throw new Error(`上传封面失败 (${res.status})`);
+    if (!res.ok) throw new Error(t("detail.coverUploadFailed", { status: res.status }));
     await openDetail(state.activeId, false);
     await loadLibrary();
   } catch (err) { showError(err.message); }

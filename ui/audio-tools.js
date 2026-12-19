@@ -1,4 +1,5 @@
 import { $, SVG_PAUSE, SVG_PLAY, audio, showError, openModal, api, closeAllModals, onModalClose, state, triggerDownload } from "/core.js";
+import { t } from "/i18n.js";
 import { uploadAudioFile, setMode, renderRefCardVisuals, syncInspireHint } from "/composer.js";
 
 const stemsAudio = new Audio();
@@ -213,7 +214,7 @@ $("btn-stems-extract").onclick = async () => {
       renderStemsTracks();
     }
   } catch (err) {
-    stEl.textContent = `分轨失败：${err.message}`;
+    stEl.textContent = t("audio.stemsFailed", { err: err.message });
   } finally {
     btn.disabled = false;
     btn.textContent = stemsState.stems.length ? "重新分轨" : "分轨";
@@ -282,7 +283,7 @@ async function populateMicDevices() {
     mics.forEach((d, i) => {
       const opt = document.createElement("option");
       opt.value = d.deviceId;
-      opt.textContent = d.label || `输入 ${i + 1} · 麦克风`;
+      opt.textContent = d.label || t("audio.micInput", { n: i + 1 });
       sel.appendChild(opt);
     });
     if (prev && mics.some((m) => m.deviceId === prev)) sel.value = prev;
@@ -387,7 +388,7 @@ async function toggleMicRecording() {
     }, 200);
   } catch (err) {
     $("record-status").hidden = false;
-    $("record-status").textContent = `无法打开麦克风：${err.message}`;
+    $("record-status").textContent = t("audio.micOpenFailed", { err: err.message });
   }
 }
 
@@ -506,7 +507,7 @@ function kbNoteOff(midi, keyChar = null) {
     const rec = kbRecState.activeRec.get(midi);
     kbRecState.activeRec.delete(midi);
     kbRecState.notes.push({ midi: rec.midi, startMs: rec.startMs, durMs: Math.max(120, (Date.now() - kbRecState.startedAt) - rec.startMs) });
-    if ($("kb-rec-notes-info")) $("kb-rec-notes-info").textContent = `已录制 ${kbRecState.notes.length} 个音符`;
+    if ($("kb-rec-notes-info")) $("kb-rec-notes-info").textContent = t("audio.recordedNotes", { n: kbRecState.notes.length });
   }
 }
 
@@ -639,7 +640,7 @@ $("btn-kb-use").onclick = () => {
   $("cover-dropzone").hidden = true;
   $("ref-active").hidden = false;
   $("ref-title").textContent = state.reference.title;
-  $("ref-status").textContent = `已录制键盘旋律 (${kbRecState.notes.length} 音符 · ${durSec}s)`;
+  $("ref-status").textContent = t("audio.kbMelodyReady", { n: kbRecState.notes.length, sec: durSec });
   $("ref-shift-row").hidden = false;
   renderRefCardVisuals(state.reference);
   if ($("inspire-prompt") && !$("inspire-prompt").value.trim()) {

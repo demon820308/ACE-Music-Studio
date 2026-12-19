@@ -1,3 +1,4 @@
+import { t } from "/i18n.js";
 import {
   $,
   state,
@@ -160,14 +161,14 @@ export function canAiRetakeSong(song = rs.song, detail = rs.detail) {
   if (isWholeSongModel()) {
     return {
       ok: false,
-      reason: `当前模型 ${MODEL_LABELS[activeModel()] || activeModel()} 为整曲模型，不支持 AI 续写重绘（可使用「同曲克隆修复」或「切片 / 参考」）。`,
+      reason: t("retake.wholeModelUnsupported", { model: MODEL_LABELS[activeModel()] || activeModel() }),
     };
   }
   const recordedModel = detail?.options?.model || song?.model;
   if (recordedModel && WHOLE_SONG_MODELS.has(recordedModel)) {
     return {
       ok: false,
-      reason: `该作品由整曲模型 (${MODEL_LABELS[recordedModel] || recordedModel}) 生成，不支持 AI 续写重绘（可使用「同曲克隆修复」或「切片 / 参考」）。`,
+      reason: t("retake.recordedWholeModelUnsupported", { model: MODEL_LABELS[recordedModel] || recordedModel }),
     };
   }
   if (detail?.options?.music === false) {
@@ -812,7 +813,7 @@ function syncInputsFromState() {
   if ($("slice-end")) $("slice-end").value = fmtPrecise(rs.sliceEnd);
   if ($("retake-slice-info")) {
     const span = Math.max(0, rs.sliceEnd - rs.sliceStart).toFixed(2);
-    $("retake-slice-info").textContent = `当前轨道：${TRACK_LABELS[rs.track] || rs.track} · 选区 ${fmtPrecise(rs.sliceStart)} - ${fmtPrecise(rs.sliceEnd)}（共 ${span}s）`;
+    $("retake-slice-info").textContent = t("retake.sliceInfo", { track: TRACK_LABELS[rs.track] || rs.track, start: fmtPrecise(rs.sliceStart), end: fmtPrecise(rs.sliceEnd), span });
   }
   drawWaveform();
 }
@@ -1069,7 +1070,7 @@ async function pollUntilDone(sessionId, timeoutMs = 600000) {
     const d = await api(`/api/sessions/${sessionId}`);
     if (d.status === "done" || d.status === "completed") return d;
     if (["failed", "error", "cancelled", "stopped"].includes(d.status)) {
-      throw new Error(d.error || `重绘任务结束 (${d.status})`);
+      throw new Error(d.error || t("retake.taskEnded", { status: d.status }));
     }
     await new Promise((r) => setTimeout(r, 1200));
   }
@@ -1720,7 +1721,7 @@ function bindRetakeStudioEvents() {
     });
     if (!res.ok) {
       const data = await res.json().catch(() => ({}));
-      throw new Error(data.error || `切片失败 (${res.status})`);
+      throw new Error(data.error || t("retake.sliceFailed", { status: res.status }));
     }
     return res.blob();
   }

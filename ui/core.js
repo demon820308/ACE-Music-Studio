@@ -1,3 +1,4 @@
+import { t, tr, getLocale } from "/i18n.js";
 export const $ = (id) => document.getElementById(id);
 
 export const state = {
@@ -53,7 +54,9 @@ export const fmtShortDate = (ts) => {
   if (!ts) return null;
   const d = new Date(typeof ts === "number" && ts < 1e12 ? ts * 1000 : ts);
   if (Number.isNaN(d.getTime())) return null;
-  return `${d.getMonth() + 1}月${d.getDate()}日`;
+  return getLocale() === "en-US"
+    ? d.toLocaleDateString("en-US", { month: "short", day: "numeric" })
+    : `${d.getMonth() + 1}月${d.getDate()}日`;
 };
 
 export const SVG_LIKE = '<svg width="13" height="13" viewBox="0 0 24 24" fill="currentColor"><path d="M2 20h3a1 1 0 0 0 1-1v-8a1 1 0 0 0-1-1H2v10Zm20-9.5a2 2 0 0 0-2-2h-5.31l.85-4.08.03-.32c0-.41-.17-.79-.44-1.06L14.17 2 7.59 8.59C7.22 8.95 7 9.45 7 10v9a2 2 0 0 0 2 2h8.18a2 2 0 0 0 1.85-1.24l2.8-6.71c.11-.27.17-.56.17-.86v-1.69Z"/></svg>';
@@ -71,9 +74,9 @@ export const SVG_MUTE = '<svg width="15" height="15" viewBox="0 0 24 24" fill="c
 export function friendlyError(msg) {
   if (!msg) return "";
   if (msg.includes("could not be read as audio")) {
-    return "该文件无法读取为有效音频（请确认是未加密的 MP3 / WAV / FLAC / M4A / OGG；如为 .ncm / .qmc 等加密格式需先转换，且不支持拖入网页链接）";
+    return t("core.err.invalidAudio");
   }
-  return msg;
+  return tr(msg);
 }
 
 export function showError(msg) {
@@ -90,7 +93,7 @@ export function toast(msg, kind = "ok") {
     el.id = "app-toast";
     document.body.appendChild(el);
   }
-  el.textContent = msg;
+  el.textContent = tr(msg);
   el.className = `app-toast ${kind === "err" ? "err" : "ok"} show`;
   clearTimeout(_toastTimer);
   _toastTimer = setTimeout(() => el.classList.remove("show"), kind === "err" ? 4200 : 2400);
@@ -105,7 +108,7 @@ export async function api(url, body, method, signal) {
   if (signal) opts.signal = signal;
   const res = await fetch(url, opts);
   const data = await res.json().catch(() => ({}));
-  if (!res.ok) throw new Error(data.error || `请求失败 (${res.status})`);
+  if (!res.ok) throw new Error(data.error || t("core.err.requestFailed", { status: res.status }));
   return data;
 }
 
@@ -146,10 +149,10 @@ document.addEventListener("keydown", (e) => {
   closeAllModals();
 });
 
-export function showDialog({ title = "确认", message = "", inputDefault = null }) {
+export function showDialog({ title = t("core.dlg.confirm"), message = "", inputDefault = null }) {
   return new Promise((resolve) => {
-    $("dlg-title").textContent = title;
-    $("dlg-msg").textContent = message;
+    $("dlg-title").textContent = tr(title);
+    $("dlg-msg").textContent = tr(message);
     const inp = $("dlg-input");
     const hasInput = inputDefault !== null;
     inp.hidden = !hasInput;
@@ -193,7 +196,7 @@ export async function triggerDownload(source, filename = "") {
   if (typeof window.showSaveFilePicker === "function") {
     try {
       const handle = await window.showSaveFilePicker({ suggestedName: safeName });
-      toast("正在导出并保存文件，请稍候…");
+      toast(t("core.dl.saving"));
       const writable = await handle.createWritable();
       try {
         if (isBlob) {
@@ -201,7 +204,7 @@ export async function triggerDownload(source, filename = "") {
           await writable.close();
         } else {
           const res = await fetch(source);
-          if (!res.ok) throw new Error(`导出失败 (${res.status})`);
+          if (!res.ok) throw new Error(t("core.dl.failed", { status: res.status }));
           if (res.body && writable.write) {
             await res.body.pipeTo(writable);
           } else {
@@ -213,7 +216,7 @@ export async function triggerDownload(source, filename = "") {
         await writable.abort().catch(() => {});
         throw err;
       }
-      toast(`已保存：${handle.name}`);
+      toast(t("core.dl.saved", { name: handle.name }));
       return;
     } catch (err) {
       if (err?.name === "AbortError") return;
@@ -221,19 +224,19 @@ export async function triggerDownload(source, filename = "") {
     }
   }
 
-  toast("正在导出并保存到下载文件夹，请稍候…");
+  toast(t("core.dl.savingFolder"));
   try {
     const payload = isBlob
       ? { content_b64: await _blobToBase64(source), filename: safeName }
       : { url: source, filename: safeName };
     const data = await api("/api/studio/save-download", payload);
-    toast(`已保存到下载文件夹：${data.filename || safeName}`);
+    toast(t("core.dl.savedFolder", { name: data.filename || safeName }));
   } catch (err) {
     if (String(err?.message || "").includes("(404)")) {
       const href = isBlob ? URL.createObjectURL(source) : source;
       _fallbackAnchorDownload(href, safeName);
       if (isBlob) setTimeout(() => URL.revokeObjectURL(href), 5000);
-      toast("若桌面端无下载反应，请重启软件后再试", "err");
+      toast(t("core.dl.restartHint"), "err");
       return;
     }
     showError(err.message);

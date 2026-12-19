@@ -1,4 +1,5 @@
 import { $, state, api, openModal, showError } from "/core.js";
+import { t } from "/i18n.js";
 import { syncStyleChips, syncInspireHint } from "/composer.js";
 import { openSettingsModal } from "/settings.js";
 
@@ -21,8 +22,8 @@ function showLlmTestResult(res) {
   el.hidden = false;
   el.className = `llm-test-banner ${res.ok ? "ok" : "err"}`;
   el.textContent = res.ok
-    ? `${res.message || "连接成功"}${res.latencyMs != null ? `（${res.latencyMs}ms）` : ""}`
-    : `连接失败：${res.error || "未知错误"}`;
+    ? `${res.message || t("llm.connected")}${res.latencyMs != null ? ` (${res.latencyMs}ms)` : ""}`
+    : t("llm.connectFailed", { err: res.error || t("llm.unknownErr") });
 }
 
 function syncLlmSummaryUI() {
@@ -34,8 +35,8 @@ function syncLlmSummaryUI() {
   const pill = $("inspire-llm-pill");
   if (pill) {
     pill.title = active
-      ? `AI 写词 (${active.model || active.name}) · 右键打开模型设置`
-      : "未配置 AI 写词模型，点击前往设置";
+      ? t("llm.activeHint", { model: active.model || active.name })
+      : t("llm.unconfiguredHint");
     pill.classList.toggle("ready", Boolean(active));
   }
 }

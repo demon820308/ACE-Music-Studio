@@ -1,0 +1,16 @@
+{
+  "zh-CN": {
+    "tooltip": "ACE Music Studio",
+    "show": "显示 ACE Music Studio",
+    "settings": "设置与环境管理",
+    "open_output": "打开作品目录",
+    "quit": "彻底退出并释放显存"
+  },
+  "en-US": {
+    "tooltip": "ACE Music Studio",
+    "show": "Show ACE Music Studio",
+    "settings": "Settings & Environment",
+    "open_output": "Open Output Folder",
+    "quit": "Quit & Free VRAM"
+  }
+}
