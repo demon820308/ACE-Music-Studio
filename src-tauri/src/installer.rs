@@ -36,14 +36,6 @@ pub struct NetworkProbeResult {
 }
 
 #[derive(Debug, Clone, Serialize)]
-pub struct EngineUpdateInfo {
-    pub local_version: Option<String>,
-    pub latest_version: Option<String>,
-    pub update_available: bool,
-    pub message: String,
-}
-
-#[derive(Debug, Clone, Serialize)]
 pub struct InstallerProgress {
     pub stage: String,
     pub percent: Option<f64>,
@@ -56,7 +48,7 @@ pub struct InstallerProgress {
     pub error: Option<String>,
 }
 
-fn build_http_client(proxy: Option<&str>, timeout_secs: u64) -> Result<Client, String> {
+pub(crate) fn build_http_client(proxy: Option<&str>, timeout_secs: u64) -> Result<Client, String> {
     let mut builder = Client::builder()
         .user_agent(format!("ACE-Music-Studio/{}", env!("CARGO_PKG_VERSION")))
         .connect_timeout(Duration::from_secs(12))
@@ -158,52 +150,11 @@ pub fn normalize_version(raw: &str) -> String {
     upstream::normalize_engine_version(raw)
 }
 
-pub fn check_engine_update(cfg: &StudioConfig) -> Result<EngineUpdateInfo, String> {
-    let local_version = read_local_engine_version(cfg);
-    let target = upstream::SUPPORTED_ENGINE_VERSION.to_string();
-
-    let (update_available, message) = match &local_version {
-        None => (
-            true,
-            format!("本地未安装引擎，当前客户端支持版本为 {target}。"),
-        ),
-        Some(loc) => match upstream::compare_engine_versions(loc, &target) {
-            Some(std::cmp::Ordering::Less) => (
-                true,
-                format!("发现当前客户端适配的新引擎 {target}（本地：{loc}）。"),
-            ),
-            Some(std::cmp::Ordering::Equal) => (
-                false,
-                format!("当前引擎已是本客户端支持的版本（{loc}）。"),
-            ),
-            Some(std::cmp::Ordering::Greater) => (
-                false,
-                format!("本地引擎（{loc}）高于当前客户端已验证版本 {target}，可能存在兼容风险。"),
-            ),
-            None if normalize_version(loc) == normalize_version(&target) => (
-                false,
-                format!("当前引擎已是本客户端支持的版本（{loc}）。"),
-            ),
-            None => (
-                true,
-                format!("无法识别本地引擎版本（{loc}），建议重新安装本客户端支持版本 {target}。"),
-            ),
-        },
-    };
-
-    Ok(EngineUpdateInfo {
-        local_version,
-        latest_version: Some(target),
-        update_available,
-        message,
-    })
-}
-
 fn emit_progress(app: &AppHandle, progress: InstallerProgress) {
     let _ = app.emit("installer-progress", progress);
 }
 
-fn sha256_file_hex(path: &Path) -> Result<String, String> {
+pub(crate) fn sha256_file_hex(path: &Path) -> Result<String, String> {
     let mut f = File::open(path).map_err(|e| format!("打开文件校验失败：{e}"))?;
     let mut hasher = Sha256::new();
     let mut buf = [0u8; 65536];
@@ -508,7 +459,7 @@ pub fn install_or_update_engine(app: &AppHandle, cfg: &StudioConfig) -> Result<P
     Ok(dest)
 }
 
-fn resumable_download(
+pub(crate) fn resumable_download(
     app: &AppHandle,
     client: &Client,
     url: &str,

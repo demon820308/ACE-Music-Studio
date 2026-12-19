@@ -10,20 +10,32 @@ pub fn setup_tray(app: &AppHandle) -> tauri::Result<()> {
     let txt = menu_text::tray_text();
     let show_item = MenuItem::with_id(app, "show", &txt.show, true, None::<&str>)?;
     let settings_item = MenuItem::with_id(app, "settings", &txt.settings, true, None::<&str>)?;
+    let check_update_item = MenuItem::with_id(app, "check_update", &txt.check_update, true, None::<&str>)?;
     let open_out_item = MenuItem::with_id(app, "open_output", &txt.open_output, true, None::<&str>)?;
     let quit_keep_item = MenuItem::with_id(app, "quit_keep_service", &txt.quit_keep_service, true, None::<&str>)?;
     let quit_item = MenuItem::with_id(app, "quit", &txt.quit, true, None::<&str>)?;
     let menu = Menu::with_items(
         app,
-        &[&show_item, &settings_item, &open_out_item, &quit_keep_item, &quit_item],
+        &[
+            &show_item,
+            &settings_item,
+            &check_update_item,
+            &open_out_item,
+            &quit_keep_item,
+            &quit_item,
+        ],
     )?;
 
-    let mut builder = TrayIconBuilder::new()
+    let mut builder = TrayIconBuilder::with_id("main")
         .menu(&menu)
         .tooltip(&txt.tooltip)
         .on_menu_event(|app, event| match event.id.as_ref() {
             "show" => show_main_window(app),
             "settings" => open_settings_view(app),
+            "check_update" => {
+                open_settings_view_with_hash(app, "settings-update");
+                let _ = tauri::Emitter::emit(app, "app-update-check-requested", ());
+            }
             "open_output" => {
                 let state = app.state::<AppState>();
                 let cfg = state.config.lock().unwrap().clone();
@@ -72,9 +84,13 @@ pub fn show_main_window(app: &AppHandle) {
 }
 
 pub fn open_settings_view(app: &AppHandle) {
+    open_settings_view_with_hash(app, "settings");
+}
+
+fn open_settings_view_with_hash(app: &AppHandle, hash: &str) {
     if let Some(win) = app.get_webview_window("main") {
-        let target = desktop_settings_url();
-        if let Ok(url) = tauri::Url::parse(target) {
+        let target = format!("{}#{hash}", desktop_base_url());
+        if let Ok(url) = tauri::Url::parse(&target) {
             let _ = win.navigate(url);
         }
         let _ = win.show();
@@ -83,13 +99,13 @@ pub fn open_settings_view(app: &AppHandle) {
     }
 }
 
-fn desktop_settings_url() -> &'static str {
+fn desktop_base_url() -> &'static str {
     #[cfg(target_os = "windows")]
     {
-        "http://tauri.localhost/#settings"
+        "http://tauri.localhost/"
     }
     #[cfg(not(target_os = "windows"))]
     {
-        "tauri://localhost/#settings"
+        "tauri://localhost/"
     }
 }

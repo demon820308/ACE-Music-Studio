@@ -1,4 +1,4 @@
-"""Multi-profile LLM assistant (Ollama / OpenAI / Anthropic) for ACE Music Studio."""
+"""Multi-profile LLM assistant (Ollama / OpenAI / Anthropic) for Ace-Music-Studio."""
 
 import base64
 import json

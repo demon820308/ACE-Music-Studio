@@ -137,7 +137,7 @@ function Invoke-ResumableDownload([string]$Url, [string]$OutFile, [string]$Expec
                     $bar = ("#" * $filled) + ("-" * (20 - $filled))
                     $eta = if ($bps -gt 0) { Format-Eta (($totalBytes - $downloaded) / $bps) } else { "--" }
                     $line = ("`r  [{0}] {1,5:N1}% | {2,6:N2}/{3,6:N2} MB | {4,5:N2} MB/s | 剩余 {5}   " -f $bar, $pct, ($downloaded / 1MB), ($totalBytes / 1MB), $mbs, $eta)
-                    try { $Host.UI.RawUI.WindowTitle = ("ACE Music Studio [总进度 15%] 下载引擎 {0:N0}% ({1:N2} MB/s)" -f $pct, $mbs) } catch {}
+                    try { $Host.UI.RawUI.WindowTitle = ("Ace-Music-Studio [总进度 15%] 下载引擎 {0:N0}% ({1:N2} MB/s)" -f $pct, $mbs) } catch {}
                 } else {
                     $line = ("`r  已下载 {0,6:N2} MB | {1,5:N2} MB/s   " -f ($downloaded / 1MB), $mbs)
                 }

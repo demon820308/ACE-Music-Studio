@@ -1,4 +1,4 @@
-<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1200 300" width="100%" role="img" aria-label="ACE Music Studio Animated Banner">
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1200 300" width="100%" role="img" aria-label="Ace-Music-Studio Animated Banner">
   <defs>
     <linearGradient id="bg-grad" x1="0%" y1="0%" x2="100%" y2="100%">
       <stop offset="0%" stop-color="#0B0F19"/>
@@ -62,7 +62,7 @@
   </g>
 
   <!-- Title & Subtitle -->
-  <text x="64" y="128" fill="#F8FAFC" font-size="52" class="title">ACE Music <tspan fill="url(#accent-grad)">Studio</tspan></text>
+  <text x="64" y="128" fill="#F8FAFC" font-size="52" class="title">Ace-Music-<tspan fill="url(#accent-grad)">Studio</tspan></text>
   <text x="64" y="168" fill="#CBD5E1" font-size="20" class="sub">跨平台本地 AI 音乐工作站 · Tauri v2 桌面端 + 增强版 WebUI</text>
   <text x="64" y="200" fill="#64748B" font-size="14" class="sub">钢琴卷帘旋律编辑 · 分轨与歌词对齐 · 本地/云端 LLM 创作助手 · 全流程本地隔离运行</text>
 

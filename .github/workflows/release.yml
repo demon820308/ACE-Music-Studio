@@ -156,7 +156,7 @@ jobs:
           generate_release_notes: true
           files: all-artifacts/*
           body: |
-            ## ACE Music Studio v${{ needs.verify-version.outputs.version }}
+            ## Ace-Music-Studio v${{ needs.verify-version.outputs.version }}
 
             > **免费开源声明**：安装包体积小巧，**不包含**上游推理引擎与模型权重；首次启动时会在应用内引导您选择数据目录（建议避开系统盘、预留 ≥ 40 GB 空间），自动从官方 Release（带 SHA-256 校验）与 Hugging Face / 魔搭（ModelScope）下载并配置独立环境。
 
@@ -169,5 +169,5 @@ jobs:
             - **Windows SmartScreen**：点击「更多信息」→「仍要运行」即可。
             - **macOS Gatekeeper**：将应用拖入「应用程序」后，如提示“无法验证开发者”或“已损坏”，请在终端执行：
               ```bash
-              xattr -cr "/Applications/ACE Music Studio.app"
+              xattr -cr "/Applications/Ace-Music-Studio.app"
               ```

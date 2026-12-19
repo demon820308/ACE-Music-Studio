@@ -71,6 +71,11 @@ document.querySelectorAll(".box-resize-handle").forEach((handle) => {
           a.href = cfg.backend_url.replace(/\/+$/, "") + "/";
         });
       }
+      const verEl = $("ui-app-version");
+      if (verEl && cfg?.app_version) {
+        verEl.textContent = `v${cfg.app_version}`;
+        verEl.hidden = false;
+      }
     })
     .catch(() => {});
   const savedMode = (() => { try { return localStorage.getItem("acemusic_mode"); } catch { return null; } })();

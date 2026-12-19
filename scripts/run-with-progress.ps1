@@ -79,10 +79,10 @@ try {
 
         if ($delta -gt 0) {
             $idleTicks = 0
-            $title = ("ACE Music Studio [总进度 {0}%] {1} | 已写入 {2} | {3:N2} MB/s | {4}" -f $OverallPercent, $StageLabel, $writtenStr, $speedMBs, $elapsedStr)
+            $title = ("Ace-Music-Studio [总进度 {0}%] {1} | 已写入 {2} | {3:N2} MB/s | {4}" -f $OverallPercent, $StageLabel, $writtenStr, $speedMBs, $elapsedStr)
         } else {
             $idleTicks++
-            $title = ("ACE Music Studio [总进度 {0}%] {1} | 已写入 {2} | 处理中... | {3}" -f $OverallPercent, $StageLabel, $writtenStr, $elapsedStr)
+            $title = ("Ace-Music-Studio [总进度 {0}%] {1} | 已写入 {2} | 处理中... | {3}" -f $OverallPercent, $StageLabel, $writtenStr, $elapsedStr)
         }
         try { $Host.UI.RawUI.WindowTitle = $title } catch {}
 

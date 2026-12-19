@@ -112,6 +112,36 @@ pub fn open_in_file_manager(path: &Path) -> Result<(), String> {
         .map_err(|e| format!("Failed to open file manager: {e}"))
 }
 
+/// Opens an http(s) URL in the OS default browser using argument arrays (no shell interpolation).
+pub fn open_external_url(url: &str) -> Result<(), String> {
+    let trimmed = url.trim();
+    if !(trimmed.starts_with("https://") || trimmed.starts_with("http://")) {
+        return Err("Only http(s) URLs are allowed.".to_string());
+    }
+    #[cfg(target_os = "windows")]
+    let mut cmd = {
+        let mut c = Command::new("rundll32");
+        c.arg("url.dll,FileProtocolHandler").arg(trimmed);
+        c
+    };
+    #[cfg(target_os = "macos")]
+    let mut cmd = {
+        let mut c = Command::new("open");
+        c.arg(trimmed);
+        c
+    };
+    #[cfg(all(not(target_os = "windows"), not(target_os = "macos")))]
+    let mut cmd = {
+        let mut c = Command::new("xdg-open");
+        c.arg(trimmed);
+        c
+    };
+
+    cmd.spawn()
+        .map(|_| ())
+        .map_err(|e| format!("Failed to open URL: {e}"))
+}
+
 #[cfg(windows)]
 struct WinJob {
     handle: windows_sys::Win32::Foundation::HANDLE,

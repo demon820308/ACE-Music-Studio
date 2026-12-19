@@ -1,6 +1,6 @@
-# ACE Music Studio 安装与发布指南
+# Ace-Music-Studio 安装与发布指南
 
-本指南说明如何在 **Windows / macOS (Apple Silicon) / Linux** 上安装、运行或从源码构建 ACE Music Studio 桌面客户端。
+本指南说明如何在 **Windows / macOS (Apple Silicon) / Linux** 上安装、运行或从源码构建 Ace-Music-Studio 桌面客户端。
 
 ## 1. 平台支持矩阵
 
@@ -31,10 +31,10 @@
 - NSIS 安装包默认以当前用户模式（`currentUser`）安装，无需管理员权限。
 
 ### macOS Apple Silicon（Gatekeeper 提示）
-- 打开 `.dmg` 并将 `ACE Music Studio.app` 拖入「应用程序」文件夹。
+- 打开 `.dmg` 并将 `Ace-Music-Studio.app` 拖入「应用程序」文件夹。
 - 首次打开若提示「无法打开，因为无法验证开发者」或「已损坏，无法打开」，请打开「终端」执行：
   ```bash
-  xattr -cr "/Applications/ACE Music Studio.app"
+  xattr -cr "/Applications/Ace-Music-Studio.app"
   ```
 - 然后重新从「应用程序」中双击打开即可。
 

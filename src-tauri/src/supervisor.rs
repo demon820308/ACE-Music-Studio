@@ -20,6 +20,17 @@ pub struct EnvironmentCheck {
     pub missing_items: Vec<String>,
 }
 
+pub struct StopReport {
+    pub backend_stopped: bool,
+    pub ui_stopped: bool,
+}
+
+impl StopReport {
+    pub fn all_stopped(&self) -> bool {
+        self.backend_stopped && self.ui_stopped
+    }
+}
+
 pub struct ServiceSupervisor {
     ui_process: Option<ManagedProcess>,
     running_ui_url: Option<String>,
@@ -102,7 +113,7 @@ impl ServiceSupervisor {
     ) -> Result<String, String> {
         if self.is_ui_alive() {
             if let Some(url) = &self.running_ui_url {
-                on_progress(100, "工作台已在后台运行", "正在直接进入 ACE Music Studio...");
+                on_progress(100, "工作台已在后台运行", "正在直接进入 Ace-Music-Studio...");
                 return Ok(url.clone());
             }
         }
@@ -197,7 +208,7 @@ impl ServiceSupervisor {
             }
         }
 
-        on_progress(100, "全部服务已就绪", "正在进入 ACE Music Studio 工作台...");
+        on_progress(100, "全部服务已就绪", "正在进入 Ace-Music-Studio 工作台...");
         let url = cfg.ui_url();
         self.running_ui_url = Some(url.clone());
         Ok(url)
@@ -235,10 +246,28 @@ impl ServiceSupervisor {
             }
         }
     }
+
+    /// Stops managed and detached local services and waits until both ports close.
+    pub fn stop_all_and_wait(&mut self, cfg: &StudioConfig, timeout: Duration) -> StopReport {
+        self.stop_all(cfg);
+        let start = Instant::now();
+        loop {
+            let backend_stopped = !tcp_port_open(cfg.backend_port);
+            let ui_stopped = !tcp_port_open(cfg.ui_port);
+            if (backend_stopped && ui_stopped) || start.elapsed() >= timeout {
+                return StopReport {
+                    backend_stopped,
+                    ui_stopped,
+                };
+            }
+            std::thread::sleep(Duration::from_millis(200));
+        }
+    }
 }
 
 fn apply_portable_env(cmd: &mut Command, data_dir: &Path, out_dir: &Path, cfg: &StudioConfig) {
-    cmd.env("ACEMUSIC_BACKEND_PORT", cfg.backend_port.to_string())
+    cmd.env("ACEMUSIC_APP_VERSION", env!("CARGO_PKG_VERSION"))
+        .env("ACEMUSIC_BACKEND_PORT", cfg.backend_port.to_string())
         .env("ACEMUSIC_BACKEND_URL", cfg.backend_url())
         .env("ACEMUSIC_UI_HOST", "127.0.0.1")
         .env("ACEMUSIC_UI_PORT", cfg.ui_port.to_string())

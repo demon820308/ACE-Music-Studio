@@ -149,7 +149,7 @@ pub fn export_diagnostics(cfg: &StudioConfig) -> Result<PathBuf, String> {
         .unwrap_or_else(|| "未配置".to_string());
 
     let mut content = format!(
-        "=== ACE Music Studio Diagnostics ===\n\
+        "=== Ace-Music-Studio Diagnostics ===\n\
          Timestamp: {ts}\n\
          App Version: {}\n\
          Platform: {:?} / {:?}\n\

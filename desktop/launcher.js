@@ -13,6 +13,7 @@
     tabSettings: $("tabSettings"),
     viewSetup: $("viewSetup"),
     viewSettings: $("viewSettings"),
+    appVersionBadge: $("appVersionBadge"),
     langSelect: $("langSelect"),
     launchBtn: $("launchBtn"),
     dirInput: $("dirInput"),
@@ -45,8 +46,10 @@
     uiPortInput: $("uiPortInput"),
     closeToTrayInput: $("closeToTrayInput"),
     saveSettingsBtn: $("saveSettingsBtn"),
-    updateDesc: $("updateDesc"),
-    checkUpdateBtn: $("checkUpdateBtn"),
+    appUpdateDesc: $("appUpdateDesc"),
+    checkAppUpdateBtn: $("checkAppUpdateBtn"),
+    installAppUpdateBtn: $("installAppUpdateBtn"),
+    openReleaseBtn: $("openReleaseBtn"),
     cacheDesc: $("cacheDesc"),
     cleanCacheBtn: $("cleanCacheBtn"),
     exportDiagBtn: $("exportDiagBtn"),
@@ -54,6 +57,43 @@
   };
 
   let currentState = null;
+  let pendingAppUpdate = null;
+
+  function renderAppUpdateInfo(info, showNotice) {
+    pendingAppUpdate = info && info.update_available ? info : null;
+    if (!ui.appUpdateDesc) return;
+    if (!info) {
+      ui.installAppUpdateBtn.classList.add("hidden");
+      ui.openReleaseBtn.classList.add("hidden");
+      return;
+    }
+    ui.appUpdateDesc.textContent = info.message;
+    if (info.update_available) {
+      const canAutoInstall = info.install_kind === "windows_nsis" || info.install_kind === "macos_dmg";
+      ui.installAppUpdateBtn.classList.toggle("hidden", !canAutoInstall);
+      ui.openReleaseBtn.classList.toggle("hidden", !info.release_url);
+      if (showNotice) setNotice(info.message, "warn");
+    } else {
+      ui.installAppUpdateBtn.classList.add("hidden");
+      ui.openReleaseBtn.classList.add("hidden");
+      if (showNotice) setNotice(info.message, "ok");
+    }
+  }
+
+  async function runCheckAppUpdate() {
+    if (!invoke) return;
+    setBusy(true);
+    ui.appUpdateDesc.textContent = t("tools.appUpdate.checking");
+    try {
+      const info = await invoke("check_app_update");
+      renderAppUpdateInfo(info, true);
+    } catch (err) {
+      ui.appUpdateDesc.textContent = String(err);
+      setNotice(t("tools.appUpdate.failed", { err: String(err) }), "err");
+    } finally {
+      setBusy(false);
+    }
+  }
 
   function fmtBytes(bytes) {
     if (!bytes || bytes <= 0) return "0 MB";
@@ -184,7 +224,8 @@
       ui.installEngineBtn,
       ui.installModelsBtn,
       ui.saveSettingsBtn,
-      ui.checkUpdateBtn,
+      ui.checkAppUpdateBtn,
+      ui.installAppUpdateBtn,
       ui.cleanCacheBtn,
       ui.exportDiagBtn,
     ].forEach((b) => (b.disabled = flag));
@@ -201,6 +242,10 @@
   function renderState(st) {
     currentState = st;
     ui.platformMeta.textContent = `v${st.app_version} · ${st.os} (${st.arch})${st.engine_version ? " · " + st.engine_version : ""}`;
+    if (ui.appVersionBadge) {
+      ui.appVersionBadge.textContent = `v${st.app_version}`;
+      ui.appVersionBadge.classList.remove("hidden");
+    }
     ui.launchBtn.textContent = st.is_ui_running ? t("btn.return") : t("btn.launch");
 
     if (st.config?.data_dir) {
@@ -402,19 +447,27 @@
     }
   });
 
-  ui.checkUpdateBtn.addEventListener("click", async () => {
+  ui.checkAppUpdateBtn.addEventListener("click", runCheckAppUpdate);
+
+  ui.installAppUpdateBtn.addEventListener("click", async () => {
     if (!invoke) return;
     setBusy(true);
-    ui.updateDesc.textContent = t("tools.update.checking");
+    setNotice(t("tools.appUpdate.downloading"), "warn");
     try {
-      const info = await invoke("check_engine_update");
-      ui.updateDesc.textContent = info.message;
-      setNotice(info.message, info.update_available ? "warn" : "ok");
+      await invoke("install_app_update");
     } catch (err) {
-      ui.updateDesc.textContent = String(err);
-      setNotice(t("tools.update.failed", { err: String(err) }), "err");
+      setNotice(t("tools.appUpdate.installFailed", { err: String(err) }), "err");
     } finally {
       setBusy(false);
+    }
+  });
+
+  ui.openReleaseBtn.addEventListener("click", async () => {
+    if (!invoke || !pendingAppUpdate || !pendingAppUpdate.release_url) return;
+    try {
+      await invoke("open_external_url", { url: pendingAppUpdate.release_url });
+    } catch (err) {
+      setNotice(t("tools.appUpdate.openFailed", { err: String(err) }), "err");
     }
   });
 
@@ -450,7 +503,8 @@
     const activeLocale = await i18n.init();
     if (ui.langSelect) ui.langSelect.value = activeLocale;
 
-    if (window.location.hash === "#settings") {
+    const wantsUpdateCheck = window.location.hash === "#settings-update";
+    if (window.location.hash === "#settings" || wantsUpdateCheck) {
       switchTab("settings");
     }
     if (!invoke) {
@@ -459,6 +513,13 @@
     }
 
     if (listen) {
+      await listen("app-update-available", (ev) => {
+        renderAppUpdateInfo(ev.payload, true);
+      });
+      await listen("app-update-check-requested", () => {
+        switchTab("settings");
+        runCheckAppUpdate();
+      });
       await listen("launch-progress", (ev) => {
         const p = ev.payload || {};
         if (typeof p.percent === "number") {
@@ -482,10 +543,16 @@
     }
 
     try {
+      const pending = await invoke("get_pending_app_update");
+      if (pending && pending.update_available) {
+        renderAppUpdateInfo(pending, true);
+      }
       const st = await invoke("get_bootstrap_state");
       const ready = renderState(st);
-      const stayInPanel = window.location.hash === "#settings";
-      if (ready && !st.needs_onboarding && !stayInPanel) {
+      const stayInPanel = window.location.hash === "#settings" || wantsUpdateCheck;
+      if (wantsUpdateCheck) {
+        runCheckAppUpdate();
+      } else if (ready && !st.needs_onboarding && !stayInPanel) {
         await tryLaunch();
       }
     } catch (err) {

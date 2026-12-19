@@ -1,4 +1,4 @@
-// Lightweight i18n module shared across ACE Music Studio WebUI.
+// Lightweight i18n module shared across Ace-Music-Studio WebUI.
 const STORAGE_KEY = "acemusic_locale";
 const SUPPORTED = ["zh-CN", "en-US"];
 

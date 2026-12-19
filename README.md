@@ -1,6 +1,6 @@
 <div align="center">
 
-<img src="docs/assets/hero-banner.svg" alt="ACE Music Studio" width="100%" />
+<img src="docs/assets/hero-banner.svg" alt="Ace-Music-Studio" width="100%" />
 
 <br />
 <br />
@@ -28,7 +28,7 @@
 ## 📸 界面预览
 
 <div align="center">
-  <img src="docs/assets/studio-preview.jpg" alt="ACE Music Studio 桌面端界面预览" width="100%" />
+  <img src="docs/assets/studio-preview.jpg" alt="Ace-Music-Studio 桌面端界面预览" width="100%" />
 </div>
 
 ---
@@ -59,7 +59,7 @@
 ## 🔄 系统架构
 
 <div align="center">
-  <img src="docs/assets/architecture-flow.svg" alt="ACE Music Studio 系统架构与数据流" width="100%" />
+  <img src="docs/assets/architecture-flow.svg" alt="Ace-Music-Studio 系统架构与数据流" width="100%" />
 </div>
 
 ---
@@ -78,9 +78,29 @@
 ## 🚀 快速开始
 
 1. 前往 [GitHub Releases](https://github.com/demon820308/ACE-Music-Studio/releases) 下载对应平台的安装包，下载后建议通过 `SHA256SUMS.txt` 校验文件完整性。
-2. 首次启动若遇到系统未签名提示（Windows SmartScreen / macOS Gatekeeper），请参考 [三端安装与未签名打开说明](docs/INSTALL.md)。
+2. 首次启动若遇到系统未签名提示（Windows SmartScreen / macOS Gatekeeper），请按下方命令或说明处理（详见 [docs/INSTALL.md](docs/INSTALL.md)）。
 3. 按照桌面端引导页选择数据目录并一键安装官方引擎与模型，安装完成后即可自动启动本地服务进入创作工作台。
 4. 运行期间可随时在系统托盘右键菜单打开 **「设置与环境管理」** 调整代理、端口、显存上限、检查更新或释放缓存。
+
+### 安装后首次运行（未签名应用处理）
+
+本项目开源分发未购买商业签名或 Apple 公证，安装后若系统拦截启动，请按平台处理：
+
+- **macOS (Apple Silicon)**：打开 `.dmg` 并将 `Ace-Music-Studio.app` 拖入「应用程序」后，若提示「无法验证开发者」或「已损坏，无法打开」，在终端执行：
+  ```bash
+  xattr -cr "/Applications/Ace-Music-Studio.app"
+  ```
+  *(或使用转义写法：`xattr -cr /Applications/ACE\ Music\ Studio.app`)*，随后重新双击打开。
+- **Windows**：若弹出「Windows 已保护你的电脑」，点击 **「更多信息」** → **「仍要运行」**。
+- **Linux**：
+  ```bash
+  # AppImage（如缺 libfuse.so.2 可加 --appimage-extract-and-run）
+  chmod +x ACE-Music-Studio_*_linux-x64.AppImage
+  ./ACE-Music-Studio_*_linux-x64.AppImage
+
+  # DEB（Debian / Ubuntu）
+  sudo apt install ./ACE-Music-Studio_*_linux-x64.deb
+  ```
 
 ---
 

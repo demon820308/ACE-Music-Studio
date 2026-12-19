@@ -5,22 +5,26 @@ pub mod menu_text;
 pub mod platform;
 pub mod supervisor;
 pub mod tray;
+pub mod updater;
 
 use serde::{Deserialize, Serialize};
 use std::path::PathBuf;
 use std::sync::Mutex;
+use std::time::Duration;
 use tauri::{AppHandle, Emitter, Manager, State, WindowEvent};
 
 use config::{config_file_path, load_or_bootstrap_config, save_config_atomic, StudioConfig};
 use diagnostics::{CacheStats, CleanCacheResult};
-use installer::{EngineUpdateInfo, NetworkProbeResult};
+use installer::NetworkProbeResult;
 use platform::system::PathHealth;
 use supervisor::{EnvironmentCheck, ServiceSupervisor};
+use updater::AppUpdateInfo;
 
 pub struct AppState {
     pub config: Mutex<StudioConfig>,
     pub supervisor: Mutex<ServiceSupervisor>,
     pub needs_onboarding: Mutex<bool>,
+    pub pending_app_update: Mutex<Option<AppUpdateInfo>>,
 }
 
 #[derive(Debug, Serialize)]
@@ -193,14 +197,6 @@ async fn probe_network(state: State<'_, AppState>) -> Result<NetworkProbeResult,
 }
 
 #[tauri::command]
-async fn check_engine_update(state: State<'_, AppState>) -> Result<EngineUpdateInfo, String> {
-    let cfg = state.config.lock().unwrap().clone();
-    tauri::async_runtime::spawn_blocking(move || installer::check_engine_update(&cfg))
-        .await
-        .map_err(|e| format!("版本检查任务异常：{e}"))?
-}
-
-#[tauri::command]
 async fn install_engine(
     app: AppHandle,
     state: State<'_, AppState>,
@@ -310,6 +306,108 @@ fn open_output_dir(state: State<'_, AppState>) -> Result<(), String> {
     platform::process::open_in_file_manager(&dir)
 }
 
+fn set_tray_update_tooltip(app: &AppHandle, version: &str) {
+    if let Some(tray) = app.tray_by_id("main") {
+        let tip = format!("Ace-Music-Studio (发现新版本 {version})");
+        let _ = tray.set_tooltip(Some(tip));
+    }
+}
+
+#[tauri::command]
+fn get_pending_app_update(state: State<'_, AppState>) -> Option<AppUpdateInfo> {
+    state.pending_app_update.lock().unwrap().clone()
+}
+
+#[tauri::command]
+async fn check_app_update(
+    app: AppHandle,
+    state: State<'_, AppState>,
+) -> Result<AppUpdateInfo, String> {
+    let cfg = state.config.lock().unwrap().clone();
+    let info = tauri::async_runtime::spawn_blocking(move || updater::check_app_update(&cfg))
+        .await
+        .map_err(|e| format!("客户端更新检查任务异常：{e}"))??;
+
+    if info.update_available {
+        if let Some(ver) = &info.latest_version {
+            set_tray_update_tooltip(&app, ver);
+        }
+        *state.pending_app_update.lock().unwrap() = Some(info.clone());
+    } else {
+        *state.pending_app_update.lock().unwrap() = None;
+    }
+    Ok(info)
+}
+
+#[tauri::command]
+async fn install_app_update(app: AppHandle, state: State<'_, AppState>) -> Result<String, String> {
+    let cfg = state.config.lock().unwrap().clone();
+    let cached = state.pending_app_update.lock().unwrap().clone();
+    let info = match cached {
+        Some(i) if i.update_available => i,
+        _ => {
+            let cfg_check = cfg.clone();
+            let fresh =
+                tauri::async_runtime::spawn_blocking(move || updater::check_app_update(&cfg_check))
+                    .await
+                    .map_err(|e| format!("客户端更新检查任务异常：{e}"))??;
+            if !fresh.update_available {
+                return Err("当前已是最新版本。".to_string());
+            }
+            *state.pending_app_update.lock().unwrap() = Some(fresh.clone());
+            fresh
+        }
+    };
+
+    // Download & verify SHA-256 before stopping running services so failures leave Studio intact.
+    let app_dl = app.clone();
+    let cfg_dl = cfg.clone();
+    let info_dl = info.clone();
+    let installer_path = tauri::async_runtime::spawn_blocking(move || {
+        updater::download_and_verify_update(&app_dl, &cfg_dl, &info_dl)
+    })
+    .await
+    .map_err(|e| format!("下载更新任务异常：{e}"))??;
+
+    // Wait for both backend and WebUI ports to release before launching the installer.
+    let app_stop = app.clone();
+    let cfg_stop = cfg.clone();
+    let report = tauri::async_runtime::spawn_blocking(move || {
+        app_stop
+            .state::<AppState>()
+            .supervisor
+            .lock()
+            .unwrap()
+            .stop_all_and_wait(&cfg_stop, Duration::from_secs(10))
+    })
+    .await
+    .map_err(|e| format!("停止后台服务任务异常：{e}"))?;
+    if !report.all_stopped() {
+        let mut busy = Vec::new();
+        if !report.backend_stopped {
+            busy.push(format!("推理引擎端口 {}", cfg.backend_port));
+        }
+        if !report.ui_stopped {
+            busy.push(format!("WebUI 端口 {}", cfg.ui_port));
+        }
+        return Err(format!(
+            "安装包已下载并校验通过（{}），但后台服务尚未完全停止（仍占用：{}）。请先等待当前任务结束或彻底退出后台服务后重试，避免文件占用导致升级失败。",
+            installer_path.display(),
+            busy.join("、")
+        ));
+    }
+
+    let kind = info.install_kind;
+    updater::launch_verified_installer(&installer_path, kind)?;
+    app.exit(0);
+    Ok(installer_path.to_string_lossy().to_string())
+}
+
+#[tauri::command]
+fn open_external_url(url: String) -> Result<(), String> {
+    platform::process::open_external_url(&url)
+}
+
 #[tauri::command]
 fn quit_and_release_vram(app: AppHandle, state: State<'_, AppState>) {
     let cfg = state.config.lock().unwrap().clone();
@@ -324,18 +422,22 @@ pub fn run() {
     tauri::Builder::default()
         .plugin(tauri_plugin_dialog::init())
         .manage(AppState {
-            config: Mutex::new(cfg),
+            config: Mutex::new(cfg.clone()),
             supervisor: Mutex::new(ServiceSupervisor::default()),
             needs_onboarding: Mutex::new(needs_onboarding),
+            pending_app_update: Mutex::new(None),
         })
         .invoke_handler(tauri::generate_handler![
             get_bootstrap_state,
             set_data_dir,
             update_settings,
             probe_network,
-            check_engine_update,
-            install_engine,
+            check_app_update,
+            get_pending_app_update,
+            install_app_update,
+            open_external_url,
             install_models,
+            install_engine,
             clean_cache,
             export_diagnostics,
             launch_studio,
@@ -343,11 +445,29 @@ pub fn run() {
             open_output_dir,
             quit_and_release_vram
         ])
-        .setup(|app| {
+        .setup(move |app| {
             if let Ok(res_dir) = app.path().resource_dir() {
                 platform::paths::set_resource_dir(res_dir);
             }
             tray::setup_tray(app.handle())?;
+
+            // Silent background update check on startup; notifies only when a newer version exists.
+            let handle = app.handle().clone();
+            let startup_cfg = cfg.clone();
+            std::thread::spawn(move || {
+                std::thread::sleep(Duration::from_secs(3));
+                if let Ok(info) = updater::check_app_update(&startup_cfg) {
+                    if info.update_available {
+                        if let Some(ver) = &info.latest_version {
+                            set_tray_update_tooltip(&handle, ver);
+                        }
+                        let state = handle.state::<AppState>();
+                        *state.pending_app_update.lock().unwrap() = Some(info.clone());
+                        let _ = handle.emit("app-update-available", info);
+                    }
+                }
+            });
+
             Ok(())
         })
         .on_window_event(|window, event| {
@@ -364,5 +484,5 @@ pub fn run() {
             }
         })
         .run(tauri::generate_context!())
-        .expect("error while running ACE Music Studio");
+        .expect("error while running Ace-Music-Studio");
 }

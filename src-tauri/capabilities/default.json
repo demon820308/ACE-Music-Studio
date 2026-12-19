@@ -1,7 +1,7 @@
 {
   "$schema": "../gen/schemas/desktop-schema.json",
   "identifier": "default",
-  "description": "Default capability for ACE Music Studio main window",
+  "description": "Default capability for Ace-Music-Studio main window",
   "windows": ["main"],
   "permissions": [
     "core:default",

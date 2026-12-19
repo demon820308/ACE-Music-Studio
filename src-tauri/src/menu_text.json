@@ -1,16 +1,18 @@
 {
   "zh-CN": {
-    "tooltip": "ACE Music Studio",
-    "show": "显示 ACE Music Studio",
+    "tooltip": "Ace-Music-Studio",
+    "show": "显示 Ace-Music-Studio",
     "settings": "设置与环境管理",
+    "check_update": "检查更新",
     "open_output": "打开作品目录",
     "quit_keep_service": "退出（保持服务运行）",
     "quit": "彻底退出并释放显存"
   },
   "en-US": {
-    "tooltip": "ACE Music Studio",
-    "show": "Show ACE Music Studio",
+    "tooltip": "Ace-Music-Studio",
+    "show": "Show Ace-Music-Studio",
     "settings": "Settings & Environment",
+    "check_update": "Check for Updates",
     "open_output": "Open Output Folder",
     "quit_keep_service": "Quit (Keep Services Running)",
     "quit": "Quit & Free VRAM"

@@ -1215,7 +1215,12 @@ class StudioHandler(SimpleHTTPRequestHandler):
     def do_GET(self):
         if self.path.split("?", 1)[0] == "/api/studio-config":
             payload = json.dumps(
-                {"backend_url": BACKEND_URL, "ui_port": UI_PORT}, ensure_ascii=False
+                {
+                    "backend_url": BACKEND_URL,
+                    "ui_port": UI_PORT,
+                    "app_version": os.environ.get("ACEMUSIC_APP_VERSION", ""),
+                },
+                ensure_ascii=False,
             ).encode("utf-8")
             self.send_response(HTTPStatus.OK)
             self.send_header("Content-Type", "application/json; charset=utf-8")
@@ -1377,14 +1382,14 @@ def main():
     # Self-check: ensure index.html exists before binding.
     assert (UI_DIR / "index.html").is_file(), f"Missing {UI_DIR / 'index.html'}"
     server = ThreadingHTTPServer((UI_HOST, UI_PORT), StudioHandler)
-    logger.info("ACE Music Studio UI starting on http://%s:%s -> %s", UI_HOST, UI_PORT, BACKEND_URL)
-    print(f"ACE Music Studio UI running at http://{UI_HOST}:{UI_PORT} -> {BACKEND_URL}", flush=True)
+    logger.info("Ace-Music-Studio UI starting on http://%s:%s -> %s", UI_HOST, UI_PORT, BACKEND_URL)
+    print(f"Ace-Music-Studio UI running at http://{UI_HOST}:{UI_PORT} -> {BACKEND_URL}", flush=True)
     try:
         server.serve_forever()
     except KeyboardInterrupt:
         pass
     finally:
-        logger.info("ACE Music Studio UI stopped")
+        logger.info("Ace-Music-Studio UI stopped")
         server.server_close()
 
 
