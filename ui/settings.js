@@ -1,4 +1,4 @@
-import { $, activeModel, state, isWholeSongModel, WHOLE_SONG_MODELS, supportsStreaming, supportsReference, api, MODEL_LABELS, showError, toast, openModal, audio, showDialog } from "/core.js";
+import { $, activeModel, state, isWholeSongModel, WHOLE_SONG_MODELS, supportsStreaming, supportsReference, isEngineSleeping, api, MODEL_LABELS, showError, toast, openModal, audio, showDialog } from "/core.js";
 import { t } from "/i18n.js";
 import { clearReference, setMode } from "/composer.js";
 import { loadLlmConfig } from "/llm.js";
@@ -99,15 +99,38 @@ export async function refreshStatus() {
     const modelName = MODEL_LABELS[info.model || "flash"] || info.model || "ACE Music V1 Flash";
     const prec = (!info.model || info.model === "flash") && info.flash_precision ? ` (${info.flash_precision})` : "";
     const isReady = info.readiness === "ready";
+    const isSleeping = isEngineSleeping(info);
+    const isBusy = Boolean(info.busy || info.running?.length || info.queued?.length || state.isRunning);
     serviceState = isReady ? "ok" : "warn";
-    serviceLabel = isReady ? "引擎就绪" : (info.readiness === "idle" ? "模型待唤醒" : (info.readiness || "启动中"));
+    serviceLabel = isReady
+      ? "引擎就绪"
+      : (isSleeping ? "已休眠（释放显存）" : (info.readiness === "idle" ? "模型待唤醒" : (info.readiness || "启动中")));
     $("dot-service").className = `dot ${serviceState}`;
-    $("txt-service").textContent = isReady ? "就绪" : (info.readiness || "启动中");
+    $("txt-service").textContent = isReady ? "就绪" : (isSleeping ? "已休眠" : (info.readiness || "启动中"));
     $("txt-device").textContent = `${modelName}${prec} · ${info.audio_device || ""}`.trim();
     if ($("txt-rail-model")) $("txt-rail-model").textContent = `${modelName}${prec}`.trim();
     if ($("btn-rail-model")) $("btn-rail-model").title = t("settings.currentModelTitle", { model: `${modelName}${prec}`.trim() });
     syncLoraBadge(info.lora);
     syncModelFormUI(info);
+    const canSleep = Boolean(state.updateBridge) && isReady;
+    const showWake = !isReady && (isSleeping || info.readiness === "idle");
+    for (const id of ["btn-sleep-engine", "btn-runtime-sleep"]) {
+      if ($(id)) {
+        $(id).hidden = !canSleep;
+        $(id).disabled = isBusy;
+      }
+    }
+    for (const id of ["btn-wake-model", "btn-runtime-wake"]) {
+      if ($(id)) $(id).hidden = state.updateBridge ? !showWake : false;
+    }
+    if (isSleeping) {
+      $("dot-cover").className = "dot warn";
+      $("txt-cover").textContent = "休眠中";
+      $("dot-overall").className = "dot warn";
+      $("txt-overall").textContent = serviceLabel;
+      $("btn-status-pill").title = t("settings.engineStatusTitle", { status: serviceLabel });
+      return;
+    }
   } catch {
     $("dot-service").className = "dot err";
     $("txt-service").textContent = "未连接";
@@ -264,11 +287,38 @@ if ($("btn-rail-model")) {
   };
 }
 
-$("btn-wake-model").onclick = async () => {
+async function sleepEngineFromUI(btn) {
+  if (state.isRunning || state.modelInfo?.busy || state.modelInfo?.running?.length || state.modelInfo?.queued?.length) {
+    toast(t("engine.sleepBusy"), "err");
+    return;
+  }
+  if (btn) btn.disabled = true;
   try {
-    await api("/api/model/wake", {});
-    refreshStatus();
+    await api("/api/studio/engine/sleep", {});
+    toast(t("engine.sleepingDone"));
+    await refreshStatus();
+  } catch (err) {
+    showError(err.message);
+  } finally {
+    if (btn) btn.disabled = false;
+  }
+}
+if ($("btn-sleep-engine")) $("btn-sleep-engine").onclick = () => sleepEngineFromUI($("btn-sleep-engine"));
+if ($("btn-runtime-sleep")) $("btn-runtime-sleep").onclick = () => sleepEngineFromUI($("btn-runtime-sleep"));
+
+$("btn-wake-model").onclick = async () => {
+  const btn = $("btn-wake-model");
+  btn.disabled = true;
+  try {
+    if (state.updateBridge && isEngineSleeping()) {
+      toast(t("engine.waking"));
+      await api("/api/studio/engine/wake", {});
+    } else {
+      await api("/api/model/wake", {});
+    }
+    await refreshStatus();
   } catch (err) { showError(err.message); }
+  finally { btn.disabled = false; }
 };
 $("btn-runtime-wake").onclick = () => $("btn-wake-model").click();
 

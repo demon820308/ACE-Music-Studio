@@ -86,13 +86,14 @@ function dayLabel(ts) {
 export function filteredSessions() {
   const q = state.search.trim().toLowerCase();
   const list = state.sessions.filter((s) => {
+    if (s.status !== "complete") return false;
     const ratingKey = s.rating > 0 ? "liked" : "unrated";
     if (!state.ratingFilter.has(ratingKey)) return false;
     const src = s.source || "generated";
     const filterSrc = src === "retake" ? "generated" : src;
     if (!state.sourceFilter.has(filterSrc)) return false;
     if (q) {
-      const hay = `${s.title || ""} ${s.caption || ""}`.toLowerCase();
+      const hay = `${s.title || ""} ${s.caption || ""} ${s.comment || ""}`.toLowerCase();
       if (!hay.includes(q)) return false;
     }
     return true;
@@ -153,8 +154,9 @@ export async function loadLibrary() {
   renderLibrary();
   syncActiveSession(state.sessions);
   syncRetakeSessionState();
-  if (!state.activeId && state.sessions.length) {
-    openDetail(state.sessions[0].id, false);
+  const visible = filteredSessions();
+  if (!state.activeId && visible.length) {
+    openDetail(visible[0].id, false);
   }
 }
 

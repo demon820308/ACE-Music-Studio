@@ -1,3 +1,4 @@
+pub mod audiocpp;
 pub mod config;
 pub mod diagnostics;
 pub mod installer;
@@ -17,7 +18,7 @@ use config::{config_file_path, load_or_bootstrap_config, save_config_atomic, Stu
 use diagnostics::{CacheStats, CleanCacheResult};
 use installer::NetworkProbeResult;
 use platform::system::PathHealth;
-use supervisor::{EnvironmentCheck, ServiceSupervisor};
+use supervisor::{EnvironmentCheck, LaunchStatus, ServiceSupervisor};
 use updater::AppUpdateInfo;
 
 pub struct AppState {
@@ -25,6 +26,141 @@ pub struct AppState {
     pub supervisor: Mutex<ServiceSupervisor>,
     pub needs_onboarding: Mutex<bool>,
     pub pending_app_update: Mutex<Option<AppUpdateInfo>>,
+    pub audiocpp: audiocpp::AudioCppManager,
+    pub launch_status: Mutex<LaunchStatus>,
+}
+
+fn set_launch_status(
+    app: &AppHandle,
+    phase: &str,
+    percent: u8,
+    title: impl Into<String>,
+    detail: impl Into<String>,
+    ui_url: Option<String>,
+) {
+    let status = LaunchStatus {
+        phase: phase.to_string(),
+        percent,
+        title: title.into(),
+        detail: detail.into(),
+        ui_url,
+    };
+    *app.state::<AppState>().launch_status.lock().unwrap() = status.clone();
+    let _ = app.emit("launch-progress", &status);
+}
+
+fn spawn_engine_prewarm(app: AppHandle) {
+    {
+        let state = app.state::<AppState>();
+        let status = state.launch_status.lock().unwrap();
+        if status.phase == "booting" {
+            return;
+        }
+        let cfg = state.config.lock().unwrap().clone();
+        if !ServiceSupervisor::inspect(&cfg).missing_items.is_empty() {
+            return;
+        }
+    }
+
+    set_launch_status(
+        &app,
+        "booting",
+        10,
+        "正在启动本地服务",
+        "可随时点击「进入工作台」先浏览曲库与编辑提示词",
+        None,
+    );
+
+    std::thread::spawn(move || {
+        let state = app.state::<AppState>();
+        let cfg = state.config.lock().unwrap().clone();
+
+        let shell_res = {
+            let mut sup = state.supervisor.lock().unwrap();
+            sup.start_ui_shell(&cfg, |percent, title, detail| {
+                set_launch_status(&app, "booting", percent, title, detail, None);
+            })
+        };
+
+        let (url, needs_model_wake) = match shell_res {
+            Ok(v) => v,
+            Err(err) => {
+                set_launch_status(&app, "error", 0, "启动失败", err, None);
+                return;
+            }
+        };
+
+        if !needs_model_wake {
+            if let Some(data_dir) = &cfg.data_dir {
+                let models_dir = cfg.resolved_models_dir().unwrap_or_else(|| data_dir.join("models"));
+                let out_dir = cfg.resolved_out_dir().unwrap_or_else(|| data_dir.join("output"));
+                let sheetsage_dir = models_dir.join("sheetsage2");
+                if sheetsage_dir.join("ready").is_file() {
+                    let engine_path = platform::paths::engine_path_in(data_dir, platform::current_os());
+                    supervisor::register_sheetsage2_if_needed(
+                        &engine_path,
+                        data_dir,
+                        &sheetsage_dir,
+                        &out_dir,
+                        &cfg,
+                    );
+                }
+            }
+            state.supervisor.lock().unwrap().set_engine_sleeping(false);
+            set_launch_status(&app, "ready", 100, "推理引擎已就绪", "", Some(url));
+            return;
+        }
+
+        set_launch_status(
+            &app,
+            "booting",
+            40,
+            "正在加载推理模型到显存",
+            "可先进入工作台浏览曲库与编辑提示词...",
+            Some(url.clone()),
+        );
+
+        let data_dir = cfg.data_dir.clone().unwrap();
+        let models_dir = cfg.resolved_models_dir().unwrap_or_else(|| data_dir.join("models"));
+        let out_dir = cfg.resolved_out_dir().unwrap_or_else(|| data_dir.join("output"));
+        let logs_dir = out_dir.join("logs");
+        let _ = std::fs::create_dir_all(&logs_dir);
+        let engine_log_path = logs_dir.join("desktop-engine.log");
+
+        let wake_res = supervisor::wake_cold_engine_in_place(&cfg, &engine_log_path).or_else(|_| {
+            // Fall back to supervisor restart path if the cold shell cannot wake in place.
+            state.supervisor.lock().unwrap().wake_engine(&cfg)
+        });
+
+        match wake_res {
+            Ok(()) => {
+                let sheetsage_dir = models_dir.join("sheetsage2");
+                if sheetsage_dir.join("ready").is_file() {
+                    set_launch_status(
+                        &app,
+                        "booting",
+                        90,
+                        "正在挂载 SheetSage2 扩展",
+                        "即将完成...",
+                        Some(url.clone()),
+                    );
+                    let engine_path = platform::paths::engine_path_in(&data_dir, platform::current_os());
+                    supervisor::register_sheetsage2_if_needed(
+                        &engine_path,
+                        &data_dir,
+                        &sheetsage_dir,
+                        &out_dir,
+                        &cfg,
+                    );
+                }
+                state.supervisor.lock().unwrap().set_engine_sleeping(false);
+                set_launch_status(&app, "ready", 100, "推理引擎已就绪", "", Some(url));
+            }
+            Err(err) => {
+                set_launch_status(&app, "error", 0, "推理引擎加载失败", err, Some(url));
+            }
+        }
+    });
 }
 
 #[derive(Debug, Serialize)]
@@ -35,6 +171,8 @@ pub struct BootstrapState {
     pub needs_onboarding: bool,
     pub is_ui_running: bool,
     pub engine_version: Option<String>,
+    pub engine_outdated: bool,
+    pub target_engine_version: String,
     pub path_health: Option<PathHealth>,
     pub cache_stats: CacheStats,
     pub config: StudioConfig,
@@ -63,6 +201,11 @@ fn build_bootstrap_state(
         .map(platform::system::inspect_path_health);
     let cache_stats = diagnostics::inspect_cache(&cfg);
     let engine_version = diagnostics::read_local_engine_version(&cfg);
+    let target_engine_version = platform::upstream::SUPPORTED_ENGINE_VERSION.to_string();
+    let engine_outdated = engine_version.as_deref().is_some_and(|local| {
+        platform::upstream::compare_engine_versions(local, &target_engine_version)
+            == Some(std::cmp::Ordering::Less)
+    });
     BootstrapState {
         app_version: env!("CARGO_PKG_VERSION").to_string(),
         os: platform::current_os(),
@@ -70,6 +213,8 @@ fn build_bootstrap_state(
         needs_onboarding,
         is_ui_running,
         engine_version,
+        engine_outdated,
+        target_engine_version,
         path_health,
         cache_stats,
         config: cfg,
@@ -92,6 +237,9 @@ async fn get_bootstrap_state(app: AppHandle) -> Result<BootstrapState, String> {
 
 #[tauri::command]
 fn set_data_dir(path: String, state: State<'_, AppState>) -> Result<BootstrapState, String> {
+    if state.launch_status.lock().unwrap().phase == "booting" {
+        return Err("正在加载推理引擎，请等待完成后再修改数据目录".to_string());
+    }
     let dir = PathBuf::from(path.trim());
     if dir.as_os_str().is_empty() {
         return Err("目录路径不能为空".to_string());
@@ -168,6 +316,11 @@ fn update_settings(
     if next_backend == next_ui {
         return Err("推理后端端口与 WebUI 端口不能相同".to_string());
     }
+    if (next_backend != cfg.backend_port || next_ui != cfg.ui_port)
+        && state.launch_status.lock().unwrap().phase == "booting"
+    {
+        return Err("正在加载推理引擎，请等待完成后再修改端口".to_string());
+    }
     cfg.backend_port = next_backend;
     cfg.ui_port = next_ui;
 
@@ -205,13 +358,16 @@ async fn install_engine(
     let cfg_clone = cfg.clone();
     let app_clone = app.clone();
     tauri::async_runtime::spawn_blocking(move || {
-        // Stop running services before replacing the engine binary on Windows.
-        app_clone
+        // Stop running services and wait for ports to close before replacing the engine binary on Windows.
+        let report = app_clone
             .state::<AppState>()
             .supervisor
             .lock()
             .unwrap()
-            .stop_all(&cfg_clone);
+            .stop_all_and_wait(&cfg_clone, Duration::from_secs(30));
+        if !report.all_stopped() {
+            return Err("后台服务尚未完全退出，请稍后重试或先在托盘彻底退出再更新引擎。".to_string());
+        }
         installer::install_or_update_engine(&app_clone, &cfg_clone)
     })
     .await
@@ -269,24 +425,39 @@ async fn export_diagnostics(state: State<'_, AppState>) -> Result<String, String
 }
 
 #[tauri::command]
+fn get_launch_status(state: State<'_, AppState>) -> LaunchStatus {
+    state.launch_status.lock().unwrap().clone()
+}
+
+#[tauri::command]
+fn prewarm_studio(app: AppHandle) {
+    spawn_engine_prewarm(app);
+}
+
+#[tauri::command]
 async fn launch_studio(app: AppHandle, _state: State<'_, AppState>) -> Result<String, String> {
     let cfg = _state.config.lock().unwrap().clone();
-    tauri::async_runtime::spawn_blocking(move || {
-        let app_state = app.state::<AppState>();
+    let app_for_task = app.clone();
+    let (url, needs_model_wake) = tauri::async_runtime::spawn_blocking(move || {
+        let app_state = app_for_task.state::<AppState>();
         let mut sup = app_state.supervisor.lock().unwrap();
-        sup.start_services(&cfg, |percent, title, detail| {
-            let _ = app.emit(
-                "launch-progress",
-                serde_json::json!({
-                    "percent": percent,
-                    "title": title,
-                    "detail": detail,
-                }),
-            );
+        sup.start_ui_shell(&cfg, |percent, title, detail| {
+            // Do not regress progress if background prewarm already progressed further.
+            let current = app_state.launch_status.lock().unwrap().clone();
+            if current.phase != "booting" || percent > current.percent {
+                set_launch_status(&app_for_task, "booting", percent, title, detail, None);
+            }
         })
     })
     .await
-    .map_err(|e| format!("启动服务任务异常：{e}"))?
+    .map_err(|e| format!("启动服务任务异常：{e}"))??;
+
+    if needs_model_wake {
+        spawn_engine_prewarm(app);
+    } else {
+        set_launch_status(&app, "ready", 100, "推理引擎已就绪", "", Some(url.clone()));
+    }
+    Ok(url)
 }
 
 #[tauri::command]
@@ -427,6 +598,7 @@ fn start_update_bridge(app: AppHandle) -> Option<String> {
                 let mut parts = first_line.split_whitespace();
                 let method = parts.next().unwrap_or("");
                 let path = parts.next().unwrap_or("").split('?').next().unwrap_or("");
+                let req_body = req.split_once("\r\n\r\n").map(|(_, b)| b).unwrap_or("");
 
                 let (status, body) = match (method, path) {
                     ("GET", "/check") => {
@@ -492,6 +664,105 @@ fn start_update_bridge(app: AppHandle) -> Option<String> {
                             ),
                         }
                     }
+                    ("GET", "/audiocpp/status") => {
+                        let state = app.state::<AppState>();
+                        let cfg = state.config.lock().unwrap().clone();
+                        let status = state.audiocpp.status(&cfg);
+                        (
+                            "200 OK",
+                            serde_json::to_string(&status).unwrap_or_else(|_| "{}".to_string()),
+                        )
+                    }
+                    ("POST", "/audiocpp/install") => {
+                        let state = app.state::<AppState>();
+                        let cfg = state.config.lock().unwrap().clone();
+                        let model_id = serde_json::from_str::<serde_json::Value>(req_body)
+                            .ok()
+                            .and_then(|v| v.get("model_id").and_then(|m| m.as_str()).map(String::from));
+                        match state.audiocpp.start_install(cfg, model_id) {
+                            Ok(()) => ("200 OK", serde_json::json!({ "ok": true }).to_string()),
+                            Err(err) => (
+                                "409 Conflict",
+                                serde_json::json!({ "error": err }).to_string(),
+                            ),
+                        }
+                    }
+                    ("POST", "/audiocpp/cancel") => {
+                        app.state::<AppState>().audiocpp.cancel_current();
+                        ("200 OK", serde_json::json!({ "ok": true }).to_string())
+                    }
+                    ("GET", "/launch/status") => {
+                        let st = app.state::<AppState>().launch_status.lock().unwrap().clone();
+                        (
+                            "200 OK",
+                            serde_json::to_string(&st).unwrap_or_else(|_| "{}".to_string()),
+                        )
+                    }
+                    ("POST", "/navigate/launcher") => {
+                        tray::open_settings_view_with_hash(&app, "setup");
+                        ("200 OK", serde_json::json!({ "ok": true }).to_string())
+                    }
+                    ("GET", "/engine/status") => {
+                        let state = app.state::<AppState>();
+                        let cfg = state.config.lock().unwrap().clone();
+                        let eng = state.supervisor.lock().unwrap().engine_state(&cfg);
+                        ("200 OK", serde_json::json!({ "state": eng }).to_string())
+                    }
+                    ("POST", "/engine/sleep") => {
+                        let state = app.state::<AppState>();
+                        if state.launch_status.lock().unwrap().phase == "booting" {
+                            (
+                                "409 Conflict",
+                                serde_json::json!({ "error": "推理引擎正在加载中，请稍候再休眠。" }).to_string(),
+                            )
+                        } else {
+                            let cfg = state.config.lock().unwrap().clone();
+                            let res = state.supervisor.lock().unwrap().sleep_engine(&cfg);
+                            match res {
+                                Ok(()) => ("200 OK", serde_json::json!({ "ok": true, "state": "sleeping" }).to_string()),
+                                Err(err) => (
+                                    "500 Internal Server Error",
+                                    serde_json::json!({ "error": err }).to_string(),
+                                ),
+                            }
+                        }
+                    }
+                    ("POST", "/engine/wake") => {
+                        let state = app.state::<AppState>();
+                        if state.launch_status.lock().unwrap().phase == "booting" {
+                            // Wait for the in-flight background prewarm instead of double-waking.
+                            let start = std::time::Instant::now();
+                            loop {
+                                let st = state.launch_status.lock().unwrap().clone();
+                                if st.phase == "ready" {
+                                    break ("200 OK", serde_json::json!({ "ok": true, "state": "running" }).to_string());
+                                }
+                                if st.phase == "error" {
+                                    break (
+                                        "500 Internal Server Error",
+                                        serde_json::json!({ "error": st.detail }).to_string(),
+                                    );
+                                }
+                                if start.elapsed() >= Duration::from_secs(180) {
+                                    break (
+                                        "504 Gateway Timeout",
+                                        serde_json::json!({ "error": "等待推理引擎加载超时" }).to_string(),
+                                    );
+                                }
+                                std::thread::sleep(Duration::from_millis(300));
+                            }
+                        } else {
+                            let cfg = state.config.lock().unwrap().clone();
+                            let res = state.supervisor.lock().unwrap().wake_engine(&cfg);
+                            match res {
+                                Ok(()) => ("200 OK", serde_json::json!({ "ok": true, "state": "running" }).to_string()),
+                                Err(err) => (
+                                    "500 Internal Server Error",
+                                    serde_json::json!({ "error": err }).to_string(),
+                                ),
+                            }
+                        }
+                    }
                     _ => (
                         "404 Not Found",
                         serde_json::json!({ "error": "Not found" }).to_string(),
@@ -534,6 +805,8 @@ pub fn run() {
             supervisor: Mutex::new(ServiceSupervisor::default()),
             needs_onboarding: Mutex::new(needs_onboarding),
             pending_app_update: Mutex::new(None),
+            audiocpp: audiocpp::AudioCppManager::default(),
+            launch_status: Mutex::new(LaunchStatus::default()),
         })
         .invoke_handler(tauri::generate_handler![
             get_bootstrap_state,
@@ -548,6 +821,8 @@ pub fn run() {
             install_engine,
             clean_cache,
             export_diagnostics,
+            get_launch_status,
+            prewarm_studio,
             launch_studio,
             open_data_dir,
             open_output_dir,

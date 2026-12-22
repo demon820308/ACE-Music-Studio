@@ -105,8 +105,8 @@ def _separate_chunks(
 
 
 def separate_stems_for_session(vdir: Path, wav_path: Path) -> list[dict[str, str]]:
-    """Separate wav_path into stems under vdir/stems and return stem metadata."""
-    stems_dir = vdir / "stems"
+    """Separate wav_path into stems under vdir/studio-stems and return stem metadata."""
+    stems_dir = vdir / "studio-stems"
     stems_dir.mkdir(parents=True, exist_ok=True)
 
     with _STEM_LOCK:

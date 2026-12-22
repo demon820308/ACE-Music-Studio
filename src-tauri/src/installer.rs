@@ -13,10 +13,9 @@ use tauri::{AppHandle, Emitter};
 use zip::ZipArchive;
 
 use crate::config::StudioConfig;
-use crate::diagnostics::read_local_engine_version;
 use crate::platform::{self, upstream};
 
-const GH_MIRRORS: &[&str] = &[
+pub(crate) const GH_MIRRORS: &[&str] = &[
     "https://gh-proxy.com",
     "https://v6.gh-proxy.org",
     "https://ghfast.top",

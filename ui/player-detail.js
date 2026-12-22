@@ -114,6 +114,42 @@ export async function openDetail(id, autoplay = false) {
         }
       };
     }
+    const commentEl = $("detail-comment");
+    const commentEditor = $("detail-comment-editor");
+    const commentInput = $("detail-comment-input");
+    if (commentEl && commentEditor && commentInput) {
+      let currentComment = String(song.comment || "").trim();
+      commentEl.textContent = currentComment || t("comment.empty");
+      commentEl.hidden = false;
+      commentEditor.hidden = true;
+      $("btn-edit-comment").onclick = () => {
+        commentInput.value = currentComment;
+        commentEl.hidden = true;
+        commentEditor.hidden = false;
+        commentInput.focus();
+      };
+      $("btn-cancel-comment").onclick = () => {
+        commentEditor.hidden = true;
+        commentEl.hidden = false;
+      };
+      $("btn-save-comment").onclick = async () => {
+        const nextComment = commentInput.value.trim();
+        try {
+          await api(`/api/sessions/${id}/song`, { comment: nextComment });
+          currentComment = nextComment;
+          song.comment = nextComment || undefined;
+          const idx = state.sessions.findIndex((s) => s.id === id);
+          if (idx >= 0) state.sessions[idx].comment = nextComment || undefined;
+          commentEl.textContent = currentComment || t("comment.empty");
+          commentEditor.hidden = true;
+          commentEl.hidden = false;
+          toast(t("comment.saved"), "ok");
+        } catch (err) {
+          toast(t("detail.saveFailed", { err: err.message || err }), "err");
+        }
+      };
+    }
+
     renderDetailLyrics(id, effectiveLyrics, song.seconds || (state.playingId === id ? audio.duration : 0), song.title, cap || src);
     updateDownloadLink(id);
 
@@ -183,7 +219,7 @@ export async function openDetail(id, autoplay = false) {
       openStemsModal(song);
     };
 
-    if (autoplay && ["complete", "stopped", "paused"].includes(detail.status)) {
+    if (autoplay && ["complete", "paused"].includes(detail.status)) {
       playSession(id, song.title || "未命名作品", opts.caption || src);
     }
   } catch (err) {

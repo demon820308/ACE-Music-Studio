@@ -1,11 +1,11 @@
-import { state, $, activeModel, MODEL_LABELS, supportsReference, showError, fmtTime, SOURCE_LABEL, closeAllModals, onModalClose, openModal, api, SONG_DRAG_TYPE, isWholeSongModel, supportsStreaming, showDialog, toast, triggerDownload } from "/core.js";
+import { state, $, activeModel, MODEL_LABELS, supportsReference, isEngineSleeping, showError, fmtTime, SOURCE_LABEL, closeAllModals, onModalClose, openModal, api, SONG_DRAG_TYPE, isWholeSongModel, supportsStreaming, showDialog, toast, triggerDownload } from "/core.js";
 import { t } from "/i18n.js";
-import { syncYue2CoverState, openSettingsModal } from "/settings.js";
-import { applyMashupSelection, openScoreUploadModal, renderMashupChips, openMediaSongModal } from "/score-tools.js";
+import { syncYue2CoverState, openSettingsModal, refreshStatus } from "/settings.js";
+import { applyMashupSelection, openScoreUploadModal, renderMashupChips, openMediaSongModal, handleScoreUploadFile } from "/score-tools.js";
 import { openRecordModal, makeWaveBars, openKeyboardModal } from "/audio-tools.js";
 import { loadLibrary } from "/library.js";
 import { openDetail } from "/player-detail.js";
-import { runInspireLlmWrite } from "/llm.js";
+import { runInspireLlmWrite, applyLlmExpansion, buildInspireContext } from "/llm.js";
 
 // --- Mode & Composer ---
 function syncCoverStyleUI() {
@@ -692,10 +692,11 @@ function scoreReference(ref) {
     if (state.reference !== ref || ref.status !== "scoring") return;
     const elapsed = Math.floor((Date.now() - startedAt) / 1000);
     const secTxt = elapsed > 0 ? ` ${elapsed}s` : "";
-    $("ref-status").textContent = `SheetSage2 扒谱中...${secTxt}`;
+    const waking = isEngineSleeping();
+    $("ref-status").textContent = waking ? `${t("engine.waking")}${secTxt}` : `SheetSage2 扒谱中...${secTxt}`;
     if (state.mode !== "inspire" || state.isRunning) {
       $("progress-wrap").hidden = false;
-      setProgress("SheetSage2 正在扒谱...", null, null, secTxt.trim());
+      setProgress(waking ? t("engine.waking") : "SheetSage2 正在扒谱...", null, null, secTxt.trim());
     }
   };
   updateScoringText();
@@ -703,8 +704,10 @@ function scoreReference(ref) {
   const timer = setInterval(updateScoringText, 1000);
 
   ref.scorePromise = (async () => {
+    const wasSleeping = isEngineSleeping();
     try {
       const scored = await api(`/api/sessions/${ref.id}/score`, {});
+      if (wasSleeping) refreshStatus();
       if (state.reference !== ref) return null;
       ref.abc = scored.abc;
       ref.seconds = scored.seconds || ref.seconds;
@@ -975,6 +978,10 @@ function handleCoverDrop(e) {
     importGenerationInputs(f);
     return;
   }
+  if (f && /\.(abc|mid|midi|xml|musicxml|mxl)$/i.test(f.name || "")) {
+    handleScoreUploadFile(f);
+    return;
+  }
   if (f) {
     uploadAudioFile(f, state.mode !== "retake").catch((err) => showError(err.message));
   }
@@ -1136,7 +1143,7 @@ export async function pollEvents(id, token) {
       if (["complete", "stopped", "failed", "paused"].includes(data.status)) {
         setRunningUI(false, data.status);
         await loadLibrary();
-        if (data.status === "complete" || data.status === "stopped") openDetail(id, true);
+        if (data.status === "complete") openDetail(id, true);
         return;
       }
     } catch (err) {
@@ -1294,13 +1301,12 @@ $("btn-generate").onclick = async () => {
           expanded = await api("/api/studio/llm/inspire", {
             prompt: idea,
             instrumental: state.inspireInst,
+            ...buildInspireContext(),
           });
         }
         if (genToken !== state.pendingGenToken || !state.isRunning) return;
         inspireOverride = expanded;
-        $("caption").value = expanded.caption || idea;
-        $("lyrics").value = expanded.lyrics || (state.inspireInst ? "[Instrumental]" : "");
-        syncStyleChips();
+        applyLlmExpansion(expanded, { overwriteCaption: true, fallbackCaption: idea });
       } catch (err) {
         if (genToken === state.pendingGenToken) {
           setRunningUI(false);
@@ -1360,9 +1366,11 @@ $("btn-generate").onclick = async () => {
   }
 
   const payload = buildGeneratePayload(state.modelInfo, state.mode, needsRef ? state.reference : null, inspireOverride);
+  const wasSleeping = isEngineSleeping();
   try {
-    setProgress("正在提交任务...", null, null, "");
+    setProgress(wasSleeping ? t("engine.waking") : "正在提交任务...", null, null, "");
     const version = await api("/api/sessions", payload);
+    if (wasSleeping) refreshStatus();
     if (genToken !== state.pendingGenToken) return;
     state.runningId = version.id;
     state.pollToken++;

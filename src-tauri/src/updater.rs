@@ -123,40 +123,112 @@ pub fn parse_sha256sums_for_asset(manifest: &str, asset_name: &str) -> Result<St
     Err(format!("SHA256SUMS.txt 中未找到 {asset_name} 的校验值"))
 }
 
+fn parse_tag_from_release_url(url: &str) -> Option<String> {
+    let marker = "/releases/tag/";
+    let idx = url.find(marker)?;
+    let rest = &url[idx + marker.len()..];
+    let tag = rest.split(['?', '#', '/']).next()?.trim();
+    if tag.is_empty() {
+        None
+    } else {
+        Some(tag.to_string())
+    }
+}
+
+fn parse_assets_from_expanded_html(html: &str, tag: &str) -> Vec<GithubAsset> {
+    let prefix = format!("/{APP_REPO}/releases/download/{tag}/");
+    let mut assets = Vec::new();
+    let mut rest = html;
+    while let Some(pos) = rest.find(&prefix) {
+        let after_prefix = &rest[pos + prefix.len()..];
+        let end = after_prefix
+            .find(['"', '\'', '?', '#', ' '])
+            .unwrap_or(after_prefix.len());
+        let name = after_prefix[..end].trim();
+        if !name.is_empty() && !assets.iter().any(|a: &GithubAsset| a.name == name) {
+            assets.push(GithubAsset {
+                name: name.to_string(),
+                browser_download_url: format!(
+                    "https://github.com/{APP_REPO}/releases/download/{tag}/{name}"
+                ),
+            });
+        }
+        rest = &after_prefix[end..];
+    }
+    assets
+}
+
+fn fetch_latest_release_via_html(client: &reqwest::blocking::Client) -> Result<GithubRelease, String> {
+    let latest_url = releases_page_url();
+    let resp = client
+        .get(&latest_url)
+        .send()
+        .map_err(|e| format!("无法连接 GitHub 发布页：{e}"))?;
+    let final_url = resp.url().as_str().to_string();
+    let status = resp.status();
+    if status.as_u16() == 404 || final_url.ends_with("/releases") {
+        return Err("NO_RELEASE".to_string());
+    }
+    if !status.is_success() {
+        return Err(format!("GitHub 发布页返回异常状态：{status}"));
+    }
+    let tag = parse_tag_from_release_url(&final_url)
+        .ok_or_else(|| "无法从 GitHub 发布页解析最新版本号".to_string())?;
+    let expanded_url = format!("https://github.com/{APP_REPO}/releases/expanded_assets/{tag}");
+    let assets_html = client
+        .get(&expanded_url)
+        .send()
+        .ok()
+        .filter(|r| r.status().is_success())
+        .and_then(|r| r.text().ok())
+        .unwrap_or_default();
+    let assets = parse_assets_from_expanded_html(&assets_html, &tag);
+    Ok(GithubRelease {
+        tag_name: tag.clone(),
+        html_url: format!("https://github.com/{APP_REPO}/releases/tag/{tag}"),
+        body: None,
+        assets,
+    })
+}
+
+fn no_release_info() -> AppUpdateInfo {
+    AppUpdateInfo {
+        current_version: APP_CURRENT_VERSION.to_string(),
+        latest_version: None,
+        update_available: false,
+        release_url: releases_page_url(),
+        release_notes: None,
+        install_kind: current_install_kind().as_str(),
+        asset_name: None,
+        asset_url: None,
+        sha256_url: None,
+        message: format!("当前已是最新版本（v{APP_CURRENT_VERSION}）。"),
+    }
+}
+
 pub fn check_app_update(cfg: &StudioConfig) -> Result<AppUpdateInfo, String> {
     let client = installer::build_http_client(cfg.http_proxy.as_deref(), 12)?;
     let url = format!("https://api.github.com/repos/{APP_REPO}/releases/latest");
-    let resp = client
+    let release = match client
         .get(&url)
         .header("Accept", "application/vnd.github+json")
         .send()
-        .map_err(|e| format!("无法连接 GitHub 检查更新：{e}"))?;
-
-    let status = resp.status();
-    if status.as_u16() == 403 || status.as_u16() == 429 {
-        return Err("GitHub API 触发频率限制，请稍后重试或配置代理。".to_string());
-    }
-    if status.as_u16() == 404 {
-        return Ok(AppUpdateInfo {
-            current_version: APP_CURRENT_VERSION.to_string(),
-            latest_version: None,
-            update_available: false,
-            release_url: releases_page_url(),
-            release_notes: None,
-            install_kind: current_install_kind().as_str(),
-            asset_name: None,
-            asset_url: None,
-            sha256_url: None,
-            message: format!("当前已是最新版本（v{APP_CURRENT_VERSION}）。"),
-        });
-    }
-    if !status.is_success() {
-        return Err(format!("GitHub API 返回异常状态：{status}"));
-    }
-
-    let release: GithubRelease = resp
-        .json()
-        .map_err(|e| format!("解析发布信息失败：{e}"))?;
+    {
+        Ok(resp) if resp.status().as_u16() == 404 => return Ok(no_release_info()),
+        Ok(resp) if resp.status().as_u16() == 403 || resp.status().as_u16() == 429 => {
+            // Fall back to release HTML redirect + expanded_assets when GitHub API is rate-limited.
+            match fetch_latest_release_via_html(&client) {
+                Ok(r) => r,
+                Err(e) if e == "NO_RELEASE" => return Ok(no_release_info()),
+                Err(e) => return Err(format!("GitHub API 触发频率限制，且回退发布页失败：{e}")),
+            }
+        }
+        Ok(resp) if resp.status().is_success() => resp
+            .json::<GithubRelease>()
+            .map_err(|e| format!("解析发布信息失败：{e}"))?,
+        Ok(resp) => return Err(format!("GitHub API 返回异常状态：{}", resp.status())),
+        Err(e) => return Err(format!("无法连接 GitHub 检查更新：{e}")),
+    };
 
     let latest_norm = upstream::normalize_engine_version(&release.tag_name);
     let update_available = match upstream::compare_engine_versions(APP_CURRENT_VERSION, &latest_norm)
@@ -402,5 +474,22 @@ mod tests {
             "ACE-Music-Studio_0.2.0_macos-arm64.dmg"
         );
         assert!(match_release_asset(&assets, InstallKind::Unsupported).is_none());
+    }
+
+    #[test]
+    fn parses_tag_and_assets_from_html_fallback() {
+        let url = "https://github.com/demon820308/ACE-Music-Studio/releases/tag/v0.2.0";
+        assert_eq!(parse_tag_from_release_url(url).as_deref(), Some("v0.2.0"));
+        assert!(parse_tag_from_release_url("https://github.com/demon820308/ACE-Music-Studio/releases").is_none());
+
+        let html = r#"
+            <a href="/demon820308/ACE-Music-Studio/releases/download/v0.2.0/ACE-Music-Studio_0.2.0_windows-x64-setup.exe">Setup</a>
+            <a href="/demon820308/ACE-Music-Studio/releases/download/v0.2.0/ACE-Music-Studio_0.2.0_windows-x64-setup.exe">Dup</a>
+            <a href="/demon820308/ACE-Music-Studio/releases/download/v0.2.0/SHA256SUMS.txt">Sums</a>
+        "#;
+        let assets = parse_assets_from_expanded_html(html, "v0.2.0");
+        assert_eq!(assets.len(), 2);
+        assert_eq!(assets[0].name, "ACE-Music-Studio_0.2.0_windows-x64-setup.exe");
+        assert_eq!(assets[1].name, "SHA256SUMS.txt");
     }
 }

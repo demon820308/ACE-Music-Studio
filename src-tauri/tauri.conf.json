@@ -1,7 +1,7 @@
 {
   "$schema": "https://schema.tauri.app/config/2",
   "productName": "Ace-Music-Studio",
-  "version": "0.1.4",
+  "version": "0.1.5",
   "identifier": "com.acemusic.studio",
   "build": {
     "frontendDist": "../desktop"
@@ -30,7 +30,9 @@
     "category": "Music",
     "shortDescription": "Cross-platform desktop client for ACE Music local AI music generation",
     "resources": {
-      "../ui/*": "ui/"
+      "../ui/*": "ui/",
+      "../tools/**/*": "tools/",
+      "../人声训练与翻唱.bat": "人声训练与翻唱.bat"
     },
     "icon": [
       "icons/32x32.png",

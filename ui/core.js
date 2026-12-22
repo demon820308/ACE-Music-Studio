@@ -33,6 +33,7 @@ export const state = {
   promptExamples: [],
   promptMine: [],
   modelInfo: null,
+  updateBridge: false,
 };
 
 export const SONG_DRAG_TYPE = "application/x-acemusic-song";
@@ -127,9 +128,11 @@ export function supportsStreaming(info = state.modelInfo) {
   return ["audiocpp", "ace-step-1.5"].includes(info.model) && info.streaming === true;
 }
 export const supportsReference = (model = activeModel()) => !["ace-step-1.0", "audiocpp"].includes(model);
+export const isEngineSleeping = (info = state.modelInfo) => ["sleeping", "cold"].includes(info?.readiness);
 
 // --- Modals & In-App Dialog Helper ---
 export function openModal(id) { $(id)?.classList.add("open"); }
+export function closeModal(id) { $(id)?.classList.remove("open"); }
 const _modalCloseHooks = [];
 export function onModalClose(fn) { _modalCloseHooks.push(fn); }
 export function closeAllModals() {

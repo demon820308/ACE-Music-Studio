@@ -8,6 +8,8 @@ import "/player-detail.js";
 import "/score-tools.js";
 import "/audio-tools.js";
 import "/retake-studio.js";
+import "/rewrite.js";
+
 
 // --- Left Rail Collapse Toggle (like acemusic.ai/create/) ---
 const RAIL_KEY = "acemusic-rail-collapsed";
@@ -71,6 +73,11 @@ document.querySelectorAll(".box-resize-handle").forEach((handle) => {
   }
   api("/api/studio-config")
     .then((cfg) => {
+      state.updateBridge = Boolean(cfg?.update_bridge);
+      if (state.updateBridge) {
+        refreshStatus();
+        initEngineBootBar();
+      }
       if (cfg?.backend_url) {
         document.querySelectorAll("a[data-backend-link]").forEach((a) => {
           a.href = cfg.backend_url.replace(/\/+$/, "") + "/";
@@ -140,4 +147,69 @@ document.querySelectorAll(".box-resize-handle").forEach((handle) => {
   loadLibrary().catch((err) => showError(err.message));
   setInterval(refreshStatus, 15000);
 })();
+
+function initEngineBootBar() {
+  const bar = $("engine-boot-bar");
+  const textEl = $("engine-boot-text");
+  const pctEl = $("engine-boot-pct");
+  const fillEl = $("engine-boot-fill");
+  if (!bar || !textEl || !pctEl || !fillEl) return;
+
+  bar.title = t("boot.backTitle");
+  bar.onclick = () => {
+    api("/api/studio/navigate/launcher", {}, "POST").catch(() => {});
+  };
+
+  let timer = null;
+  let wasBooting = false;
+  let shownPct = 0;
+
+  const stop = () => {
+    if (timer) {
+      clearInterval(timer);
+      timer = null;
+    }
+  };
+
+  const poll = async () => {
+    try {
+      const st = await api("/api/studio/launch/status");
+      if (!st || st.phase === "idle" || st.phase === "ready") {
+        bar.hidden = true;
+        bar.classList.remove("error");
+        stop();
+        if (wasBooting && st?.phase === "ready") {
+          refreshStatus();
+          loadLibrary().catch(() => {});
+        }
+        wasBooting = false;
+        return;
+      }
+      if (st.phase === "error") {
+        bar.hidden = false;
+        bar.classList.add("error");
+        textEl.textContent = st.detail ? `${st.title || t("boot.failed")}: ${st.detail}` : (st.title || t("boot.failed"));
+        pctEl.textContent = "";
+        fillEl.style.width = "100%";
+        stop();
+        wasBooting = false;
+        return;
+      }
+      wasBooting = true;
+      bar.hidden = false;
+      bar.classList.remove("error");
+      const rawPct = typeof st.percent === "number" ? st.percent : 0;
+      shownPct = Math.min(96, Math.max(shownPct + (shownPct < 92 ? 1.5 : 0), rawPct));
+      const displayPct = Math.round(shownPct);
+      textEl.textContent = st.detail ? `${st.title} · ${st.detail}` : (st.title || t("boot.loading"));
+      pctEl.textContent = `${displayPct}%`;
+      fillEl.style.width = `${Math.max(4, shownPct).toFixed(1)}%`;
+    } catch {
+      // Keep current state across transient polling errors.
+    }
+  };
+
+  poll();
+  timer = setInterval(poll, 1000);
+}
 

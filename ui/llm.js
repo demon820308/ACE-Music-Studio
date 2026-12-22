@@ -1,4 +1,4 @@
-import { $, state, api, openModal, showError } from "/core.js";
+import { $, state, activeModel, api, openModal, showError } from "/core.js";
 import { t } from "/i18n.js";
 import { syncStyleChips, syncInspireHint } from "/composer.js";
 import { openSettingsModal } from "/settings.js";
@@ -377,7 +377,21 @@ function toggleLyricsAiBar(forceOpen) {
   if (open) $("lyrics-ai-prompt")?.focus();
 }
 
-function applyLlmExpansion(res, { overwriteCaption = false, fallbackCaption = "" } = {}) {
+export function buildInspireContext() {
+  const durInput = Number($("duration")?.value);
+  const refSec = state.mode !== "inspire" && state.reference?.seconds ? Number(state.reference.seconds) : NaN;
+  const durationSec = Number.isFinite(durInput) && durInput > 0 ? durInput : (Number.isFinite(refSec) && refSec > 0 ? refSec : null);
+  const bpmInput = Number($("bpm")?.value);
+  const bpmHint = Number.isFinite(bpmInput) && bpmInput > 0 ? bpmInput : null;
+  return {
+    language: $("language")?.value || "",
+    durationSec,
+    bpmHint,
+    targetModel: activeModel(),
+  };
+}
+
+export function applyLlmExpansion(res, { overwriteCaption = false, fallbackCaption = "" } = {}) {
   const prevLyrics = $("lyrics")?.value ?? "";
   if ($("lyrics") && res.lyrics) {
     if (prevLyrics !== res.lyrics) {
@@ -395,7 +409,12 @@ function applyLlmExpansion(res, { overwriteCaption = false, fallbackCaption = ""
   }
   if ($("bpm") && !$("bpm").value && res.bpm) $("bpm").value = String(res.bpm);
   if ($("keyscale") && !$("keyscale").value && res.keyscale) $("keyscale").value = res.keyscale;
-  if ($("language") && !$("language").value && res.language) $("language").value = res.language;
+  const langEl = $("language");
+  if (langEl && !langEl.value && res.language) {
+    // Only select codes present in the dropdown; unknown languages stay on auto-detect ("").
+    const ok = Array.from(langEl.options).some((opt) => opt.value === res.language);
+    if (ok) langEl.value = res.language;
+  }
 }
 
 export async function runInspireLlmWrite() {
@@ -423,6 +442,7 @@ export async function runInspireLlmWrite() {
     const res = await api("/api/studio/llm/inspire", {
       prompt: idea,
       instrumental: state.inspireInst,
+      ...buildInspireContext(),
     });
     const nextText = [res.caption, res.lyrics].filter(Boolean).join("\n\n") || idea;
     if (promptEl) {
@@ -472,6 +492,7 @@ async function runInlineLyricsAi(customPrompt) {
         instrumental: false,
         styleHint: $("caption")?.value.trim() || "",
         existingLyrics: $("lyrics")?.value.trim() || "",
+        ...buildInspireContext(),
       },
       "POST",
       ac.signal,

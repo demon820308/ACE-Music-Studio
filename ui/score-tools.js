@@ -2,7 +2,9 @@ import { Score } from "/score.js";
 import { t, tr } from "/i18n.js";
 import { MelodyEditor } from "/melody-editor.js";
 import { parseMidiToAbc, parseMusicXmlToAbc } from "/score-import.js";
-import { triggerDownload } from "/core.js";
+import { triggerDownload, activeModel, isEngineSleeping } from "/core.js";
+import { refreshStatus } from "/settings.js";
+import { applyLlmExpansion } from "/llm.js";
 // --- Score / Piano Roll / Sheet Modal (reusing /score.js + /abcjs.js) ---
 let scoreEngine = null;
 let scoreView = "sheet";
@@ -64,6 +66,14 @@ $("btn-sheet-download").onclick = () => {
   const blob = new Blob([abc], { type: "text/plain;charset=utf-8" });
   triggerDownload(blob, `${title}.abc`);
 };
+if ($("btn-sheet-download-abc")) {
+  $("btn-sheet-download-abc").onclick = () => {
+    const title = ($("sheet-paper-title").textContent || "sheet-music").replace(/[\\/:*?"<>|]/g, "_");
+    const abc = $("abc-source").value.trim();
+    if (!abc) return;
+    triggerDownload(new Blob([abc], { type: "text/plain;charset=utf-8" }), `${title}.abc`);
+  };
+}
 
 let refMelodyEditor = null;
 let scoreMelodyEditor = null;
@@ -288,16 +298,14 @@ async function handleMediaUploadFiles(fileList) {
     const res = await api("/api/studio/llm/analyze-media", {
       images: images.slice(0, 4),
       hint: ($("media-theme-word")?.value || "").trim(),
+      targetModel: activeModel(),
     });
     closeAllModals();
     if (state.mode === "inspire" && $("inspire-prompt")) {
       $("inspire-prompt").value = res.prompt || `${res.title ? `《${res.title}》：` : ""}${res.caption || ""}`;
       syncInspireHint();
     }
-    if (res.caption && $("caption")) { $("caption").value = res.caption; syncStyleChips(); }
-    if (res.lyrics && $("lyrics")) $("lyrics").value = res.lyrics;
-    if (res.language && $("language")) $("language").value = res.language;
-    if (res.bpm && $("bpm")) $("bpm").value = String(res.bpm);
+    applyLlmExpansion(res, { overwriteCaption: true });
     if (state.mode !== "inspire") $("caption")?.focus();
     else $("inspire-prompt")?.focus();
   } catch (err) {
@@ -433,7 +441,8 @@ export async function applyMashupSelection(picked) {
   $("cover-dropzone").hidden = true;
   $("ref-active").hidden = false;
   $("ref-title").textContent = title;
-  $("ref-status").textContent = "正在为两首歌曲扒谱并合并混搭乐谱...";
+  const wasSleeping = isEngineSleeping();
+  $("ref-status").textContent = wasSleeping ? t("engine.waking") : "正在为两首歌曲扒谱并合并混搭乐谱...";
   $("ref-shift-row").hidden = true;
   renderMashupChips();
   showError("");
@@ -445,6 +454,7 @@ export async function applyMashupSelection(picked) {
       api(`/api/sessions/${sA.id}`).catch(() => null),
       api(`/api/sessions/${sB.id}`).catch(() => null),
     ]);
+    if (wasSleeping) refreshStatus();
     const mergedAbc = mergeAbcMashup(scoreA.abc, scoreB.abc, title);
     state.reference.abc = mergedAbc;
     state.reference.status = "ready";
@@ -930,7 +940,7 @@ export function openScoreUploadModal() {
   openModal("modal-score-upload");
 }
 
-async function handleScoreUploadFile(file) {
+export async function handleScoreUploadFile(file) {
   if (!file) return;
   try {
     showError("");

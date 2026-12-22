@@ -3,7 +3,7 @@ use sha2::{Digest, Sha256};
 use super::{TargetArch, TargetOs};
 
 pub const UPSTREAM_REPO: &str = "ACE-Music/ACE-Music-V1-Flash";
-pub const SUPPORTED_ENGINE_VERSION: &str = "v0.3.2";
+pub const SUPPORTED_ENGINE_VERSION: &str = "v0.3.3";
 
 pub fn engine_release_base() -> String {
     format!("https://github.com/{UPSTREAM_REPO}/releases/download/{SUPPORTED_ENGINE_VERSION}")
@@ -46,7 +46,7 @@ pub struct EngineAsset {
     pub binary_name: &'static str,
 }
 
-/// Maps current process OS/arch to official ACE-Music release assets (verified against v0.3.2).
+/// Maps current process OS/arch to official ACE-Music release assets (verified against v0.3.3).
 pub fn resolve_engine_asset(os: TargetOs, arch: TargetArch) -> Result<EngineAsset, String> {
     match (os, arch) {
         (TargetOs::Windows, TargetArch::X86_64) => Ok(EngineAsset {

@@ -1,6 +1,7 @@
 import { $, fmtTime, SVG_PAUSE, SVG_PLAY, audio, showError, openModal, api, closeAllModals, onModalClose, state, triggerDownload } from "/core.js";
 import { t } from "/i18n.js";
 import { uploadAudioFile, setMode, renderRefCardVisuals, syncInspireHint } from "/composer.js";
+import { openStudioTracks } from "/studio-tracks.js";
 
 const stemsAudio = new Audio();
 const stemsState = { song: null, mode: "vocals_inst", stems: [], activeTrack: "full", bars: [] };
@@ -158,6 +159,7 @@ export async function openStemsModal(song) {
   renderStemsTracks();
   syncStemsPlayerUI();
   openModal("modal-stems");
+  openStudioTracks(song);
   requestAnimationFrame(drawStemsWaveform);
 
   try {

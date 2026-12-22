@@ -356,6 +356,99 @@ def extract_json_object(text: str) -> dict:
     return json.loads(s[start : end + 1])
 
 
+_SONGWRITING_RULES = (
+    "Caption rules (English, 120-450 chars, concrete what-a-listener-hears style, no markdown): "
+    "Order: (1) specific genre/style, (2) voice (gender, register, delivery; or 'instrumental'), "
+    "(3) main instruments, (4) mood and energy arc, (5) mix/production texture. "
+    "NEVER name reference artists; NEVER put BPM or key in caption (use bpm/keyscale fields). "
+    "Turn style contrasts into time evolution instead of contradictions (e.g. 'soft strings intro evolving into heavy rock chorus').\n"
+    "Lyrics rules: "
+    "(1) anti-AI-slop: anchor the song on ONE core metaphor or concrete scene; avoid empty adjective stacking "
+    "(e.g. neon skies, electric hearts, endless dreams / 霓虹、星辰大海、破碎的梦) and mixed metaphors; "
+    "(2) bracketed section tags with concise arrangement notes after a dash (max 1-2 short cues), "
+    "e.g. [Intro - Soft Piano], [Verse 1 - Warm Male Vocal], [Pre-Chorus - Snare Build], "
+    "[Chorus - Full Band, Stacked Harmonies], [Bridge - Stripped Back], [Guitar Solo], [Outro - Fade Out]; "
+    "useful cue tags: whispered, raspy vocal, falsetto, powerful belting, spoken word, harmonies, Build, Drop, Breakdown, Fade Out; "
+    "(3) keep caption and lyrics consistent in instruments, vocal style, and mood; "
+    "(4) instrumental-only sections have no sung lines; write out repeated [Chorus] lyrics in full each time; "
+    "(5) one singable phrase per line (English 6-10 syllables, Chinese 6-14 chars), balanced line lengths within each section (±1-2), blank line between sections; "
+    "(6) backing vocals/ad-libs in parentheses like (oh yeah); no numbering, emoji, or non-tag stage directions; "
+    "(7) caption + lyrics together MUST be under 4096 characters."
+)
+
+
+def _sanitize_bpm(val):
+    if isinstance(val, bool) or not isinstance(val, (int, float)):
+        return None
+    bpm = int(round(val))
+    return bpm if 30 <= bpm <= 300 else None
+
+
+def _structure_hint(duration_sec=None, bpm_hint=None) -> str:
+    parts = []
+    if isinstance(duration_sec, (int, float)) and duration_sec > 0:
+        d = int(round(duration_sec))
+        if d <= 75:
+            parts.append(f"Target duration ~{d}s: concise structure (short intro, 1 verse, 1 chorus, outro).")
+        elif d <= 150:
+            parts.append(f"Target duration ~{d}s: compact structure (2 verses + 2 choruses, optional short intro/outro).")
+        else:
+            parts.append(f"Target duration ~{d}s: full song (intro, 2 verses, pre-chorus, 2-3 choruses, bridge, outro).")
+    if isinstance(bpm_hint, (int, float)) and 30 <= bpm_hint <= 300:
+        b = int(round(bpm_hint))
+        pace = "slow — fewer lines, leave breathing room" if b < 85 else ("fast — crisp lines, clear section breaks" if b >= 140 else "mid-tempo")
+        parts.append(f"Target BPM ~{b} ({pace}).")
+    return "\n".join(parts)
+
+
+def _clean_lyrics(text: str, instrumental: bool = False, target_model: str = "flash") -> str:
+    raw = (text or "").strip()
+    is_flash = not target_model or target_model == "flash"
+    if instrumental:
+        if not is_flash:
+            return "[Instrumental]"
+        # Keep only bracketed section arrangement tags so Flash gets instrumental structure without vocals.
+        tags = []
+        for line in raw.splitlines():
+            s = re.sub(r"^\*{1,2}(.*)\*{1,2}$", r"\1", line.strip()).strip()
+            if re.fullmatch(r"\[[^\[\]\n]{1,80}\]", s):
+                tags.append(s)
+        return "\n\n".join(tags) if tags else "[Instrumental]"
+
+    lines = []
+    for line in raw.splitlines():
+        s = line.strip()
+        if not s:
+            if lines and lines[-1] != "":
+                lines.append("")
+            continue
+        s = re.sub(r"^\*{1,2}(\[[^\[\]]+\])\*{1,2}$", r"\1", s)
+        if not s.startswith("["):
+            s = re.sub(r"^\d+[\.\)、]\s*", "", s)
+        if s.startswith("[") and lines and lines[-1] != "":
+            lines.append("")
+        lines.append(s)
+    return "\n".join(lines).strip()
+
+
+def _trim_to_budget(caption: str, lyrics: str, max_total: int = 4096) -> tuple[str, str]:
+    if len(caption) + len(lyrics) <= max_total:
+        return caption, lyrics
+    cap = caption[: max(0, max_total - 200)].rstrip() if len(caption) > max_total - 200 else caption
+    budget = max(0, max_total - len(cap))
+    kept = []
+    used = 0
+    for line in lyrics.splitlines():
+        add = len(line) + (1 if kept else 0)
+        if used + add > budget:
+            break
+        kept.append(line)
+        used += add
+    while kept and re.fullmatch(r"\[[^\[\]]+\]", kept[-1].strip()):
+        kept.pop()
+    return cap, "\n".join(kept).strip()
+
+
 def expand_inspiration(
     out_dir: Path,
     prompt: str,
@@ -363,6 +456,9 @@ def expand_inspiration(
     language: str = "",
     style_hint: str = "",
     existing_lyrics: str = "",
+    duration_sec: float = None,
+    bpm_hint: float = None,
+    target_model: str = "flash",
 ) -> dict:
     idea = (prompt or "").strip()
     if not idea:
@@ -371,34 +467,30 @@ def expand_inspiration(
     if not prof:
         raise RuntimeError("尚未配置 AI 写词模型，请在右上角「设置 → AI 辅助模型」中添加本地 Ollama 或 API")
 
+    is_flash = not target_model or target_model == "flash"
+    inst_rule = (
+        'If instrumental is requested, return a pure section-tag arrangement with NO sung lines '
+        '(e.g. "[Intro - Soft Synth]\\n\\n[Groove A - Driving Beat]\\n\\n[Hook - Bright Lead]\\n\\n[Breakdown - Bass Only]\\n\\n[Outro - Fade Out]").'
+        if is_flash
+        else 'If instrumental is requested, return "[Instrumental]".'
+    )
     sys_prompt = (
-        "You are an expert songwriter and prompt engineer for ACE Music V1 Flash. "
-        "Given a short user song idea, return ONLY a valid JSON object with keys:\n"
-        '- "caption": English sonic description (120-450 chars, concrete what-a-listener-hears style, no markdown). '
-        "Include in order of effect: (1) specific genre/style (e.g. synthwave, bossa nova, mandopop ballad), "
-        "(2) voice (gender, register, delivery; or 'instrumental' if instrumental), "
-        "(3) main instruments, (4) mood and energy arc, (5) mix/production texture (e.g. warm, wide spacious mix, clean modern drums). "
-        "NEVER name reference artists, NEVER include contradictions, and NEVER put BPM or key in caption (use the bpm/keyscale fields instead).\n"
-        '- "lyrics": complete song lyrics with bracketed section tags and short arrangement notes after a dash, '
-        'e.g. [Intro - Soft Piano], [Verse 1 - Warm Male Vocal, Acoustic Guitar], [Pre-Chorus - Snare Build], '
-        '[Chorus - Full Band, Stacked Harmonies], [Verse 2 - Tight Bass, Drums Enter], [Bridge - Stripped Back, Strings Swell], '
-        '[Guitar Solo - Electric Guitar], [Outro - Piano Fades Out]. '
-        "Rules for lyrics: (1) instrumental-only sections like [Guitar Solo] have no sung lines; "
-        "(2) write out repeated [Chorus] lyrics in full each time (the model never auto-repeats); "
-        "(3) one singable phrase per line with balanced syllable counts per section, no long/rushed lines; "
-        "(4) put backing vocals/ad-libs in parentheses like (oh yeah); "
-        "(5) no numbering, emoji, or non-tag stage directions; "
-        "(6) caption + lyrics together MUST be under 4096 characters and match in mood/vocal style; "
-        'if instrumental is requested, return "[Instrumental]".\n'
+        f"You are an expert songwriter and prompt engineer for ACE Music ({target_model or 'flash'}). "
+        "Given a user song idea, return ONLY a valid JSON object with keys:\n"
+        '- "caption": string.\n'
+        '- "lyrics": string.\n'
         '- "language": ISO 2-letter code like "zh", "en", "ja", "ko", or "" if instrumental. '
-        "Write lyrics in the language implied by the user's idea (default Chinese if the idea is in Chinese and specifies no other language).\n"
-        '- "bpm": integer BPM like 92, or null.\n'
-        '- "keyscale": musical key like "C major", "A minor", "B♭ major", "F# minor", or "".\n'
-        "Output raw JSON only."
+        "Default to the language implied by the user's idea.\n"
+        '- "bpm": integer BPM (30-300), or null.\n'
+        '- "keyscale": prefer stable common keys like "C major", "G major", "D major", "F major", "A minor", "E minor", "D minor", or "".\n\n'
+        f"{_SONGWRITING_RULES}\n{inst_rule}\nOutput raw JSON only."
     )
     user_msg = f"Idea: {idea}\nInstrumental only: {'yes' if instrumental else 'no'}"
     if language:
         user_msg += f"\nTarget language: {language}"
+    struct = _structure_hint(duration_sec, bpm_hint)
+    if struct:
+        user_msg += f"\n{struct}"
     if style_hint.strip():
         user_msg += f"\nExisting style/caption to match: {style_hint.strip()[:500]}"
     if existing_lyrics.strip():
@@ -406,16 +498,104 @@ def expand_inspiration(
 
     raw = _chat_completion(prof, sys_prompt, user_msg, max_tokens=2048, timeout=90)
     parsed = extract_json_object(raw)
-    caption = str(parsed.get("caption") or "").strip()
-    lyrics = "[Instrumental]" if instrumental else str(parsed.get("lyrics") or "").strip()
-    if not caption:
-        caption = idea
+    caption = str(parsed.get("caption") or "").strip() or idea
+    lyrics = _clean_lyrics(str(parsed.get("lyrics") or ""), instrumental=instrumental, target_model=target_model)
+    caption, lyrics = _trim_to_budget(caption, lyrics)
     return {
         "caption": caption,
         "lyrics": lyrics,
         "language": "" if instrumental else str(parsed.get("language") or language or "").strip(),
-        "bpm": parsed.get("bpm") if isinstance(parsed.get("bpm"), (int, float)) else None,
+        "bpm": _sanitize_bpm(parsed.get("bpm")),
         "keyscale": str(parsed.get("keyscale") or "").strip(),
+        "model": prof["model"],
+    }
+
+
+_REWRITE_MODES = {
+    "polish": "Polish & elevate: keep the original meaning, emotion, and story; replace clichés and flat phrasing with sharper, more singable imagery.",
+    "retheme": "Retheme rewrite: keep the musical structure and singable cadence, but write a completely fresh story/theme guided by the user's instruction.",
+    "cover_fit": "Lyric-fit cover rewrite: prioritize matching every line's syllable/character count, phrasing rhythm, and rhyme scheme so the new lyrics can be sung over the original melody.",
+    "restyle": "Style shift rewrite: transform the tone, vocabulary, and delivery style (e.g. ballad to rap, modern to classical) while staying cohesive and singable.",
+    "translate": "Singable translation/adaptation: adapt into the target language prioritizing natural vocal phrasing, rhythm, and emotional accuracy over literal translation.",
+}
+
+
+def rewrite_lyrics(
+    out_dir: Path,
+    lyrics: str,
+    mode: str = "polish",
+    instruction: str = "",
+    target_language: str = "",
+    style_hint: str = "",
+    keep_structure: bool = True,
+    match_syllables: bool = True,
+    selected_section: str = "",
+    bpm_hint: float = None,
+    target_model: str = "flash",
+) -> dict:
+    src = (lyrics or "").strip()
+    if not src:
+        raise ValueError("请先导入或粘贴原文歌词")
+    if len(src) > 8000:
+        raise ValueError("原文歌词过长，请精简至 8000 字符以内")
+    prof = get_active_profile(out_dir)
+    if not prof:
+        raise RuntimeError("尚未配置 AI 写词模型，请在右上角「设置 → AI 辅助模型」中添加本地 Ollama 或 API")
+
+    mode_key = mode if mode in _REWRITE_MODES else "polish"
+    mode_desc = _REWRITE_MODES[mode_key]
+    sec = (selected_section or "").strip()
+    constraints = [
+        f"Mode ({mode_key}): {mode_desc}",
+        "Preserve exact bracketed section tags and order." if keep_structure else "You may refine section tags/order if it improves the song.",
+        "Strictly match line count and syllable/character count per line (±1-2) and keep natural end-rhyme positions." if match_syllables else "Prioritize natural phrasing and imagery over strict syllable counts.",
+    ]
+    if sec:
+        constraints.append(
+            f'PARTIAL REWRITE ONLY: rewrite ONLY the section matching "{sec}". '
+            "Return ONLY that rewritten section starting with its bracketed tag, matching the surrounding lyrics' voice, tense, and metaphor."
+        )
+    if target_language:
+        constraints.append(f'Target language: "{target_language}". Write singable lyrics in this language.')
+    else:
+        constraints.append("Keep the same language as the original lyrics.")
+
+    sys_prompt = (
+        f"You are an expert lyricist and vocal adapter for ACE Music ({target_model or 'flash'}). "
+        "Rewrite the provided lyrics according to the instructions and return ONLY a valid JSON object with keys:\n"
+        '- "lyrics": string (rewritten lyrics; or ONLY the target section if partial rewrite is requested).\n'
+        '- "caption": optional updated English caption string ONLY if the user asked to change musical style, otherwise "".\n'
+        '- "language": ISO 2-letter code like "zh", "en", "ja", "ko".\n'
+        '- "notes": short 1-sentence Chinese note explaining the key change made.\n\n'
+        f"Rewrite constraints:\n- " + "\n- ".join(constraints) + "\n\n"
+        f"{_SONGWRITING_RULES}\nOutput raw JSON only."
+    )
+    user_msg = f"Original lyrics:\n{src}"
+    if style_hint.strip():
+        user_msg += f"\n\nExisting style/caption:\n{style_hint.strip()[:500]}"
+    if sec:
+        user_msg += f"\n\nSection to rewrite ONLY: {sec}"
+    if instruction.strip():
+        user_msg += f"\n\nUser instruction: {instruction.strip()[:600]}"
+    struct = _structure_hint(bpm_hint=bpm_hint)
+    if struct:
+        user_msg += f"\n\n{struct}"
+
+    raw = _chat_completion(prof, sys_prompt, user_msg, max_tokens=2048, timeout=90)
+    parsed = extract_json_object(raw)
+    out_lyrics = _clean_lyrics(str(parsed.get("lyrics") or ""), instrumental=False, target_model=target_model)
+    if not out_lyrics:
+        raise ValueError("模型未返回有效歌词，请重试")
+    out_caption = str(parsed.get("caption") or "").strip()
+    budget_cap = out_caption or style_hint.strip()
+    _, out_lyrics = _trim_to_budget(budget_cap, out_lyrics)
+    return {
+        "ok": True,
+        "lyrics": out_lyrics,
+        "caption": out_caption,
+        "language": str(parsed.get("language") or target_language or "").strip(),
+        "notes": str(parsed.get("notes") or "").strip(),
+        "section": sec,
         "model": prof["model"],
     }
 
@@ -497,7 +677,7 @@ def analyze_audio_style(out_dir: Path, session_id: str, audio_path: Path) -> dic
     return result
 
 
-def analyze_media_for_song(out_dir: Path, images: list, hint: str = "") -> dict:
+def analyze_media_for_song(out_dir: Path, images: list, hint: str = "", target_model: str = "flash") -> dict:
     """Use configured vision LLM to generate a song concept, style caption, and lyrics from images/video frames."""
     prof = get_active_profile(out_dir)
     if not prof:
@@ -507,15 +687,17 @@ def analyze_media_for_song(out_dir: Path, images: list, hint: str = "") -> dict:
         raise ValueError("未收到有效的图片或视频帧数据")
 
     sys_prompt = (
-        "You are an imaginative music director and songwriter. "
+        f"You are an imaginative music director and songwriter for ACE Music ({target_model or 'flash'}). "
         "Observe the uploaded photo(s) or video keyframes and compose an original song tailored to the mood, setting, and story. "
         "Return ONLY valid JSON with keys: "
         '"prompt" (1-2 sentence Chinese inspiration description), '
         '"title" (short song title), '
-        '"caption" (detailed English music style/genre/instrumentation/vocal tags), '
-        '"lyrics" (complete structured lyrics with [Verse 1], [Chorus], [Verse 2], [Outro] in the same language as the hint or Chinese), '
+        '"caption" (string), '
+        '"lyrics" (string, same language as hint or Chinese), '
         '"language" (ISO 639-1 like zh or en), '
-        '"bpm" (integer 60-180).'
+        '"bpm" (integer 30-300 or null), '
+        '"keyscale" (prefer C/G/D/F major or A/E/D minor, or "").\n\n'
+        f"{_SONGWRITING_RULES}\nOutput raw JSON only."
     )
     user_content = [
         {"type": "text", "text": f"请根据以下画面内容创作一首契合氛围的歌曲。补充主题：{hint or '自由发挥'}"},
@@ -523,14 +705,18 @@ def analyze_media_for_song(out_dir: Path, images: list, hint: str = "") -> dict:
     ]
     raw = _chat_completion(prof, sys_prompt, user_content, max_tokens=1600, timeout=75)
     obj = extract_json_object(raw)
+    caption = str(obj.get("caption") or "").strip()
+    lyrics = _clean_lyrics(str(obj.get("lyrics") or ""), instrumental=False, target_model=target_model)
+    caption, lyrics = _trim_to_budget(caption, lyrics)
     return {
         "ok": True,
         "prompt": str(obj.get("prompt") or "").strip(),
         "title": str(obj.get("title") or "").strip(),
-        "caption": str(obj.get("caption") or "").strip(),
-        "lyrics": str(obj.get("lyrics") or "").strip(),
+        "caption": caption,
+        "lyrics": lyrics,
         "language": str(obj.get("language") or "").strip(),
-        "bpm": int(obj["bpm"]) if isinstance(obj.get("bpm"), (int, float)) and 40 <= obj["bpm"] <= 220 else None,
+        "bpm": _sanitize_bpm(obj.get("bpm")),
+        "keyscale": str(obj.get("keyscale") or "").strip(),
     }
 
 
@@ -539,3 +725,11 @@ assert mask_key("") == ""
 assert mask_key("123456") == "******"
 assert mask_key("sk-1234567890abcd") == "sk-1...abcd"
 assert extract_json_object('<think>hmm</think>\n```json\n{"caption":"pop","lyrics":"hi"}\n```')["caption"] == "pop"
+assert _sanitize_bpm(92.4) == 92 and _sanitize_bpm(500) is None and _sanitize_bpm(True) is None
+assert _clean_lyrics("[Intro - Piano]\nOops vocal\n[Outro - Fade Out]", instrumental=True, target_model="flash") == "[Intro - Piano]\n\n[Outro - Fade Out]"
+assert _clean_lyrics("Oops vocal", instrumental=True, target_model="flash") == "[Instrumental]"
+assert _clean_lyrics("[Intro - Piano]", instrumental=True, target_model="ace-step-1.5") == "[Instrumental]"
+assert _clean_lyrics("**[Verse 1]**\n1. Hello world\n[Chorus]\nSing it", instrumental=False) == "[Verse 1]\nHello world\n\n[Chorus]\nSing it"
+_c, _l = _trim_to_budget("a" * 100, "[Verse]\n" + ("x" * 2000 + "\n") * 3, max_total=4096)
+assert len(_c) + len(_l) <= 4096
+assert set(_REWRITE_MODES.keys()) == {"polish", "retheme", "cover_fit", "restyle", "translate"}

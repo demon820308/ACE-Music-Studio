@@ -13,6 +13,7 @@ import {
   WHOLE_SONG_MODELS,
   isWholeSongModel,
   activeModel,
+  isEngineSleeping,
   MODEL_LABELS,
   openModal,
   closeAllModals,
@@ -22,6 +23,7 @@ import {
 import { setMode, openPickSongModal, uploadAudioFile, setRunningUI, pollEvents, registerRetakeDropHandler } from "/composer.js";
 import { loadLibrary } from "/library.js";
 import { openDetail } from "/player-detail.js";
+import { refreshStatus } from "/settings.js";
 
 const TRACK_LABELS = {
   full: "整首歌",
@@ -1656,12 +1658,16 @@ function bindRetakeStudioEvents() {
       btn.disabled = true;
       try {
         setRunningUI(true);
+        const wasSleeping = isEngineSleeping();
         if ($("progress-label")) {
-          $("progress-label").textContent = scope === "range"
-            ? `正在 AI 重绘 ${fmtPrecise(startSec)} - ${fmtPrecise(endSec)}...`
-            : `正在从 ${fmtPrecise(startSec)} 续写重绘...`;
+          $("progress-label").textContent = wasSleeping
+            ? t("engine.waking")
+            : (scope === "range"
+              ? `正在 AI 重绘 ${fmtPrecise(startSec)} - ${fmtPrecise(endSec)}...`
+              : `正在从 ${fmtPrecise(startSec)} 续写重绘...`);
         }
         const version = await api(`/api/sessions/${rs.song.id}/retake`, payload);
+        if (wasSleeping) refreshStatus();
         state.runningId = version.id;
         state.pollToken++;
         loadLibrary();

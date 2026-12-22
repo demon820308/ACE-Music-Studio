@@ -21,6 +21,7 @@ pub struct StudioConfig {
     pub http_proxy: Option<String>,
     pub model_source: String,
     pub audio_vram_gib: Option<String>,
+    pub audiocpp_server_path: Option<PathBuf>,
 }
 
 impl Default for StudioConfig {
@@ -36,6 +37,7 @@ impl Default for StudioConfig {
             http_proxy: None,
             model_source: "auto".to_string(),
             audio_vram_gib: None,
+            audiocpp_server_path: None,
         }
     }
 }

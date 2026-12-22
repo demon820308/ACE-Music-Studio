@@ -33,7 +33,7 @@ jobs:
       - name: Check version consistency
         run: python3 scripts/check-version-sync.py
       - name: Check Python syntax (ui/)
-        run: python3 -m py_compile ui/server.py ui/align_lyrics.py ui/separate_stems.py
+        run: python3 -m py_compile ui/server.py ui/align_lyrics.py ui/separate_stems.py ui/llm_assistant.py tools/rvc_studio.py tools/rvc_manager.py tools/rvc_worker.py tools/rvc/__init__.py tools/rvc/models.py tools/rvc/rmvpe.py
 
   rust-tests:
     name: Cargo Test (${{ matrix.label }})

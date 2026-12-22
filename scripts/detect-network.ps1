@@ -26,7 +26,7 @@ function Test-UrlOk([string]$Url, [int]$TimeoutSec = 5) {
 }
 
 $repo = "ACE-Music/ACE-Music-V1-Flash"
-$engineVersion = "v0.3.2"
+$engineVersion = "v0.3.3"
 $officialBase = "https://github.com/$repo/releases/download/$engineVersion"
 $probeFile = "acemusic-windows-amd64.zip.sha256"
 $ghMirrors = @(

@@ -31,6 +31,111 @@ BACKEND_URL = os.environ.get("ACEMUSIC_BACKEND_URL", "http://127.0.0.1:23765").r
 UPDATE_BRIDGE_URL = os.environ.get("ACEMUSIC_UPDATE_BRIDGE_URL", "").rstrip("/")
 UI_HOST = os.environ.get("ACEMUSIC_UI_HOST", "127.0.0.1")
 UI_PORT = int(os.environ.get("ACEMUSIC_UI_PORT", "23766"))
+IDLE_SLEEP_SECONDS = 15 * 60
+IDLE_CHECK_INTERVAL = 30
+
+_GPU_WAKE_RE = re.compile(r"^/api/sessions(?:/[A-Za-z0-9_-]{4,64}/(?:score|retake|resume))?$")
+_engine_wake_lock = threading.Lock()
+_gpu_state_lock = threading.Lock()
+_last_gpu_active = time.monotonic()
+_in_flight_gpu = 0
+_last_model_meta: dict = {}
+_LAST_META_KEYS = ("model", "flash_precision", "audio_device", "loop_depth", "lora", "lm_backend", "audio_backend")
+
+
+def _no_proxy_json(url: str, method: str = "GET", data: bytes | None = None, timeout: float = 5.0):
+    headers = {"Content-Type": "application/json"} if data is not None else {}
+    req = urllib.request.Request(url, data=data, headers=headers, method=method)
+    opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+    with opener.open(req, timeout=timeout) as resp:
+        raw = resp.read()
+        return json.loads(raw.decode("utf-8")) if raw else {}
+
+
+def _touch_gpu_activity() -> None:
+    global _last_gpu_active
+    with _gpu_state_lock:
+        _last_gpu_active = time.monotonic()
+
+
+def _is_engine_busy(info: dict | None) -> bool:
+    if not isinstance(info, dict):
+        return False
+    return bool(info.get("busy") or info.get("running") or info.get("queued"))
+
+
+def _ensure_engine_awake() -> tuple[bool, str]:
+    """Wakes a sleeping/cold engine on demand, serialized so concurrent requests wake only once."""
+    if not UPDATE_BRIDGE_URL:
+        return True, ""
+    with _engine_wake_lock:
+        try:
+            st = _no_proxy_json(f"{UPDATE_BRIDGE_URL}/engine/status", timeout=3.0)
+            eng_state = st.get("state") if isinstance(st, dict) else None
+        except Exception:
+            eng_state = None
+        if eng_state == "running":
+            _touch_gpu_activity()
+            return True, ""
+        if eng_state is None:
+            # Fallback to backend readiness when the bridge status call briefly times out.
+            try:
+                info = _no_proxy_json(f"{BACKEND_URL}/api/info", timeout=2.0)
+                if info.get("readiness") == "ready":
+                    _touch_gpu_activity()
+                    return True, ""
+                if info.get("readiness") != "cold":
+                    return True, ""
+            except Exception:
+                return True, ""
+        logger.info("Lazy-waking ACE Music engine (state=%s)...", eng_state)
+        try:
+            res = _no_proxy_json(f"{UPDATE_BRIDGE_URL}/engine/wake", method="POST", data=b"{}", timeout=240.0)
+            if isinstance(res, dict) and res.get("ok"):
+                _touch_gpu_activity()
+                return True, ""
+            return False, str((res or {}).get("error") or "唤醒 ACE Music 引擎失败")
+        except urllib.error.HTTPError as err:
+            try:
+                payload = json.loads(err.read().decode("utf-8"))
+                return False, str(payload.get("error") or f"唤醒失败 ({err.code})")
+            except Exception:
+                return False, f"唤醒失败 ({err.code})"
+        except Exception as err:
+            return False, f"唤醒 ACE Music 引擎失败：{err}"
+
+
+def _idle_sleep_loop() -> None:
+    """Puts the engine into zero-VRAM cold standby after IDLE_SLEEP_SECONDS of GPU inactivity."""
+    while True:
+        time.sleep(IDLE_CHECK_INTERVAL)
+        if not UPDATE_BRIDGE_URL:
+            return
+        with _gpu_state_lock:
+            idle_for = time.monotonic() - _last_gpu_active
+            in_flight = _in_flight_gpu
+        if in_flight > 0 or idle_for < IDLE_SLEEP_SECONDS:
+            continue
+        try:
+            info = _no_proxy_json(f"{BACKEND_URL}/api/info", timeout=3.0)
+        except Exception:
+            continue
+        if _is_engine_busy(info):
+            _touch_gpu_activity()
+            continue
+        if info.get("readiness") != "ready":
+            continue
+        try:
+            st = _no_proxy_json(f"{UPDATE_BRIDGE_URL}/engine/status", timeout=3.0)
+            if st.get("state") != "running":
+                continue
+        except Exception:
+            continue
+        logger.info("Engine idle for %.0fs; entering zero-VRAM cold standby...", idle_for)
+        try:
+            _no_proxy_json(f"{UPDATE_BRIDGE_URL}/engine/sleep", method="POST", data=b"{}", timeout=30.0)
+        except Exception as err:
+            logger.warning("Auto-sleep request failed: %s", err)
 
 
 def _setup_logger() -> logging.Logger:
@@ -108,7 +213,7 @@ def _parse_log_entries(lines: list[str]) -> list[dict[str, str]]:
             })
     return entries
 
-AUDIO_RE = re.compile(r"/api/sessions/([A-Za-z0-9_-]{4,64})/(mp3|wav|flac|ogg|m4a)")
+AUDIO_RE = re.compile(r"/api/sessions/([A-Za-z0-9_-]{4,64})/(mp3|wav|flac|ogg|m4a|opus)")
 COVER_RE = re.compile(r"/api/sessions/([A-Za-z0-9_-]{4,64})/cover")
 COVERS_DIR = UI_DIR / "covers"
 COVER_GENRE_RULES = (
@@ -182,8 +287,9 @@ AUDIO_TYPES = {
     "flac": "audio/flac",
     "ogg": "audio/ogg",
     "m4a": "audio/mp4",
+    "opus": "audio/ogg",
 }
-TRANSCODE_FMTS = {"ogg", "m4a"}
+TRANSCODE_FMTS = {"ogg"}
 _audio_locks = {}
 _audio_locks_guard = threading.Lock()
 _ALIGN_PYTHON_CACHE = None
@@ -456,13 +562,48 @@ class StudioHandler(SimpleHTTPRequestHandler):
                     disp = re.sub(r"\.wav\b", f".{fmt}", disp, flags=re.IGNORECASE) if disp else f'attachment; filename="{sid}.{fmt}"'
                     disp_file.write_text(disp, encoding="utf-8")
         else:
-            cache, disp_file = self._ensure_upstream_audio(vdir, sid, fmt)
-            if not cache:
-                return
+            cache = vdir / f"studio-cache.{fmt}"
+            disp_file = vdir / f"studio-cache.{fmt}.disp"
+            with _audio_locks_guard:
+                lock = _audio_locks.setdefault((sid, fmt), threading.Lock())
+            with lock:
+                if not cache.is_file() or cache.stat().st_mtime < _audio_stamp(vdir):
+                    req = urllib.request.Request(f"{BACKEND_URL}/api/sessions/{sid}/{fmt}")
+                    tmp = cache.with_name(cache.name + ".part")
+                    try:
+                        with urllib.request.urlopen(req, timeout=1800) as resp, open(tmp, "wb") as f:
+                            while chunk := resp.read(1 << 20):
+                                f.write(chunk)
+                            disp = resp.headers.get("Content-Disposition") or ""
+                        os.replace(tmp, cache)
+                        disp_file.write_text(disp, encoding="utf-8")
+                    except urllib.error.HTTPError as err:
+                        tmp.unlink(missing_ok=True)
+                        # Fallback to local ffmpeg for m4a when running an older engine (< v0.3.3).
+                        if fmt == "m4a" and err.code == HTTPStatus.NOT_FOUND:
+                            wav_cache, wav_disp = self._ensure_upstream_audio(vdir, sid, "wav")
+                            if not wav_cache:
+                                return
+                            try:
+                                self._transcode_audio(wav_cache, cache, fmt)
+                            except FileNotFoundError as ff_err:
+                                return self._send_json(HTTPStatus.NOT_IMPLEMENTED, {"error": str(ff_err)})
+                            except Exception as ff_err:
+                                return self._send_json(HTTPStatus.INTERNAL_SERVER_ERROR, {"error": "M4A 转码失败", "detail": str(ff_err)})
+                            disp = wav_disp.read_text(encoding="utf-8") if wav_disp.is_file() else ""
+                            disp = re.sub(r"\.wav\b", f".{fmt}", disp, flags=re.IGNORECASE) if disp else f'attachment; filename="{sid}.{fmt}"'
+                            disp_file.write_text(disp, encoding="utf-8")
+                        else:
+                            self._write_upstream_response(err.code, err.headers, err)
+                            return
+                    except (urllib.error.URLError, OSError) as err:
+                        tmp.unlink(missing_ok=True)
+                        self._send_json(HTTPStatus.BAD_GATEWAY, {"error": "音频导出失败", "detail": str(err)})
+                        return
 
         self._serve_file_with_range(cache, AUDIO_TYPES[fmt], disp_file.read_text(encoding="utf-8") if disp_file.is_file() else "")
 
-    def _serve_file_with_range(self, file_path: Path, content_type: str, disp: str = ""):
+    def _serve_file_with_range(self, file_path: Path, content_type: str, disp: str = "", cache_control: str = "no-cache"):
         size = file_path.stat().st_size
         rng = _parse_range(self.headers.get("Range"), size)
         if rng is False:
@@ -475,7 +616,7 @@ class StudioHandler(SimpleHTTPRequestHandler):
         self.send_response(HTTPStatus.PARTIAL_CONTENT if rng else HTTPStatus.OK)
         self.send_header("Content-Type", content_type)
         self.send_header("Accept-Ranges", "bytes")
-        self.send_header("Cache-Control", "no-cache")
+        self.send_header("Cache-Control", cache_control)
         self.send_header("Content-Length", str(end - start + 1))
         if rng:
             self.send_header("Content-Range", f"bytes {start}-{end}/{size}")
@@ -486,7 +627,7 @@ class StudioHandler(SimpleHTTPRequestHandler):
             with open(file_path, "rb") as f:
                 f.seek(start)
                 left = end - start + 1
-                while left > 0 and (chunk := f.read(min(1 << 16, left))):
+                while left > 0 and (chunk := f.read(min(1 << 20, left))):
                     self.wfile.write(chunk)
                     left -= len(chunk)
         except (BrokenPipeError, ConnectionResetError, ConnectionAbortedError):
@@ -557,6 +698,8 @@ class StudioHandler(SimpleHTTPRequestHandler):
             if path_only == "/api/studio/llm/test":
                 return self._send_json(HTTPStatus.OK, llm_assistant.test_profile(OUT_DIR, req))
             if path_only == "/api/studio/llm/inspire":
+                dur_raw = req.get("durationSec")
+                bpm_raw = req.get("bpmHint")
                 res = llm_assistant.expand_inspiration(
                     OUT_DIR,
                     str(req.get("prompt") or ""),
@@ -564,6 +707,25 @@ class StudioHandler(SimpleHTTPRequestHandler):
                     str(req.get("language") or ""),
                     str(req.get("styleHint") or ""),
                     str(req.get("existingLyrics") or ""),
+                    duration_sec=float(dur_raw) if isinstance(dur_raw, (int, float)) else None,
+                    bpm_hint=float(bpm_raw) if isinstance(bpm_raw, (int, float)) else None,
+                    target_model=str(req.get("targetModel") or "flash"),
+                )
+                return self._send_json(HTTPStatus.OK, res)
+            if path_only == "/api/studio/llm/rewrite":
+                bpm_raw = req.get("bpmHint")
+                res = llm_assistant.rewrite_lyrics(
+                    OUT_DIR,
+                    str(req.get("lyrics") or ""),
+                    mode=str(req.get("mode") or "polish"),
+                    instruction=str(req.get("instruction") or ""),
+                    target_language=str(req.get("targetLanguage") or ""),
+                    style_hint=str(req.get("styleHint") or ""),
+                    keep_structure=bool(req.get("keepStructure", True)),
+                    match_syllables=bool(req.get("matchSyllables", True)),
+                    selected_section=str(req.get("selectedSection") or ""),
+                    bpm_hint=float(bpm_raw) if isinstance(bpm_raw, (int, float)) else None,
+                    target_model=str(req.get("targetModel") or "flash"),
                 )
                 return self._send_json(HTTPStatus.OK, res)
             if path_only == "/api/studio/llm/analyze-audio":
@@ -583,6 +745,7 @@ class StudioHandler(SimpleHTTPRequestHandler):
                     OUT_DIR,
                     req.get("images") or [],
                     str(req.get("hint") or ""),
+                    target_model=str(req.get("targetModel") or "flash"),
                 )
                 return self._send_json(HTTPStatus.OK, res)
             return self._send_json(HTTPStatus.NOT_FOUND, {"error": "Unknown LLM endpoint"})
@@ -708,7 +871,8 @@ class StudioHandler(SimpleHTTPRequestHandler):
         return self._send_json(HTTPStatus.OK, {"ok": True, "src_id": src_id, "dst_id": dst_id})
 
     def _cached_stems(self, vdir: Path) -> list[dict[str, str]]:
-        stems_dir = vdir / "stems"
+        # Isolated from upstream v0.3.3 `stems/` (*.opus + stems.json).
+        stems_dir = vdir / "studio-stems"
         if not stems_dir.is_dir():
             return []
         stamp = _audio_stamp(vdir)
@@ -757,7 +921,7 @@ class StudioHandler(SimpleHTTPRequestHandler):
         if track not in ("vocals", "instrumental", "drums", "bass", "other"):
             self._send_json(HTTPStatus.BAD_REQUEST, {"error": f"不支持的轨道: {track}"})
             return None
-        wav = vdir / "stems" / f"{track}.wav"
+        wav = vdir / "studio-stems" / f"{track}.wav"
         if wav.is_file() and wav.stat().st_mtime >= _audio_stamp(vdir):
             return wav
         if not auto_stems:
@@ -1181,10 +1345,40 @@ class StudioHandler(SimpleHTTPRequestHandler):
             item["keyscale"] = opts.get("keyscale") or item.get("keyscale")
             item["timesignature"] = opts.get("timesignature") or item.get("timesignature")
             item["has_lyrics"] = bool((opts.get("lyrics") or "").strip())
+            if song.get("comment") and not item.get("comment"):
+                item["comment"] = song["comment"]
         return json.dumps(data, ensure_ascii=False).encode("utf-8")
 
     def _write_upstream_response(self, status, headers, stream):
         path_only = self.path.split("?", 1)[0]
+        if self.command == "GET" and status == 200 and path_only == "/api/info":
+            raw = stream.read()
+            try:
+                info = json.loads(raw.decode("utf-8"))
+                if isinstance(info, dict):
+                    if _is_engine_busy(info):
+                        _touch_gpu_activity()
+                    readiness = info.get("readiness")
+                    if readiness == "ready":
+                        for k in _LAST_META_KEYS:
+                            if info.get(k) is not None:
+                                _last_model_meta[k] = info[k]
+                    elif readiness == "cold" and _last_model_meta:
+                        for k, v in _last_model_meta.items():
+                            if info.get(k) is None:
+                                info[k] = v
+                    raw = json.dumps(info, ensure_ascii=False).encode("utf-8")
+            except Exception:
+                pass
+            self.send_response(status)
+            for k, v in headers.items():
+                if k.lower() not in HOP_BY_HOP and k.lower() != "content-length":
+                    self.send_header(k, v)
+            self.send_header("Content-Length", str(len(raw)))
+            self.end_headers()
+            self.wfile.write(raw)
+            return
+
         detail_m = re.fullmatch(r"/api/sessions/([A-Za-z0-9_-]{4,64})", path_only)
         if self.command == "GET" and status == 200 and (path_only == "/api/sessions" or detail_m):
             raw = stream.read()
@@ -1213,17 +1407,24 @@ class StudioHandler(SimpleHTTPRequestHandler):
             # Browser aborted range request or switched tracks mid-stream.
             pass
 
-    def _proxy_update_bridge(self, method: str, bridge_path: str):
+    def _proxy_update_bridge(self, method: str, bridge_path: str, *, forward_body: bool = False, timeout: int = 20):
         if not UPDATE_BRIDGE_URL:
             return self._send_json(HTTPStatus.NOT_FOUND, {"error": "更新桥接未启用（请通过桌面端启动）。"})
         client_ip = self.client_address[0] if self.client_address else ""
         if client_ip not in ("127.0.0.1", "::1"):
             return self.send_error(HTTPStatus.FORBIDDEN)
-        req = urllib.request.Request(f"{UPDATE_BRIDGE_URL}{bridge_path}", method=method)
+        data = None
+        headers = {}
+        if forward_body:
+            length = int(self.headers.get("Content-Length") or 0)
+            if length > 0:
+                data = self.rfile.read(length)
+                headers["Content-Type"] = "application/json"
+        req = urllib.request.Request(f"{UPDATE_BRIDGE_URL}{bridge_path}", data=data, headers=headers, method=method)
         # Bypass any HTTP_PROXY env var for loopback bridge calls.
         opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
         try:
-            with opener.open(req, timeout=20) as resp:
+            with opener.open(req, timeout=timeout) as resp:
                 raw = resp.read()
                 self.send_response(resp.status)
                 self.send_header("Content-Type", "application/json; charset=utf-8")
@@ -1242,8 +1443,14 @@ class StudioHandler(SimpleHTTPRequestHandler):
 
     def do_GET(self):
         path_only = self.path.split("?", 1)[0]
+        if path_only == "/api/studio/launch/status":
+            return self._proxy_update_bridge("GET", "/launch/status")
+        if path_only == "/api/studio/engine/status":
+            return self._proxy_update_bridge("GET", "/engine/status")
         if path_only == "/api/studio/app-update/check":
             return self._proxy_update_bridge("GET", "/check")
+        if path_only == "/api/studio/audiocpp/status":
+            return self._proxy_update_bridge("GET", "/audiocpp/status")
         if path_only == "/api/studio-config":
             payload = json.dumps(
                 {
@@ -1282,7 +1489,7 @@ class StudioHandler(SimpleHTTPRequestHandler):
         stem_file_m = STEM_FILE_RE.fullmatch(self.path.split("?", 1)[0])
         if stem_file_m:
             sid, stem = stem_file_m[1], stem_file_m[2]
-            wav = OUT_DIR / "versions" / sid / "stems" / f"{stem}.wav"
+            wav = OUT_DIR / "versions" / sid / "studio-stems" / f"{stem}.wav"
             if not wav.is_file():
                 return self._send_json(HTTPStatus.NOT_FOUND, {"error": "分轨文件尚未生成"})
             return self._serve_file_with_range(wav, "audio/wav", f'attachment; filename="{sid}-{stem}.wav"')
@@ -1369,10 +1576,23 @@ class StudioHandler(SimpleHTTPRequestHandler):
 
     def do_POST(self):
         path_only = self.path.split("?", 1)[0]
+        if path_only == "/api/studio/navigate/launcher":
+            return self._proxy_update_bridge("POST", "/navigate/launcher")
+        if path_only == "/api/studio/engine/sleep":
+            return self._proxy_update_bridge("POST", "/engine/sleep", timeout=30)
+        if path_only == "/api/studio/engine/wake":
+            with _engine_wake_lock:
+                res = self._proxy_update_bridge("POST", "/engine/wake", timeout=240)
+            _touch_gpu_activity()
+            return res
         if path_only == "/api/studio/app-update/install":
             return self._proxy_update_bridge("POST", "/install")
         if path_only == "/api/studio/app-update/open-release":
             return self._proxy_update_bridge("POST", "/open-release")
+        if path_only == "/api/studio/audiocpp/install":
+            return self._proxy_update_bridge("POST", "/audiocpp/install", forward_body=True)
+        if path_only == "/api/studio/audiocpp/cancel":
+            return self._proxy_update_bridge("POST", "/audiocpp/cancel")
         if path_only == "/api/studio/shutdown":
             # Only allow loopback callers to stop the local UI server.
             client_ip = self.client_address[0] if self.client_address else ""
@@ -1407,6 +1627,20 @@ class StudioHandler(SimpleHTTPRequestHandler):
             if status and 200 <= status < 300:
                 _mark_custom_cover(cover_m[1])
             return
+        if _GPU_WAKE_RE.fullmatch(path_only):
+            global _in_flight_gpu
+            with _gpu_state_lock:
+                _in_flight_gpu += 1
+            try:
+                ok, err = _ensure_engine_awake()
+                if not ok:
+                    return self._send_json(HTTPStatus.BAD_GATEWAY, {"error": err})
+                _touch_gpu_activity()
+                return self._proxy()
+            finally:
+                with _gpu_state_lock:
+                    _in_flight_gpu = max(0, _in_flight_gpu - 1)
+                _touch_gpu_activity()
         return self._proxy() if self._should_proxy() else self.send_error(HTTPStatus.NOT_FOUND)
 
     def do_PUT(self):
@@ -1425,6 +1659,8 @@ class StudioHandler(SimpleHTTPRequestHandler):
 def main():
     # Self-check: ensure index.html exists before binding.
     assert (UI_DIR / "index.html").is_file(), f"Missing {UI_DIR / 'index.html'}"
+    if UPDATE_BRIDGE_URL:
+        threading.Thread(target=_idle_sleep_loop, name="idle-sleep", daemon=True).start()
     server = ThreadingHTTPServer((UI_HOST, UI_PORT), StudioHandler)
     logger.info("Ace-Music-Studio UI starting on http://%s:%s -> %s", UI_HOST, UI_PORT, BACKEND_URL)
     print(f"Ace-Music-Studio UI running at http://{UI_HOST}:{UI_PORT} -> {BACKEND_URL}", flush=True)

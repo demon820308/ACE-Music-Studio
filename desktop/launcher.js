@@ -270,9 +270,14 @@
     }
 
     const chk = st.check || {};
-    ui.dotEngine.className = "dot " + (chk.engine_exists ? "ok" : "err");
+    ui.dotEngine.className = "dot " + (chk.engine_exists ? (st.engine_outdated ? "warn" : "ok") : "err");
     ui.descEngine.textContent = chk.engine_exists
-      ? (st.engine_version || t("components.engine.installed"))
+      ? st.engine_outdated
+        ? t("components.engine.outdated", {
+            current: st.engine_version || "?",
+            target: st.target_engine_version || "",
+          })
+        : (st.engine_version || t("components.engine.installed"))
       : t("components.engine.missing");
 
     ui.dotPython.className = "dot " + (chk.python_path ? "ok" : "warn");
@@ -306,30 +311,61 @@
 
     const missing = chk.missing_items || [];
     if (missing.length === 0) {
-      setNotice(st.is_ui_running ? t("state.running") : t("state.ready"), "ok");
+      if (st.engine_outdated && !st.is_ui_running) {
+        setNotice(
+          t("state.engineOutdated", {
+            current: st.engine_version || "?",
+            target: st.target_engine_version || "",
+          }),
+          "warn"
+        );
+      } else {
+        setNotice(st.is_ui_running ? t("state.running") : t("state.ready"), "ok");
+      }
       return true;
     }
     setNotice(t("state.missing", { count: missing.length, first: missing[0] }), "warn");
     return false;
   }
 
+  function applyLaunchProgress(p) {
+    if (!p) return;
+    if (p.phase === "ready") {
+      stopLaunchTicker();
+      if (currentState) currentState.is_ui_running = Boolean(p.ui_url || currentState.is_ui_running);
+      ui.launchBtn.textContent = currentState?.is_ui_running ? t("btn.return") : t("btn.launch");
+      setNotice(currentState?.is_ui_running ? t("state.running") : t("state.ready"), "ok");
+      return;
+    }
+    if (p.phase === "error") {
+      stopLaunchTicker();
+      ui.launchBtn.textContent = currentState?.is_ui_running ? t("btn.return") : t("btn.launch");
+      setNotice(t("launch.failed", { err: String(p.detail || p.title || "") }), "err");
+      return;
+    }
+    if (typeof p.percent === "number") {
+      setLaunchProgress(p.percent, p.title || t("launch.startingFallback"), p.detail || "");
+      if (p.ui_url) {
+        if (currentState) currentState.is_ui_running = true;
+        ui.launchBtn.textContent = t("btn.return");
+      }
+    }
+  }
+
   async function tryLaunch() {
     if (!invoke) return;
     const prevBtnText = ui.launchBtn.textContent;
-    setBusy(true);
+    ui.launchBtn.disabled = true;
     ui.launchBtn.textContent = t("btn.launching");
-    setLaunchProgress(8, t("launch.startingTitle"), t("launch.startingDetail"));
     try {
       const url = await invoke("launch_studio");
-      setLaunchProgress(100, t("launch.readyTitle"), t("launch.readyDetail", { url }));
       stopLaunchTicker();
-      setNotice(t("launch.readyNotice", { url }), "ok");
       window.location.replace(url);
     } catch (err) {
       stopLaunchTicker();
       setNotice(t("launch.failed", { err: String(err) }), "err");
       ui.launchBtn.textContent = prevBtnText;
-      setBusy(false);
+      ui.launchBtn.disabled = false;
     }
   }
 
@@ -524,10 +560,7 @@
         runCheckAppUpdate();
       });
       await listen("launch-progress", (ev) => {
-        const p = ev.payload || {};
-        if (typeof p.percent === "number") {
-          setLaunchProgress(p.percent, p.title || t("launch.startingFallback"), p.detail || "");
-        }
+        applyLaunchProgress(ev.payload);
       });
       await listen("installer-progress", (ev) => {
         const p = ev.payload || {};
@@ -552,13 +585,22 @@
       }
       const st = await invoke("get_bootstrap_state");
       const ready = renderState(st);
-      const stayInPanel = window.location.hash === "#settings" || wantsUpdateCheck || wantsUpdateInstall;
+      const launchSt = await invoke("get_launch_status").catch(() => null);
+      if (launchSt && launchSt.phase && launchSt.phase !== "idle") {
+        applyLaunchProgress(launchSt);
+      }
+      const stayInPanel =
+        window.location.hash === "#setup" ||
+        window.location.hash === "#settings" ||
+        wantsUpdateCheck ||
+        wantsUpdateInstall;
       if (wantsUpdateInstall && pending && pending.update_available) {
         await runInstallAppUpdate();
       } else if (wantsUpdateCheck) {
         runCheckAppUpdate();
       } else if (ready && !st.needs_onboarding && !stayInPanel) {
-        await tryLaunch();
+        // Mode B: stay on launcher while prewarming services in the background.
+        invoke("prewarm_studio").catch(() => {});
       }
     } catch (err) {
       setNotice(t("app.initFailed", { err: String(err) }), "err");
