@@ -42,6 +42,8 @@ if str(TOOLS_DIR) not in sys.path:
 from rvc.models import (  # noqa: E402
     MultiPeriodDiscriminatorV2,
     RVC_V2_40K_CONFIG,
+    RVC_V2_48K_CONFIG,
+    RVC_V2_TRAIN_CONFIGS,
     SynthesizerTrnMs768NSFsid,
     build_synthesizer_from_ckpt,
     discriminator_loss,
@@ -56,8 +58,8 @@ from rvc.rmvpe import RMVPE  # noqa: E402
 
 SEPARATOR_MODELS = {
     "vocals": "model_bs_roformer_ep_317_sdr_12.9755.ckpt",
-    "karaoke": "mel_band_roformer_karaoke_aufr33_viperx_sdr_10.1956.ckpt",
-    "dereverb": "dereverb_mel_band_roformer_anvuew_sdr_19.1729.ckpt",
+    "karaoke": "mel_band_roformer_karaoke_gabox.ckpt",
+    "dereverb": "dereverb_mel_band_roformer_less_aggressive_anvuew_sdr_18.8050.ckpt",
 }
 KARAOKE_MODELS = {
     "aufr33_viperx": "mel_band_roformer_karaoke_aufr33_viperx_sdr_10.1956.ckpt",
@@ -70,9 +72,37 @@ DEREVERB_MODELS = {
 
 RVC_FILES = [
     ("lj1995/VoiceConversionWebUI", "rmvpe.pt", "rmvpe.pt"),
-    ("lj1995/VoiceConversionWebUI", "pretrained_v2/f0G40k.pth", "pretrained_v2/f0G40k.pth"),
-    ("lj1995/VoiceConversionWebUI", "pretrained_v2/f0D40k.pth", "pretrained_v2/f0D40k.pth"),
 ]
+# Pretrained RVC v2 base models with authoritative HuggingFace LFS SHA-256 hashes.
+# Order defines auto-selection priority (best singing quality first).
+PRETRAINED_BASES: dict[str, dict[str, tuple[tuple[str, str, str, str], tuple[str, str, str, str]]]] = {
+    "klm43_x3": {
+        "40k": (
+            ("Politrees/RVC_resources", "pretrained/v2/40k/KLM/G_KLM43_X3_40k.pth", "pretrained_v2/G_KLM43_X3_40k.pth", "5d74015b43bdfa113677a3345e4ad13f40b281f7d0e5dfaec9107c1e6013447d"),
+            ("Politrees/RVC_resources", "pretrained/v2/40k/KLM/D_KLM43_X3_40k.pth", "pretrained_v2/D_KLM43_X3_40k.pth", "ae73eb722b17a628de4403fa5f87094e731f1d49ed5b56e07de46ae561ae8078"),
+        ),
+        "48k": (
+            ("Politrees/RVC_resources", "pretrained/v2/48k/KLM/G_KLM43_X3_48k.pth", "pretrained_v2/G_KLM43_X3_48k.pth", "a7e6f63aee6dba6854f89628fb220b8890dffb33d20dd3da93ea8170774ee026"),
+            ("Politrees/RVC_resources", "pretrained/v2/48k/KLM/D_KLM43_X3_48k.pth", "pretrained_v2/D_KLM43_X3_48k.pth", "c20b7d4e2d8efae2e670ad41c63964b570899a7af98d98d84911a8fc216a0e3c"),
+        ),
+    },
+    "titan": {
+        "40k": (
+            ("blaise-tk/TITAN", "models/medium/40k/pretrained/G-f040k-TITAN-Medium.pth", "pretrained_v2/G-f040k-TITAN-Medium.pth", "217de2fd349f48856aa6a6d9d1257b07a0addccde7b69fc7b22097f1fee5924d"),
+            ("blaise-tk/TITAN", "models/medium/40k/pretrained/D-f040k-TITAN-Medium.pth", "pretrained_v2/D-f040k-TITAN-Medium.pth", "bc804da752ba9cb8e3aaa90ad102edc0a6e7f033c90db53bfcce135f100d5ad1"),
+        ),
+        "48k": (
+            ("blaise-tk/TITAN", "models/medium/48k/pretrained/G-f048k-TITAN-Medium.pth", "pretrained_v2/G-f048k-TITAN-Medium.pth", "51a6dc93687f7e1a6051be3dec958289958c9c738d5c520e4fa956e7886ee153"),
+            ("blaise-tk/TITAN", "models/medium/48k/pretrained/D-f048k-TITAN-Medium.pth", "pretrained_v2/D-f048k-TITAN-Medium.pth", "4999a5b66aec0a9ab7e845063eeb242e47a611ab0e6260fb0b5ca44a7c5bbc44"),
+        ),
+    },
+    "lj1995": {
+        "40k": (
+            ("lj1995/VoiceConversionWebUI", "pretrained_v2/f0G40k.pth", "pretrained_v2/f0G40k.pth", "3b2c44035e782c4b14ddc0bede9e2f4a724d025cd073f736d4f43708453adfcb"),
+            ("lj1995/VoiceConversionWebUI", "pretrained_v2/f0D40k.pth", "pretrained_v2/f0D40k.pth", "6b6ab091e70801b28e3f41f335f2fc5f3f35c75b39ae2628d419644ec2b0fa09"),
+        ),
+    },
+}
 CONTENTVEC_REPO = "lengyue233/content-vec-best"
 
 SR_TRAIN = 40000
@@ -236,6 +266,47 @@ def _with_hf_fallback(fn):
     raise last_err  # type: ignore[misc]
 
 
+def resolve_pretrained_base(rvc_dir: Path, sr_tag: str, base_pref: str = "auto") -> tuple[str, Path, Path]:
+    pref = (base_pref or "auto").strip().lower()
+    candidates = list(PRETRAINED_BASES.keys()) if pref == "auto" else [pref]
+    for name in candidates:
+        spec = PRETRAINED_BASES.get(name, {}).get(sr_tag)
+        if not spec:
+            continue
+        g_path = rvc_dir / spec[0][2]
+        d_path = rvc_dir / spec[1][2]
+        if g_path.is_file() and d_path.is_file():
+            return name, g_path, d_path
+    raise FileNotFoundError(
+        f"Pretrained RVC v2 base model not found for sr={sr_tag}, base={pref}. "
+        f"Run: download-models --base {pref if pref != 'auto' else 'klm43_x3'} --sample-rate {sr_tag}"
+    )
+
+
+def _download_checked_file(
+    rvc_dir: Path,
+    manifest: dict[str, str],
+    repo_id: str,
+    remote_name: str,
+    rel_local: str,
+    auth_sha256: str | None = None,
+) -> None:
+    dest = rvc_dir / rel_local
+    dest.parent.mkdir(parents=True, exist_ok=True)
+    if not dest.exists():
+        cached = _with_hf_fallback(
+            lambda ep, r=repo_id, f=remote_name: hf_hub_download(repo_id=r, filename=f, endpoint=ep)
+        )
+        tmp = dest.with_name(dest.name + ".part")
+        shutil.copy2(cached, tmp)
+        os.replace(tmp, dest)
+    digest = sha256_file(dest)
+    expected = auth_sha256 or manifest.get(rel_local)
+    if expected and expected != digest:
+        raise RuntimeError(f"SHA-256 mismatch for {dest}: expected {expected}, got {digest}")
+    manifest[rel_local] = digest
+
+
 def cmd_download_models(args: argparse.Namespace) -> int:
     models_root = Path(args.models_dir)
     rvc_dir = models_root / "rvc"
@@ -246,25 +317,27 @@ def cmd_download_models(args: argparse.Namespace) -> int:
     manifest_path = rvc_dir / "checksums.json"
     manifest = json.loads(manifest_path.read_text("utf-8")) if manifest_path.exists() else {}
 
-    total_steps = len(RVC_FILES) + 1 + (0 if args.skip_separator else len(SEPARATOR_MODELS))
+    base_name = getattr(args, "base", "klm43_x3") or "klm43_x3"
+    sr_arg = getattr(args, "sample_rate", "all") or "all"
+    sr_tags = list(PRETRAINED_BASES[base_name].keys()) if sr_arg == "all" else [sr_arg]
+    base_files: list[tuple[str, str, str, str]] = []
+    for tag in sr_tags:
+        pair = PRETRAINED_BASES[base_name].get(tag)
+        if not pair:
+            raise ValueError(f"Base model '{base_name}' does not provide sample rate '{tag}'")
+        base_files.extend(pair)
+
+    total_steps = len(RVC_FILES) + len(base_files) + 1 + (0 if args.skip_separator else len(SEPARATOR_MODELS))
     done = 0
 
     for repo_id, remote_name, rel_local in RVC_FILES:
-        dest = rvc_dir / rel_local
-        dest.parent.mkdir(parents=True, exist_ok=True)
-        if not dest.exists():
-            emit("progress", stage="download", progress=done / total_steps, message=f"Downloading {rel_local}")
-            cached = _with_hf_fallback(
-                lambda ep, r=repo_id, f=remote_name: hf_hub_download(repo_id=r, filename=f, endpoint=ep)
-            )
-            tmp = dest.with_name(dest.name + ".part")
-            shutil.copy2(cached, tmp)
-            os.replace(tmp, dest)
-        digest = sha256_file(dest)
-        expected = manifest.get(rel_local)
-        if expected and expected != digest:
-            raise RuntimeError(f"SHA-256 mismatch for {dest}: expected {expected}, got {digest}")
-        manifest[rel_local] = digest
+        emit("progress", stage="download", progress=done / total_steps, message=f"Downloading {rel_local}")
+        _download_checked_file(rvc_dir, manifest, repo_id, remote_name, rel_local)
+        done += 1
+
+    for repo_id, remote_name, rel_local, auth_sha256 in base_files:
+        emit("progress", stage="download", progress=done / total_steps, message=f"Downloading {rel_local}")
+        _download_checked_file(rvc_dir, manifest, repo_id, remote_name, rel_local, auth_sha256=auth_sha256)
         done += 1
 
     cv_dir = rvc_dir / "content-vec-best"
@@ -318,8 +391,12 @@ def run_separation_pipeline(
     sep_model_dir: Path,
     remove_backing: bool = True,
     remove_reverb: bool = True,
-    karaoke_model: str = "aufr33_viperx",
-    dereverb_model: str = "anvuew",
+    karaoke_model: str = "gabox",
+    dereverb_model: str = "less_aggressive",
+    progress_range: tuple[float, float] = (0.0, 1.0),
+    eta_tail_ratio: float = 0.0,
+    msg_prefix: str = "",
+    batch_state: Optional[dict[str, Any]] = None,
 ) -> dict[str, Path]:
     from audio_separator.separator import Separator
 
@@ -329,8 +406,32 @@ def run_separation_pipeline(
         shutil.rmtree(tmp_dir)
     tmp_dir.mkdir(parents=True, exist_ok=True)
 
+    p0, p1 = progress_range
+    n_passes = 1 + int(remove_backing) + int(remove_reverb)
+    state = batch_state if batch_state is not None else {"t0": time.monotonic(), "done": 0, "total": n_passes}
+    passes_done_local = 0
+    eta_scope = "total" if eta_tail_ratio > 0.0 else "stage"
+
+    def _p(frac: float) -> float:
+        return round(p0 + (p1 - p0) * max(0.0, min(1.0, frac)), 4)
+
+    def _sep_eta() -> Optional[float]:
+        done = int(state["done"])
+        if done <= 0:
+            return None
+        avg_pass = (time.monotonic() - float(state["t0"])) / done
+        rem = max(0, int(state["total"]) - done) + eta_tail_ratio
+        return round(max(0.0, avg_pass * rem), 1)
+
     try:
-        emit("progress", stage="separate", progress=0.1, message="Running BS-Roformer vocal separation")
+        emit(
+            "progress",
+            stage="separate",
+            progress=_p(0.05 / n_passes),
+            eta_sec=_sep_eta(),
+            eta_scope=eta_scope,
+            message=f"{msg_prefix}Running BS-Roformer vocal separation",
+        )
         sep1 = Separator(
             model_file_dir=str(sep_model_dir),
             output_dir=str(tmp_dir),
@@ -341,6 +442,8 @@ def run_separation_pipeline(
         del sep1
         if torch.cuda.is_available():
             torch.cuda.empty_cache()
+        passes_done_local += 1
+        state["done"] = int(state["done"]) + 1
 
         files1_abs = [str(tmp_dir / Path(f).name) if not Path(f).is_absolute() else f for f in files1]
         vocals_raw = _pick_stem(files1_abs, ("(vocals)", "vocals"))
@@ -356,7 +459,14 @@ def run_separation_pipeline(
 
         if remove_backing:
             k_ckpt = KARAOKE_MODELS.get(karaoke_model, SEPARATOR_MODELS["karaoke"])
-            emit("progress", stage="separate", progress=0.45, message=f"Removing backing/harmony vocals ({karaoke_model})")
+            emit(
+                "progress",
+                stage="separate",
+                progress=_p(passes_done_local / n_passes),
+                eta_sec=_sep_eta(),
+                eta_scope=eta_scope,
+                message=f"{msg_prefix}Removing backing/harmony vocals ({karaoke_model})",
+            )
             sep2 = Separator(
                 model_file_dir=str(sep_model_dir),
                 output_dir=str(tmp_dir),
@@ -367,6 +477,8 @@ def run_separation_pipeline(
             del sep2
             if torch.cuda.is_available():
                 torch.cuda.empty_cache()
+            passes_done_local += 1
+            state["done"] = int(state["done"]) + 1
             files2_abs = [str(tmp_dir / Path(f).name) if not Path(f).is_absolute() else f for f in files2]
             lead_raw = _pick_stem(files2_abs, ("(vocals)", "vocals", "lead"))
             backing_raw = _pick_stem(files2_abs, ("(instrumental)", "instrumental", "backing"))
@@ -380,7 +492,14 @@ def run_separation_pipeline(
         final_vocals_src = lead_path
         if remove_reverb:
             d_ckpt = DEREVERB_MODELS.get(dereverb_model, SEPARATOR_MODELS["dereverb"])
-            emit("progress", stage="separate", progress=0.75, message=f"Removing reverb/echo ({dereverb_model})")
+            emit(
+                "progress",
+                stage="separate",
+                progress=_p(passes_done_local / n_passes),
+                eta_sec=_sep_eta(),
+                eta_scope=eta_scope,
+                message=f"{msg_prefix}Removing reverb/echo ({dereverb_model})",
+            )
             sep3 = Separator(
                 model_file_dir=str(sep_model_dir),
                 output_dir=str(tmp_dir),
@@ -391,6 +510,8 @@ def run_separation_pipeline(
             del sep3
             if torch.cuda.is_available():
                 torch.cuda.empty_cache()
+            passes_done_local += 1
+            state["done"] = int(state["done"]) + 1
             files3_abs = [str(tmp_dir / Path(f).name) if not Path(f).is_absolute() else f for f in files3]
             final_vocals_src = _pick_stem(files3_abs, ("(noreverb)", "noreverb", "dry"))
 
@@ -540,6 +661,31 @@ def cmd_train(args: argparse.Namespace) -> int:
         clean_wavs: list[np.ndarray] = []
         new_clean_wavs: list[np.ndarray] = []
 
+        meta_path = out_dir / "meta.json"
+        req_sr = int(getattr(args, "sample_rate", 0) or 0)
+        if args.append and meta_path.is_file() and req_sr <= 0:
+            try:
+                old_meta = json.loads(meta_path.read_text("utf-8-sig"))
+                old_sr = int(old_meta.get("sr") or 0)
+                if old_sr in RVC_V2_TRAIN_CONFIGS:
+                    req_sr = old_sr
+            except Exception:
+                pass
+        if req_sr <= 0:
+            req_sr = 40000
+        if req_sr not in RVC_V2_TRAIN_CONFIGS:
+            raise ValueError(f"Unsupported training sample rate: {req_sr} (supported: {sorted(RVC_V2_TRAIN_CONFIGS)})")
+        tr_cfg = RVC_V2_TRAIN_CONFIGS[req_sr]
+        sr_train = int(tr_cfg["sr"])
+        sr_tag = str(tr_cfg["sr_tag"])
+        hop_train = int(tr_cfg["hop"])
+        n_mels = int(tr_cfg["n_mels"])
+        model_cfg = tr_cfg["config"]
+        base_name, g_base_path, d_base_path = resolve_pretrained_base(
+            rvc_dir, sr_tag, getattr(args, "base", "auto")
+        )
+        emit("log", message=f"Training config: RVC v2 {sr_tag} (hop={hop_train}, n_mels={n_mels}), base={base_name}")
+
         if args.append:
             if not existing_dataset_wavs:
                 raise RuntimeError(
@@ -552,20 +698,32 @@ def cmd_train(args: argparse.Namespace) -> int:
                 message=f"Loading {len(existing_dataset_wavs)} cached clean vocal track(s)...",
             )
             for cached_wav in existing_dataset_wavs:
-                clean_wavs.append(load_audio_mono(cached_wav, SR_TRAIN))
+                clean_wavs.append(load_audio_mono(cached_wav, sr_train))
 
         input_paths = [Path(p) for p in args.inputs]
+        n_inputs = max(len(input_paths), 1)
+        passes_per_song = 1 + int(not args.no_karaoke) + int(not args.no_dereverb)
+        sep_batch_state = {"t0": time.monotonic(), "done": 0, "total": len(input_paths) * passes_per_song}
         for idx, src in enumerate(input_paths):
             if not src.exists():
                 raise FileNotFoundError(f"Input audio not found: {src}")
             if args.skip_separation:
                 wav_path = src
             else:
+                done_p = int(sep_batch_state["done"])
+                sep_eta = (
+                    round(((time.monotonic() - float(sep_batch_state["t0"])) / done_p) * max(0, int(sep_batch_state["total"]) - done_p), 1)
+                    if done_p > 0
+                    else None
+                )
+                song_prefix = f"第 {idx + 1}/{len(input_paths)} 首 · " if len(input_paths) > 1 else ""
                 emit(
                     "progress",
                     stage="separate",
-                    progress=idx / max(len(input_paths), 1),
-                    message=f"Separating reference audio {idx + 1}/{len(input_paths)}: {src.name}",
+                    progress=round(0.12 * (idx / n_inputs), 4),
+                    eta_sec=sep_eta,
+                    eta_scope="stage",
+                    message=f"{song_prefix}Separating {src.name}",
                 )
                 stems = run_separation_pipeline(
                     input_path=src,
@@ -573,18 +731,22 @@ def cmd_train(args: argparse.Namespace) -> int:
                     sep_model_dir=sep_dir,
                     remove_backing=not args.no_karaoke,
                     remove_reverb=not args.no_dereverb,
+                    dereverb_model="anvuew",
+                    progress_range=(0.12 * (idx / n_inputs), 0.12 * ((idx + 1) / n_inputs)),
+                    msg_prefix=song_prefix,
+                    batch_state=sep_batch_state,
                 )
                 wav_path = stems["vocals"]
-            wav_40k = load_audio_mono(wav_path, SR_TRAIN)
-            clean_wavs.append(wav_40k)
-            new_clean_wavs.append(wav_40k)
+            wav_sr = load_audio_mono(wav_path, sr_train)
+            clean_wavs.append(wav_sr)
+            new_clean_wavs.append(wav_sr)
 
-        emit("progress", stage="preprocess", progress=0.1, message="Slicing and cleaning vocals")
+        emit("progress", stage="preprocess", progress=0.12, message="Slicing and cleaning vocals")
         clips: list[np.ndarray] = []
         for w in clean_wavs:
-            clips.extend(slice_clean_vocals(w, SR_TRAIN))
+            clips.extend(slice_clean_vocals(w, sr_train))
 
-        total_seconds = sum(len(c) for c in clips) / SR_TRAIN
+        total_seconds = sum(len(c) for c in clips) / sr_train
         if total_seconds < 10.0 or len(clips) < 3:
             raise RuntimeError(
                 f"Effective clean vocals too short ({total_seconds:.1f}s, {len(clips)} clips). "
@@ -615,23 +777,31 @@ def cmd_train(args: argparse.Namespace) -> int:
         dataset_items: list[dict[str, Any]] = []
         all_phones_for_index: list[np.ndarray] = []
         all_f0_voiced: list[np.ndarray] = []
-        min_frames = RVC_V2_40K_CONFIG[1] + 4  # segment_size + margin
+        min_frames = model_cfg[1] + 4  # segment_size + margin
+        dropped_noise = 0
+        extract_t0 = time.monotonic()
+        last_extract_emit = extract_t0
 
-        for i, clip_40k in enumerate(clips):
-            clip_16k = librosa.resample(clip_40k, orig_sr=SR_TRAIN, target_sr=16000).astype(np.float32)
+        for i, clip_wav in enumerate(clips):
+            clip_16k = librosa.resample(clip_wav, orig_sr=sr_train, target_sr=16000).astype(np.float32)
             f0 = rmvpe.infer_from_audio(clip_16k, thred=0.03)
             voiced = f0[f0 > 40.0]
+            voiced_ratio = float(voiced.size) / max(1, int(f0.shape[0]))
+            # Drop near-silent / accompaniment-bleed clips before feature extraction unless dataset would starve
+            if voiced_ratio < 0.12 and (len(clips) - dropped_noise) > 2:
+                dropped_noise += 1
+                continue
             if voiced.size > 0:
                 all_f0_voiced.append(voiced)
 
             feats = contentvec.extract(clip_16k, version="v2")  # (1, T_50, 768)
             all_phones_for_index.append(feats.squeeze(0).float().cpu().numpy())
-            # Upsample 50fps -> 100fps to match 40kHz / 400 hop
+            # Upsample 50fps -> 100fps to match sr_train / hop_train
             feats_100 = F.interpolate(feats.permute(0, 2, 1).float(), scale_factor=2, mode="nearest").permute(0, 2, 1)
             phone_np = feats_100.squeeze(0).cpu().numpy()
 
-            wav_t = torch.from_numpy(clip_40k).unsqueeze(0)
-            spec_np = spectrogram_torch(wav_t, N_FFT, HOP_TRAIN, WIN_LENGTH, center=False).squeeze(0).numpy()
+            wav_t = torch.from_numpy(clip_wav).unsqueeze(0)
+            spec_np = spectrogram_torch(wav_t, N_FFT, hop_train, WIN_LENGTH, center=False).squeeze(0).numpy()
 
             n_frames = min(spec_np.shape[1], phone_np.shape[0], f0.shape[0])
             if n_frames < min_frames:
@@ -641,7 +811,7 @@ def cmd_train(args: argparse.Namespace) -> int:
             phone_np = phone_np[:n_frames, :].astype(np.float32)
             f0_trim = f0[:n_frames].astype(np.float32)
             pitch_np = f0_to_coarse(f0_trim)
-            wav_trim = clip_40k[: n_frames * HOP_TRAIN].astype(np.float32)
+            wav_trim = clip_wav[: n_frames * hop_train].astype(np.float32)
 
             dataset_items.append(
                 {
@@ -652,13 +822,21 @@ def cmd_train(args: argparse.Namespace) -> int:
                     "pitchf": f0_trim,
                 }
             )
-            if (i + 1) % 10 == 0 or i + 1 == len(clips):
+            now_t = time.monotonic()
+            if (i + 1) % 5 == 0 or i + 1 == len(clips) or (now_t - last_extract_emit) >= 1.5:
+                last_extract_emit = now_t
+                avg_clip = (now_t - extract_t0) / (i + 1)
                 emit(
                     "progress",
                     stage="extract",
-                    progress=0.15 + 0.15 * ((i + 1) / len(clips)),
+                    progress=round(0.15 + 0.15 * ((i + 1) / len(clips)), 4),
+                    eta_sec=round(max(0.0, avg_clip * (len(clips) - (i + 1))), 1),
+                    eta_scope="stage",
                     message=f"Extracted features {i + 1}/{len(clips)}",
                 )
+
+        if dropped_noise > 0:
+            emit("log", message=f"Filtered out {dropped_noise} low-voiced/noise clip(s) (voiced < 12%)")
 
         del rmvpe, contentvec
         if torch.cuda.is_available():
@@ -695,13 +873,13 @@ def cmd_train(args: argparse.Namespace) -> int:
         index_staged = work_dir / "added.index"
         faiss.write_index(index, str(index_staged))
 
-        # Initialize RVC v2 Generator + Discriminator from pretrained f0G40k / f0D40k
-        emit("progress", stage="train", progress=0.35, message="Loading pretrained RVC v2 40k base models")
-        net_g = SynthesizerTrnMs768NSFsid(*RVC_V2_40K_CONFIG, is_half=(device == "cuda")).to(device)
+        # Initialize RVC v2 Generator + Discriminator from selected pretrained base
+        emit("progress", stage="train", progress=0.35, message=f"Loading pretrained RVC v2 {sr_tag} ({base_name}) base models")
+        net_g = SynthesizerTrnMs768NSFsid(*model_cfg, is_half=(device == "cuda")).to(device)
         net_d = MultiPeriodDiscriminatorV2(use_spectral_norm=False).to(device)
 
-        g_ckpt = torch.load(str(rvc_dir / "pretrained_v2/f0G40k.pth"), map_location="cpu", weights_only=False)
-        d_ckpt = torch.load(str(rvc_dir / "pretrained_v2/f0D40k.pth"), map_location="cpu", weights_only=False)
+        g_ckpt = torch.load(str(g_base_path), map_location="cpu", weights_only=False)
+        d_ckpt = torch.load(str(d_base_path), map_location="cpu", weights_only=False)
         net_g.load_state_dict(g_ckpt["model"], strict=True)
         net_d.load_state_dict(d_ckpt["model"], strict=True)
         del g_ckpt, d_ckpt
@@ -713,7 +891,7 @@ def cmd_train(args: argparse.Namespace) -> int:
         scaler = torch.amp.GradScaler("cuda", enabled=(device == "cuda"))
 
         mel_basis = torch.from_numpy(
-            librosa.filters.mel(sr=SR_TRAIN, n_fft=N_FFT, n_mels=125, fmin=0.0, fmax=None)
+            librosa.filters.mel(sr=sr_train, n_fft=N_FFT, n_mels=n_mels, fmin=0.0, fmax=None)
         ).float().to(device)
 
         batch_size = min(args.batch_size, len(dataset_items))
@@ -727,12 +905,21 @@ def cmd_train(args: argparse.Namespace) -> int:
 
         net_g.train()
         net_d.train()
-        seg_frames = RVC_V2_40K_CONFIG[1]
-        seg_samples = seg_frames * HOP_TRAIN
+        seg_frames = model_cfg[1]
+        seg_samples = seg_frames * hop_train
 
         last_loss_g = 0.0
         last_loss_d = 0.0
+        best_mel = float("inf")
+        best_epoch = 0
+        best_weight: Optional[dict[str, torch.Tensor]] = None
+        best_start_epoch = max(10, epochs // 2)
+        ema_epoch_sec: Optional[float] = None
+        last_train_emit = time.monotonic()
         for epoch in range(1, epochs + 1):
+            ep_t0 = time.monotonic()
+            epoch_mel_sum = 0.0
+            epoch_steps = 0
             for batch in loader:
                 spec = batch["spec"].to(device, non_blocking=True)
                 wav = batch["wav"].to(device, non_blocking=True)
@@ -746,7 +933,7 @@ def cmd_train(args: argparse.Namespace) -> int:
                     y_hat, ids_slice, x_mask, z_mask, (z, z_p, m_p, logs_p, m_q, logs_q) = net_g(
                         phone, lengths, pitch, pitchf, spec, lengths, sid
                     )
-                    wave_real = slice_segments(wav, ids_slice * HOP_TRAIN, seg_samples)
+                    wave_real = slice_segments(wav, ids_slice * hop_train, seg_samples)
                     y_d_hat_r, y_d_hat_g, _, _ = net_d(wave_real, y_hat.detach())
                     loss_disc = discriminator_loss(y_d_hat_r, y_d_hat_g)
 
@@ -759,10 +946,10 @@ def cmd_train(args: argparse.Namespace) -> int:
                 with torch.amp.autocast("cuda", enabled=(device == "cuda")):
                     y_d_hat_r, y_d_hat_g, fmap_r, fmap_g = net_d(wave_real, y_hat)
                     y_mel = mel_spectrogram_torch(
-                        wave_real.squeeze(1), N_FFT, 125, SR_TRAIN, HOP_TRAIN, WIN_LENGTH, 0.0, None, mel_basis
+                        wave_real.squeeze(1), N_FFT, n_mels, sr_train, hop_train, WIN_LENGTH, 0.0, None, mel_basis
                     )
                     y_hat_mel = mel_spectrogram_torch(
-                        y_hat.squeeze(1), N_FFT, 125, SR_TRAIN, HOP_TRAIN, WIN_LENGTH, 0.0, None, mel_basis
+                        y_hat.squeeze(1), N_FFT, n_mels, sr_train, hop_train, WIN_LENGTH, 0.0, None, mel_basis
                     )
                     loss_mel = F.l1_loss(y_mel, y_hat_mel) * 45.0
                     loss_kl = kl_loss(z_p, logs_q, m_p, logs_p, z_mask)
@@ -779,11 +966,29 @@ def cmd_train(args: argparse.Namespace) -> int:
 
                 last_loss_g = float(loss_gen_all.item())
                 last_loss_d = float(loss_disc.item())
+                epoch_mel_sum += float(loss_mel.item())
+                epoch_steps += 1
 
             scheduler_g.step()
             scheduler_d.step()
 
-            if epoch == 1 or epoch % 10 == 0 or epoch == epochs:
+            avg_mel = epoch_mel_sum / max(1, epoch_steps)
+            if epoch >= best_start_epoch and avg_mel < best_mel:
+                best_mel = avg_mel
+                best_epoch = epoch
+                best_weight = extract_inference_weights(net_g)
+
+            now_t = time.monotonic()
+            ep_dt = now_t - ep_t0
+            # Reset EMA on epoch 2 so CUDA JIT warmup on epoch 1 doesn't skew steady-state ETA
+            if ema_epoch_sec is None or epoch == 2:
+                ema_epoch_sec = ep_dt
+            else:
+                ema_epoch_sec = 0.3 * ep_dt + 0.7 * ema_epoch_sec
+
+            if epoch in (1, 2) or epoch % 5 == 0 or epoch == epochs or (now_t - last_train_emit) >= 1.5:
+                last_train_emit = now_t
+                eta_rem = max(0.0, ema_epoch_sec * (epochs - epoch) + (2.0 if epoch < epochs else 0.0))
                 emit(
                     "progress",
                     stage="train",
@@ -792,16 +997,22 @@ def cmd_train(args: argparse.Namespace) -> int:
                     loss_g=round(last_loss_g, 3),
                     loss_d=round(last_loss_d, 3),
                     progress=round(0.35 + 0.62 * (epoch / epochs), 4),
-                    message=f"Epoch {epoch}/{epochs} (loss_g={last_loss_g:.2f}, loss_d={last_loss_d:.2f})",
+                    eta_sec=round(eta_rem, 1),
+                    eta_scope="total",
+                    message=f"Epoch {epoch}/{epochs} (loss_g={last_loss_g:.2f}, mel={avg_mel:.2f}, loss_d={last_loss_d:.2f})",
                 )
 
         # Commit model, index, cached clean vocals, and metadata atomically after training succeeds
+        final_weight = best_weight if best_weight is not None else extract_inference_weights(net_g)
+        saved_epoch = best_epoch if best_weight is not None else epochs
+        if best_weight is not None and best_epoch != epochs:
+            emit("log", message=f"Selected best checkpoint at epoch {best_epoch}/{epochs} (avg loss_mel={best_mel:.2f})")
         model_dest = out_dir / "model.pth"
         ckpt_out = {
-            "weight": extract_inference_weights(net_g),
-            "config": list(RVC_V2_40K_CONFIG),
-            "info": f"{epochs}epoch",
-            "sr": "40k",
+            "weight": final_weight,
+            "config": list(model_cfg),
+            "info": f"{saved_epoch}epoch",
+            "sr": sr_tag,
             "f0": 1,
             "version": "v2",
         }
@@ -813,7 +1024,7 @@ def cmd_train(args: argparse.Namespace) -> int:
         for w in new_clean_wavs:
             while (dataset_dir / f"vocal_{next_idx:03d}.wav").exists():
                 next_idx += 1
-            atomic_write_wav(dataset_dir / f"vocal_{next_idx:03d}.wav", w, SR_TRAIN)
+            atomic_write_wav(dataset_dir / f"vocal_{next_idx:03d}.wav", w, sr_train)
             next_idx += 1
         total_dataset_count = sum(1 for _ in dataset_dir.glob("*.wav"))
 
@@ -830,9 +1041,12 @@ def cmd_train(args: argparse.Namespace) -> int:
 
         meta = {
             "name": args.name or out_dir.name,
-            "sr": SR_TRAIN,
+            "sr": sr_train,
             "version": "v2",
+            "base_model": base_name,
             "epochs": epochs,
+            "best_epoch": saved_epoch,
+            "dropped_noise_clips": dropped_noise,
             "clean_vocal_seconds": round(total_seconds, 2),
             "clip_count": len(dataset_items),
             "dataset_count": total_dataset_count,
@@ -1243,6 +1457,8 @@ def cmd_convert(args: argparse.Namespace) -> int:
                 remove_reverb=not args.no_dereverb,
                 karaoke_model=args.karaoke_model,
                 dereverb_model=args.dereverb_model,
+                progress_range=(0.05, 0.55),
+                eta_tail_ratio=0.35,
             )
             vocals_path = stems["vocals"]
             inst_stereo = load_audio_stereo(stems["instrumental"], sr=44100)
@@ -1321,7 +1537,11 @@ def cmd_convert(args: argparse.Namespace) -> int:
         win_buf = np.zeros(out_total + tgt_sr, dtype=np.float32)
 
         starts = list(range(0, max(1, total_16k), step_16k))
+        inst_shift = (f0_up_key + 6) % 12 - 6
+        mix_buf_sec = 5.0 if (inst_stereo is not None and inst_shift != 0) else 2.5
+        ema_chunk_sec: Optional[float] = None
         for idx, st in enumerate(starts):
+            chunk_t0 = time.monotonic()
             en = min(total_16k, st + chunk_16k)
             seg = vocals_16k[st:en]
             if len(seg) < 1600:
@@ -1342,7 +1562,7 @@ def cmd_convert(args: argparse.Namespace) -> int:
                 device,
                 is_half,
                 content_audio_16k=cv_seg,
-                smooth_f0=is_cross_gender,
+                smooth_f0=(is_cross_gender or bool(getattr(args, "smooth_f0", False))),
             )
             seg_tgt_sr = librosa.resample(seg, orig_sr=16000, target_sr=tgt_sr)
             conv = apply_rms_envelope(seg_tgt_sr, conv, args.rms_mix_rate)
@@ -1364,10 +1584,19 @@ def cmd_convert(args: argparse.Namespace) -> int:
             out_buf[out_st:out_en] += conv * w
             win_buf[out_st:out_en] += w
 
+            chunk_dt = time.monotonic() - chunk_t0
+            if ema_chunk_sec is None or idx == 1:
+                ema_chunk_sec = chunk_dt
+            else:
+                ema_chunk_sec = 0.35 * chunk_dt + 0.65 * ema_chunk_sec
+            rem_chunks = max(0, len(starts) - (idx + 1))
+
             emit(
                 "progress",
                 stage="convert",
-                progress=round(0.55 + 0.35 * ((idx + 1) / len(starts)), 4),
+                progress=round(0.58 + 0.32 * ((idx + 1) / len(starts)), 4),
+                eta_sec=round(max(0.0, ema_chunk_sec * rem_chunks + mix_buf_sec), 1),
+                eta_scope="total",
                 message=f"Converted chunk {idx + 1}/{len(starts)}",
             )
             if en >= total_16k:
@@ -1376,17 +1605,15 @@ def cmd_convert(args: argparse.Namespace) -> int:
         converted_mono = out_buf[:out_total] / np.maximum(win_buf[:out_total], 1e-6)
         converted_44k = librosa.resample(converted_mono, orig_sr=tgt_sr, target_sr=44100).astype(np.float32)
 
-        inst_shift = (f0_up_key + 6) % 12 - 6
         if inst_stereo is not None and inst_shift != 0:
-            emit("progress", stage="mix", progress=0.90, message=f"Pitch-shifting instrumental by {inst_shift:+d} semitones")
+            emit("progress", stage="mix", progress=0.90, eta_sec=4.0, eta_scope="total", message=f"Pitch-shifting instrumental by {inst_shift:+d} semitones")
             inst_loud_before = perceptual_active_rms(inst_stereo, 44100)
             used_rb = False
-            if is_cross_gender:
-                try:
-                    inst_stereo = _rubberband_shift(inst_stereo, 44100, inst_shift, work_dir, "inst")
-                    used_rb = True
-                except Exception as exc:
-                    emit("log", message=f"Rubberband instrumental shift failed, falling back to librosa: {exc}")
+            try:
+                inst_stereo = _rubberband_shift(inst_stereo, 44100, inst_shift, work_dir, "inst")
+                used_rb = True
+            except Exception as exc:
+                emit("log", message=f"Rubberband instrumental shift failed, falling back to librosa: {exc}")
             if not used_rb:
                 shifted_l = librosa.effects.pitch_shift(inst_stereo[:, 0], sr=44100, n_steps=inst_shift)
                 shifted_r = librosa.effects.pitch_shift(inst_stereo[:, 1], sr=44100, n_steps=inst_shift)
@@ -1403,7 +1630,7 @@ def cmd_convert(args: argparse.Namespace) -> int:
                     b_r = librosa.effects.pitch_shift(backing_stereo[:, 1], sr=44100, n_steps=inst_shift)
                     backing_stereo = np.stack([b_l, b_r], axis=1).astype(np.float32)
 
-        emit("progress", stage="mix", progress=0.93, message="Mixing converted vocals with instrumental")
+        emit("progress", stage="mix", progress=0.93, eta_sec=2.0, eta_scope="total", message="Mixing converted vocals with instrumental")
         processed_44k = process_vocal_chain(converted_44k, 44100)
         vocals_stereo = add_subtle_reverb(processed_44k, 44100, args.reverb)
 
@@ -1519,6 +1746,8 @@ def build_parser() -> argparse.ArgumentParser:
 
     p_dl = sub.add_parser("download-models", help="Download and verify RVC v2 & Roformer weights")
     p_dl.add_argument("--skip-separator", action="store_true")
+    p_dl.add_argument("--base", choices=list(PRETRAINED_BASES), default="klm43_x3", help="Pretrained base model family")
+    p_dl.add_argument("--sample-rate", choices=["40k", "48k", "all"], default="all", help="Pretrained sample rate(s)")
     p_dl.set_defaults(func=cmd_download_models)
 
     p_sep = sub.add_parser("separate", help="Run BS-Roformer + Karaoke + Dereverb vocal separation")
@@ -1534,6 +1763,8 @@ def build_parser() -> argparse.ArgumentParser:
     p_tr.add_argument("--name", default="")
     p_tr.add_argument("--epochs", type=int, default=0, help="0 = auto (120 for <2min, 200 otherwise)")
     p_tr.add_argument("--batch-size", type=int, default=8)
+    p_tr.add_argument("--sample-rate", type=int, choices=[0, 40000, 48000], default=0, help="0 = auto (keep on append, else 40000)")
+    p_tr.add_argument("--base", choices=["auto", *PRETRAINED_BASES.keys()], default="auto", help="Pretrained base model")
     p_tr.add_argument("--skip-separation", action="store_true")
     p_tr.add_argument("--no-karaoke", action="store_true")
     p_tr.add_argument("--no-dereverb", action="store_true")
@@ -1558,9 +1789,10 @@ def build_parser() -> argparse.ArgumentParser:
     p_cv.add_argument("--skip-separation", action="store_true")
     p_cv.add_argument("--no-karaoke", action="store_true")
     p_cv.add_argument("--no-dereverb", action="store_true")
-    p_cv.add_argument("--karaoke-model", choices=list(KARAOKE_MODELS), default="aufr33_viperx")
-    p_cv.add_argument("--dereverb-model", choices=list(DEREVERB_MODELS), default="anvuew")
+    p_cv.add_argument("--karaoke-model", choices=list(KARAOKE_MODELS), default="gabox")
+    p_cv.add_argument("--dereverb-model", choices=list(DEREVERB_MODELS), default="less_aggressive")
     p_cv.add_argument("--cross-gender", choices=["off", "f2m", "m2f"], default="off", help="Cross-gender optimization mode")
+    p_cv.add_argument("--smooth-f0", action="store_true", help="Apply median F0 smoothing to reduce pitch jitter/glitches")
     p_cv.set_defaults(func=cmd_convert)
 
     p_f0 = sub.add_parser("analyze-f0", help="Analyze vocal F0 range (p05/p50/p95 Hz) for a song or dry vocal folder")

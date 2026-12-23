@@ -63,7 +63,9 @@ INDEX_HTML = r"""<!doctype html>
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1">
-<title>ACE 人声训练与翻唱工作台</title>
+<title>YoYo 人声训练与翻唱工作台</title>
+<link rel="icon" type="image/x-icon" href="/favicon.ico">
+<link rel="icon" type="image/png" href="/favicon.png">
 <style>
   :root {
     --bg: #000000;
@@ -221,6 +223,10 @@ INDEX_HTML = r"""<!doctype html>
     padding: 14px 18px; margin-bottom: 12px;
   }
   .job-head { display: flex; justify-content: space-between; align-items: center; gap: 8px; margin-bottom: 8px; }
+  .job-meta {
+    display: flex; justify-content: space-between; align-items: center; gap: 10px; flex-wrap: wrap;
+    margin-top: 7px; font-size: 11.5px; color: var(--muted); font-variant-numeric: tabular-nums;
+  }
   .bar { height: 6px; background: rgba(255, 255, 255, 0.08); border-radius: 999px; overflow: hidden; }
   .bar > i { display: block; height: 100%; background: var(--main); transition: width .25s; border-radius: 999px; }
   .list { display: flex; flex-direction: column; gap: 8px; }
@@ -255,13 +261,20 @@ INDEX_HTML = r"""<!doctype html>
   .toast.ok { border-color: rgba(16, 185, 129, 0.5); }
   .empty { color: var(--dim); text-align: center; padding: 20px; font-size: 12.5px; }
   [hidden] { display: none !important; }
+  #pane-convert { display: flex; flex-direction: column; }
+  @media (min-width: 1180px) {
+    .wrap { max-width: 1480px; }
+    #pane-convert { display: grid; grid-template-columns: minmax(0, 1.15fr) minmax(380px, 0.85fr); gap: 12px; align-items: start; }
+    #pane-convert > .card { margin-bottom: 0; }
+    #pane-convert > .card:last-child { position: sticky; top: 16px; max-height: calc(100vh - 32px); overflow-y: auto; }
+  }
 </style>
 </head>
 <body>
 <div class="wrap">
   <header>
     <div>
-      <h1>ACE 人声训练与翻唱工作台</h1>
+      <h1>YoYo 人声训练与翻唱工作台</h1>
       <div class="sub">独立运行 · 与主程序实时共享 <code>output/voice-models/</code> 与 <code>output/voice-covers/</code></div>
     </div>
     <div id="env-badge" class="badge"><span class="dot"></span><span>检测环境中...</span></div>
@@ -278,6 +291,10 @@ INDEX_HTML = r"""<!doctype html>
       <button id="btn-cancel" class="btn sm danger">取消任务</button>
     </div>
     <div class="bar"><i id="job-bar" style="width:0%"></i></div>
+    <div class="job-meta">
+      <span id="job-pct">0%</span>
+      <span id="job-time"></span>
+    </div>
     <div id="job-warn" class="sub" style="color:var(--warn);margin-top:6px" hidden></div>
     <div id="job-err" class="sub" style="color:var(--danger);margin-top:6px" hidden></div>
   </div>
@@ -300,9 +317,25 @@ INDEX_HTML = r"""<!doctype html>
           <label for="train-name">模型名称</label>
           <input id="train-name" type="text" placeholder="例如：任然 / 我的声线">
         </div>
-        <div class="field" style="max-width:170px">
+        <div class="field" style="max-width:150px">
           <label for="train-epochs">训练轮数（0 = 自动）</label>
           <input id="train-epochs" type="number" min="0" max="500" value="0">
+        </div>
+        <div class="field" style="max-width:120px">
+          <label for="train-sr">采样率</label>
+          <select id="train-sr">
+            <option value="48000">48k 高清</option>
+            <option value="40000">40k 标准</option>
+          </select>
+        </div>
+        <div class="field" style="max-width:235px">
+          <label for="train-base">预训练底模</label>
+          <select id="train-base">
+            <option value="auto">自动推荐（优先 KLM）</option>
+            <option value="klm43_x3">KLM 4.3 X3（唱歌/人声优先）</option>
+            <option value="titan">TITAN-Medium（通用/多语种）</option>
+            <option value="lj1995">官方原版 v2（40k 兼容兜底）</option>
+          </select>
         </div>
       </div>
       <div id="train-drop" class="drop">
@@ -366,10 +399,8 @@ INDEX_HTML = r"""<!doctype html>
         <div class="field" style="max-width:210px">
           <label for="conv-pitch">移调（半音）</label>
           <select id="conv-pitch">
-            <option value="auto" selected>自动八度对齐（推荐）</option>
-            <option value="0">原调 (0)</option>
-            <option value="12">升八度 (+12)</option>
-            <option value="-12">降八度 (-12)</option>
+            <option value="auto" hidden disabled>自动甜区移调（推荐）</option>
+            <option value="0" selected>原调 (0)</option>
             <option value="custom">自定义半音...</option>
           </select>
         </div>
@@ -428,19 +459,25 @@ INDEX_HTML = r"""<!doctype html>
           <div class="field">
             <label for="conv-karaoke-model">去和声模型</label>
             <select id="conv-karaoke-model">
-              <option value="aufr33_viperx">aufr33/viperx（默认）</option>
-              <option value="gabox">Gabox 新版</option>
+              <option value="gabox" selected>Gabox 新版（默认 · 切得更干净/保高频）</option>
+              <option value="aufr33_viperx">aufr33/viperx（经典稳健 · 备选）</option>
             </select>
           </div>
           <div class="field">
             <label for="conv-dereverb-model">去混响模型</label>
             <select id="conv-dereverb-model">
-              <option value="anvuew">anvuew 标准版（默认）</option>
-              <option value="less_aggressive">anvuew 保守版（防吃人声）</option>
+              <option value="less_aggressive" selected>anvuew 保守版（默认 · 护气声/尾音）</option>
+              <option value="anvuew">anvuew 标准版（重混响专用）</option>
             </select>
           </div>
         </div>
+        <div class="preset-hint" style="margin:-4px 0 10px;line-height:1.6">
+          日常推荐：Gabox 新版 + anvuew 保守版（护气声/尾音，大多数歌直接用）<br>
+          混响很重：Gabox 新版 + anvuew 标准版（强力去混响）<br>
+          和声残留：将去和声换为 aufr33/viperx 对比
+        </div>
         <div class="checks">
+          <label><input id="conv-smooth-f0" type="checkbox"> F0 平滑（减少原唱颤音过猛或分离毛刺导致的电音破音）</label>
           <label><input id="conv-no-karaoke" type="checkbox"> 跳过和声剥离（保留原曲全部人声一起转换）</label>
           <label><input id="conv-no-dereverb" type="checkbox"> 跳过目标曲去混响（已是干声素材时勾选）</label>
         </div>
@@ -451,7 +488,7 @@ INDEX_HTML = r"""<!doctype html>
 
     <div class="card">
       <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:10px">
-        <h2 style="margin:0">翻唱试听记录（与主程序同步）</h2>
+        <h2 style="margin:0">翻唱试听记录</h2>
         <button id="btn-refresh-covers" class="btn sm">刷新列表</button>
       </div>
       <div id="covers-list" class="list"></div>
@@ -466,9 +503,9 @@ let models = [], covers = [], trainFiles = [], convFile = null, appendModelId = 
 let songRange = null, suggestedPitch = null, savedModelId = "";
 const STORE_KEY = "ace_rvc_studio_state_v1";
 const PREF_IDS = [
-  "train-name", "train-epochs", "train-no-karaoke", "train-no-dereverb",
+  "train-name", "train-epochs", "train-sr", "train-base", "train-no-karaoke", "train-no-dereverb",
   "conv-model", "conv-pitch", "conv-pitch-custom",
-  "conv-reverb", "conv-gain", "conv-index", "conv-protect", "conv-cross-gender", "conv-no-karaoke", "conv-no-dereverb",
+  "conv-reverb", "conv-gain", "conv-index", "conv-protect", "conv-cross-gender", "conv-smooth-f0", "conv-no-karaoke", "conv-no-dereverb",
   "conv-karaoke-model", "conv-dereverb-model",
 ];
 let activeTab = "train", activePreset = "balanced", _restoringPrefs = false;
@@ -507,7 +544,8 @@ function loadPrefs() {
     } else {
       syncPresetFromInputs();
     }
-    $("conv-pitch-custom-wrap").hidden = $("conv-pitch").value !== "custom";
+    if (!$("conv-pitch").value) $("conv-pitch").value = "0";
+    syncPitchOptions();
     [["conv-reverb","val-reverb"],["conv-gain","val-gain"],["conv-index","val-index"],["conv-protect","val-protect"]]
       .forEach(([id, out]) => { $(out).textContent = $(id).value; });
     if (data.tab === "convert" || data.tab === "train") switchTab(data.tab);
@@ -524,16 +562,25 @@ const fmtSec = (sec) => {
   return m > 0 ? `${m}分${s}秒` : `${s}秒`;
 };
 const NOTE_NAMES = ["C","C#","D","D#","E","F","F#","G","G#","A","A#","B"];
-const hzToNote = (hz) => {
+const hzToMidi = (hz) => {
   const f = Number(hz) || 0;
-  if (f < 30) return "";
-  const m = Math.round(69 + 12 * Math.log2(f / 440));
-  return `${NOTE_NAMES[((m % 12) + 12) % 12]}${Math.floor(m / 12) - 1}`;
+  return f < 30 ? 0 : Math.round(69 + 12 * Math.log2(f / 440));
 };
-const fmtRange = (p05, p50, p95) => {
-  const n05 = hzToNote(p05), n50 = hzToNote(p50), n95 = hzToNote(p95);
-  if (n05 && n95 && n50) return `${n05}–${n95} (舒适 ${n50})`;
-  if (n50) return `舒适 ${n50} (${Math.round(Number(p50))}Hz)`;
+const midiToNote = (m) => (m > 0 ? `${NOTE_NAMES[((m % 12) + 12) % 12]}${Math.floor(m / 12) - 1}` : "");
+// Calibrated on RMVPE singing-F0 medians (p50): <=D3 low, D#3..A#3 mid-low, B3..D4 mid-high, >=D#4 high
+const midiTier = (m) => (!m ? "" : m <= 50 ? "低音" : m <= 58 ? "中低音" : m <= 62 ? "中高音" : "高音");
+const fmtShortPitch = (p50) => {
+  const m = hzToMidi(p50);
+  return m ? `${midiTier(m)} (${midiToNote(m)})` : "";
+};
+const fmtRange = (p05, p50, p95, tierFirst = false) => {
+  const m05 = hzToMidi(p05), m50 = hzToMidi(p50), m95 = hzToMidi(p95);
+  const n05 = midiToNote(m05), n50 = midiToNote(m50), n95 = midiToNote(m95), tier = midiTier(m50);
+  if (n05 && n95 && n50) {
+    return tierFirst ? `${tier} ${n05}–${n95}（中心 ${n50}）` : `${n05}–${n95}（${tier} ${n50}）`;
+  }
+  if (n50) return tierFirst ? `${tier}（中心 ${n50}, ${Math.round(Number(p50))}Hz）` : `${tier} ${n50}（${Math.round(Number(p50))}Hz）`;
+  if (n05 && n95) return `${n05}–${n95}`;
   return "";
 };
 function updateRangeHint() {
@@ -543,26 +590,29 @@ function updateRangeHint() {
   if (applyBtn) applyBtn.hidden = true;
   const m = models.find((x) => x.id === $("conv-model").value);
   if (!m) { hint.textContent = "请先选择音色模型"; return; }
-  const mText = fmtRange(m.f0_p05_hz, m.median_f0_hz, m.f0_p95_hz) || "音域未标注";
+  const mLead = fmtRange(m.f0_p05_hz, m.median_f0_hz, m.f0_p95_hz, true);
   if (!songRange || !(songRange.f0_p50_hz > 40)) {
-    hint.textContent = `模型${mText} · 可点右侧「检测歌曲音域」自动匹配建议移调`;
+    hint.textContent = `${mLead ? "模型音区：" + mLead : "模型音域未标注"} · 可点右侧「检测歌曲音域」自动匹配建议移调`;
     return;
   }
   const sText = fmtRange(songRange.f0_p05_hz, songRange.f0_p50_hz, songRange.f0_p95_hz);
   if (!(m.median_f0_hz > 40)) {
-    hint.textContent = `歌曲音域 ${sText} · 模型音域未标注`;
+    hint.textContent = `歌曲音区 ${sText} · 模型音域未标注`;
     return;
   }
+  const mText = fmtRange(m.f0_p05_hz, m.median_f0_hz, m.f0_p95_hz);
   const shift = Math.max(-12, Math.min(12, Math.round(12 * Math.log2(m.median_f0_hz / songRange.f0_p50_hz))));
-  suggestedPitch = shift;
-  let text = `模型 ${mText} vs 歌曲 ${sText} · 建议 ${shift >= 0 ? "+" + shift : shift} 半音（伴奏同步移调不跑调）`;
+  const recShift = Math.abs(shift) <= 1 ? 0 : shift;
+  suggestedPitch = recShift;
+  const shiftNote = recShift === 0 ? "建议原调（0，伴奏无损）" : `建议 ${recShift > 0 ? "+" + recShift : recShift} 半音（伴奏同步）`;
+  let text = `模型 ${mText} vs 歌曲 ${sText} · ${shiftNote}`;
   if (m.f0_p95_hz > 40 && songRange.f0_p95_hz > 40) {
-    const over = Math.round(12 * Math.log2((songRange.f0_p95_hz * Math.pow(2, shift / 12)) / m.f0_p95_hz));
-    if (over > 2) text += ` · ⚠ 高音偏高（约 +${over} 半音）`;
+    const over = Math.round(12 * Math.log2((songRange.f0_p95_hz * Math.pow(2, recShift / 12)) / m.f0_p95_hz));
+    if (over > 2) text += ` · ⚠ 高音 +${over}`;
   }
   if (m.f0_p05_hz > 40 && songRange.f0_p05_hz > 40) {
-    const under = Math.round(12 * Math.log2(m.f0_p05_hz / (songRange.f0_p05_hz * Math.pow(2, shift / 12))));
-    if (under > 2) text += ` · ⚠ 低音偏低（约 -${under} 半音）`;
+    const under = Math.round(12 * Math.log2(m.f0_p05_hz / (songRange.f0_p05_hz * Math.pow(2, recShift / 12))));
+    if (under > 2) text += ` · ⚠ 低音 -${under}`;
   }
   hint.textContent = text;
   if (applyBtn) applyBtn.hidden = false;
@@ -672,8 +722,8 @@ function renderModels() {
     sel.innerHTML = `<option value="">暂无音色模型，请先训练或导入</option>`;
   } else {
     sel.innerHTML = models.map((m) => {
-      const range = fmtRange(m.f0_p05_hz, m.median_f0_hz, m.f0_p95_hz);
-      const extra = range ? ` · ${range}` : (m.clean_vocal_seconds > 0 ? ` · ${fmtSec(m.clean_vocal_seconds)}` : "");
+      const shortP = fmtShortPitch(m.median_f0_hz) || fmtRange(m.f0_p05_hz, 0, m.f0_p95_hz);
+      const extra = shortP ? ` · ${shortP}` : (m.clean_vocal_seconds > 0 ? ` · ${fmtSec(m.clean_vocal_seconds)}` : "");
       return `<option value="${esc(m.id)}">${esc(m.name)}${esc(extra)}</option>`;
     }).join("");
     const preferred = prev || savedModelId;
@@ -688,11 +738,13 @@ function renderModels() {
     return;
   }
   list.innerHTML = models.map((m) => {
-    const range = fmtRange(m.f0_p05_hz, m.median_f0_hz, m.f0_p95_hz);
+    const range = fmtRange(m.f0_p05_hz, m.median_f0_hz, m.f0_p95_hz, true);
     const parts = [
       m.source === "imported" ? "导入模型" : `训练 ${m.epochs || "--"} 轮`,
+      `${Math.round((m.sr || 40000) / 1000)}k`,
+      m.base_model ? `底模 ${m.base_model}` : "",
       m.clean_vocal_seconds > 0 ? `干声 ${fmtSec(m.clean_vocal_seconds)}` : "",
-      range ? `音域 ${range}` : (m.median_f0_hz > 0 ? `基频 ${Math.round(m.median_f0_hz)} Hz` : "音域未标注"),
+      range || (m.median_f0_hz > 0 ? `基频 ${Math.round(m.median_f0_hz)} Hz` : "音域未标注"),
       m.dataset_count > 0 ? `已缓存 ${m.dataset_count} 段干声` : "",
       m.has_index ? "含索引" : "",
     ].filter(Boolean).join(" · ");
@@ -1017,6 +1069,54 @@ async function refreshLists() {
   renderCovers();
 }
 
+const JOB_STAGES = {
+  train:   { total: 4, map: { separate: [1, "分离干声"], preprocess: [2, "提取特征"], extract: [2, "提取特征"], index: [3, "构建索引"], train: [4, "模型训练"] } },
+  convert: { total: 3, map: { separate: [1, "分离人声"], convert: [2, "音色转换"], mix: [3, "混音合成"] } },
+  analyze: { total: 2, map: { separate: [1, "分离人声"], analyze: [2, "音域分析"] } },
+};
+
+function formatJobStage(job, pct) {
+  const cfg = JOB_STAGES[job.kind];
+  if (!cfg) return `${pct}%`;
+  if (!job.active && job.stage === "done") return `已完成 ${cfg.total}/${cfg.total} 阶段 · 100%`;
+  const hit = cfg.map[job.stage];
+  if (hit) return `阶段 ${hit[0]}/${cfg.total}（${hit[1]}）· ${pct}%`;
+  if (job.stage === "sleep") return `准备中（释放主引擎显存）· ${pct}%`;
+  if (job.active) return `准备中 · ${pct}%`;
+  return `${pct}%`;
+}
+
+let jobTimer = { active: false, elapsed: 0, eta: null, etaScope: "", syncedAt: 0 };
+
+function fmtClock(sec) {
+  const s = Math.max(0, Math.round(Number(sec) || 0));
+  const h = Math.floor(s / 3600);
+  const m = Math.floor((s % 3600) / 60);
+  const r = s % 60;
+  const pad = (n) => String(n).padStart(2, "0");
+  return h > 0 ? `${h}:${pad(m)}:${pad(r)}` : `${pad(m)}:${pad(r)}`;
+}
+
+function renderJobTimer() {
+  const el = $("job-time");
+  if (!el || $("job-box").hidden) return;
+  if (jobTimer.active) {
+    const dt = jobTimer.syncedAt ? Math.max(0, (Date.now() - jobTimer.syncedAt) / 1000) : 0;
+    const elapsed = jobTimer.elapsed + dt;
+    let etaText = "预计剩余 估算中...";
+    if (jobTimer.eta !== null && Number.isFinite(jobTimer.eta)) {
+      const rem = Math.max(1, jobTimer.eta - dt);
+      const label = jobTimer.etaScope === "stage" ? "本阶段预计剩余" : "预计剩余";
+      etaText = `${label} ${fmtClock(rem)}`;
+    }
+    el.textContent = `已用时 ${fmtClock(elapsed)} · ${etaText}`;
+  } else if (jobTimer.elapsed > 0) {
+    el.textContent = `总耗时 ${fmtClock(jobTimer.elapsed)}`;
+  } else {
+    el.textContent = "";
+  }
+}
+
 async function pollStatus() {
   try {
     const st = await api("/api/studio/rvc/status");
@@ -1030,8 +1130,8 @@ async function pollStatus() {
     }
     if (st.separator_models) {
       const sepMap = {
-        "conv-karaoke-model": ["karaoke", { aufr33_viperx: "aufr33/viperx（默认，", gabox: "Gabox 新版（" }],
-        "conv-dereverb-model": ["dereverb", { anvuew: "anvuew 标准版（默认，", less_aggressive: "anvuew 保守版（防吃人声，" }],
+        "conv-karaoke-model": ["karaoke", { gabox: "Gabox 新版（默认 · 切得更干净/保高频，", aufr33_viperx: "aufr33/viperx（经典稳健 · 备选，" }],
+        "conv-dereverb-model": ["dereverb", { less_aggressive: "anvuew 保守版（默认 · 护气声/尾音，", anvuew: "anvuew 标准版（重混响专用，" }],
       };
       for (const [id, [group, prefixes]] of Object.entries(sepMap)) {
         const state = st.separator_models[group] || {};
@@ -1043,9 +1143,14 @@ async function pollStatus() {
         }
       }
     }
+    if (st.pretrained_bases) {
+      window._pretrainedBases = st.pretrained_bases;
+      syncTrainBaseOptions();
+    }
     const job = st.job || {};
     const busy = Boolean(job.active);
-    $("btn-train").disabled = busy || !st.ready;
+    const srReady = hasAvailableBaseForSr();
+    $("btn-train").disabled = busy || !st.ready || !srReady;
     $("btn-convert").disabled = busy || !st.ready;
     $("btn-analyze-song").disabled = busy || !st.ready;
     $("btn-install").disabled = busy;
@@ -1054,14 +1159,26 @@ async function pollStatus() {
     $("job-box").hidden = !showBox;
     if (showBox) {
       const kindMap = { train: "模型训练", convert: "全曲翻唱", install: "环境安装", analyze: "音域检测" };
+      const pct = Math.round(Math.max(0, Math.min(1, Number(job.progress) || 0)) * 100);
       $("job-title").textContent = (kindMap[job.kind] || "任务") + (busy ? "进行中" : job.error ? "失败" : "已完成");
       $("job-msg").textContent = job.message || "";
-      $("job-bar").style.width = `${Math.round(Math.max(0, Math.min(1, Number(job.progress) || 0)) * 100)}%`;
+      $("job-bar").style.width = `${pct}%`;
+      $("job-pct").textContent = formatJobStage(job, pct);
       $("btn-cancel").hidden = !busy;
       $("job-warn").hidden = !job.warning;
       $("job-warn").textContent = job.warning || "";
       $("job-err").hidden = !job.error;
       $("job-err").textContent = job.error || "";
+      jobTimer = {
+        active: busy,
+        elapsed: Number(job.elapsed_sec) || 0,
+        eta: (typeof job.eta_sec === "number" && Number.isFinite(job.eta_sec)) ? job.eta_sec : null,
+        etaScope: String(job.eta_scope || ""),
+        syncedAt: Date.now(),
+      };
+      renderJobTimer();
+    } else {
+      jobTimer.active = false;
     }
     if (lastActive && !busy) {
       if (job.kind === "analyze" && !job.error && job.result) {
@@ -1069,7 +1186,8 @@ async function pollStatus() {
       }
       await refreshLists();
       if (!job.error) {
-        showToast(job.kind === "convert" ? "翻唱完成，可直接试听！" : job.kind === "analyze" ? "歌曲音域检测完成！" : "任务已完成！", "ok");
+        const doneDur = job.elapsed_sec > 0 ? `（耗时 ${fmtClock(job.elapsed_sec)}）` : "";
+        showToast((job.kind === "convert" ? "翻唱完成，可直接试听！" : job.kind === "analyze" ? "歌曲音域检测完成！" : "任务已完成！") + doneDur, "ok");
         if (job.kind === "train") { trainFiles = []; renderTrainChips(); setAppendMode(null); }
       }
     }
@@ -1093,6 +1211,8 @@ $("btn-train").addEventListener("click", async () => {
         name,
         upload_ids: uploadIds,
         epochs: Number($("train-epochs").value) || 0,
+        sample_rate: Number($("train-sr").value) || 0,
+        base_model: $("train-base").value || "auto",
         no_karaoke: $("train-no-karaoke").checked,
         no_dereverb: $("train-no-dereverb").checked,
         append_model_id: appendModelId,
@@ -1168,8 +1288,8 @@ document.querySelectorAll("#conv-presets .preset").forEach((b) => {
 $("conv-model").addEventListener("change", () => { updateRangeHint(); savePrefs(); });
 $("btn-apply-pitch").addEventListener("click", () => {
   if (suggestedPitch === null) return;
-  if (suggestedPitch === 0 || suggestedPitch === 12 || suggestedPitch === -12) {
-    $("conv-pitch").value = String(suggestedPitch);
+  if (suggestedPitch === 0) {
+    $("conv-pitch").value = "0";
     $("conv-pitch-custom-wrap").hidden = true;
   } else {
     $("conv-pitch").value = "custom";
@@ -1202,11 +1322,61 @@ $("conv-pitch").addEventListener("change", () => {
 });
 [["conv-reverb","val-reverb"],["conv-gain","val-gain"],["conv-index","val-index"],["conv-protect","val-protect"]]
   .forEach(([id, out]) => $(id).addEventListener("input", () => { $(out).textContent = $(id).value; syncPresetFromInputs(); savePrefs(); }));
-["train-name","train-epochs","train-no-karaoke","train-no-dereverb","conv-pitch-custom","conv-cross-gender","conv-no-karaoke","conv-no-dereverb","conv-karaoke-model","conv-dereverb-model"]
+function hasAvailableBaseForSr() {
+  const bases = window._pretrainedBases;
+  if (!bases) return true;
+  const srTag = Number($("train-sr").value) === 48000 ? "48k" : "40k";
+  return Object.values(bases).some((m) => Boolean(m && m[srTag]));
+}
+function syncPitchOptions(autoSelectOnCross = false) {
+  const sel = $("conv-pitch"), autoOpt = sel && sel.querySelector('option[value="auto"]');
+  if (!sel || !autoOpt) return;
+  const isCross = $("conv-cross-gender").value !== "off";
+  autoOpt.hidden = !isCross;
+  autoOpt.disabled = !isCross;
+  if (!isCross && sel.value === "auto") sel.value = "0";
+  else if (isCross && autoSelectOnCross && sel.value === "0") sel.value = "auto";
+  $("conv-pitch-custom-wrap").hidden = sel.value !== "custom";
+}
+function syncTrainBaseOptions() {
+  const bases = window._pretrainedBases;
+  if (!bases) return;
+  const srTag = Number($("train-sr").value) === 48000 ? "48k" : "40k";
+  const labels = {
+    klm43_x3: "KLM 4.3 X3（唱歌/人声优先",
+    titan: "TITAN-Medium（通用/多语种",
+    lj1995: "官方原版 v2（40k 兼容兜底",
+  };
+  const sel = $("train-base");
+  for (const opt of sel.options) {
+    if (opt.value === "auto") {
+      opt.textContent = hasAvailableBaseForSr() ? "自动推荐（优先 KLM）" : `自动推荐（${srTag} 暂无可用底模）`;
+      continue;
+    }
+    const baseState = bases[opt.value];
+    const prefix = labels[opt.value];
+    if (!baseState || !prefix) continue;
+    const supported = Object.prototype.hasOwnProperty.call(baseState, srTag);
+    const installed = Boolean(baseState[srTag]);
+    opt.disabled = !installed;
+    opt.textContent = !supported
+      ? `${prefix} · 不支持 ${srTag}）`
+      : installed ? `${prefix}）` : `${prefix} · 未下载）`;
+  }
+  if (sel.selectedOptions[0] && sel.selectedOptions[0].disabled) {
+    sel.value = "auto";
+  }
+}
+["train-name","train-epochs","train-sr","train-base","train-no-karaoke","train-no-dereverb","conv-pitch-custom","conv-cross-gender","conv-smooth-f0","conv-no-karaoke","conv-no-dereverb","conv-karaoke-model","conv-dereverb-model"]
   .forEach((id) => {
     const el = $(id);
     if (!el) return;
-    const onChange = () => { if (id === "conv-no-karaoke") syncPresetFromInputs(); savePrefs(); };
+    const onChange = () => {
+      if (id === "train-sr") syncTrainBaseOptions();
+      if (id === "conv-cross-gender") syncPitchOptions(true);
+      if (id === "conv-no-karaoke") syncPresetFromInputs();
+      savePrefs();
+    };
     el.addEventListener("input", onChange);
     el.addEventListener("change", onChange);
   });
@@ -1237,6 +1407,7 @@ $("btn-convert").addEventListener("click", async () => {
         karaoke_model: $("conv-karaoke-model").value,
         dereverb_model: $("conv-dereverb-model").value,
         cross_gender: $("conv-cross-gender").value,
+        smooth_f0: $("conv-smooth-f0").checked,
       }),
     });
     showToast("已开始全曲翻唱", "ok");
@@ -1262,9 +1433,11 @@ $("btn-refresh-models").addEventListener("click", refreshLists);
 $("btn-refresh-covers").addEventListener("click", refreshLists);
 
 loadPrefs();
+syncPitchOptions();
 refreshLists();
 pollStatus();
 setInterval(pollStatus, 1500);
+setInterval(renderJobTimer, 1000);
 </script>
 </body>
 </html>
@@ -1348,6 +1521,19 @@ class Handler(BaseHTTPRequestHandler):
             self.end_headers()
             self.wfile.write(body)
             return
+        if p in ("/favicon.ico", "/favicon.png"):
+            icon_name, mime = ("icon.ico", "image/x-icon") if p.endswith(".ico") else ("icon.png", "image/png")
+            icon_path = REPO_ROOT / "src-tauri" / "icons" / icon_name
+            if not icon_path.is_file():
+                return self._send_json(HTTPStatus.NOT_FOUND, {"error": "Icon not found"})
+            body = icon_path.read_bytes()
+            self.send_response(HTTPStatus.OK)
+            self.send_header("Content-Type", mime)
+            self.send_header("Cache-Control", "public, max-age=3600")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+            return
         if p == "/api/studio/rvc/status":
             return self._send_json(HTTPStatus.OK, MGR.get_status())
         if p == "/api/studio/rvc/models":
@@ -1413,6 +1599,8 @@ class Handler(BaseHTTPRequestHandler):
                     str(body.get("name") or "").strip() or "未命名音色",
                     inputs,
                     epochs=int(body.get("epochs") or 0),
+                    sample_rate=int(body.get("sample_rate") or 0),
+                    base_model=str(body.get("base_model") or "auto").strip(),
                     no_karaoke=bool(body.get("no_karaoke")),
                     no_dereverb=bool(body.get("no_dereverb")),
                     append_model_id=str(body.get("append_model_id") or "").strip(),
@@ -1454,9 +1642,10 @@ class Handler(BaseHTTPRequestHandler):
                     vocal_gain_db=float(body.get("vocal_gain_db") or 0.0),
                     no_karaoke=bool(body.get("no_karaoke")),
                     no_dereverb=bool(body.get("no_dereverb")),
-                    karaoke_model=str(body.get("karaoke_model") or "aufr33_viperx"),
-                    dereverb_model=str(body.get("dereverb_model") or "anvuew"),
+                    karaoke_model=str(body.get("karaoke_model") or "gabox"),
+                    dereverb_model=str(body.get("dereverb_model") or "less_aggressive"),
                     cross_gender=str(body.get("cross_gender") or "off"),
+                    smooth_f0=bool(body.get("smooth_f0")),
                     cleanup_dir=target_path.parent,
                 )
                 return self._send_json(HTTPStatus.OK, {"ok": True, "cover_id": cover_id})
@@ -1546,7 +1735,7 @@ def _open_window(url: str) -> None:
 
 
 def main() -> int:
-    ap = argparse.ArgumentParser(description="ACE 独立人声训练与翻唱工作台")
+    ap = argparse.ArgumentParser(description="YoYo 独立人声训练与翻唱工作台")
     ap.add_argument("--port", type=int, default=0, help="监听端口（默认 0 自动分配空闲端口）")
     ap.add_argument("--no-browser", action="store_true", help="仅启动服务，不自动打开窗口")
     args = ap.parse_args()
@@ -1554,7 +1743,7 @@ def main() -> int:
     srv = ThreadingHTTPServer(("127.0.0.1", args.port), Handler)
     port = srv.server_address[1]
     url = f"http://127.0.0.1:{port}"
-    print(f"ACE 人声训练与翻唱工作台已启动：{url}", flush=True)
+    print(f"YoYo 人声训练与翻唱工作台已启动：{url}", flush=True)
     print(f"模型目录：{MGR.voice_models_dir}", flush=True)
     print(f"翻唱目录：{MGR.voice_covers_dir}", flush=True)
     print("按 Ctrl+C 或关闭本窗口可退出。", flush=True)

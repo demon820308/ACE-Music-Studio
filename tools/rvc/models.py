@@ -1057,6 +1057,33 @@ RVC_V2_40K_CONFIG = [
     40000,               # sr
 ]
 
+# Standard RVC v2 48k config tuple matching KLM / TITAN / Applio 48k .pth format
+RVC_V2_48K_CONFIG = [
+    1025,       # spec_channels (filter_length // 2 + 1)
+    32,         # segment_size (15360 // 480)
+    192,        # inter_channels
+    192,        # hidden_channels
+    768,        # filter_channels
+    2,          # n_heads
+    6,          # n_layers
+    3,          # kernel_size
+    0,          # p_dropout
+    "1",        # resblock
+    [3, 7, 11], # resblock_kernel_sizes
+    [[1, 3, 5], [1, 3, 5], [1, 3, 5]],  # resblock_dilation_sizes
+    [12, 10, 2, 2],      # upsample_rates (prod = 480 = hop_length for 48k)
+    512,                 # upsample_initial_channel
+    [24, 20, 4, 4],      # upsample_kernel_sizes
+    109,                 # spk_embed_dim
+    256,                 # gin_channels
+    48000,               # sr
+]
+
+RVC_V2_TRAIN_CONFIGS = {
+    40000: {"sr": 40000, "sr_tag": "40k", "hop": 400, "n_mels": 125, "config": RVC_V2_40K_CONFIG},
+    48000: {"sr": 48000, "sr_tag": "48k", "hop": 480, "n_mels": 128, "config": RVC_V2_48K_CONFIG},
+}
+
 
 def build_synthesizer_from_ckpt(
     ckpt: dict, is_half: bool = False, device: str = "cuda"

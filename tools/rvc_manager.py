@@ -29,6 +29,19 @@ SEPARATOR_MODEL_FILES = {
         "less_aggressive": "dereverb_mel_band_roformer_less_aggressive_anvuew_sdr_18.8050.ckpt",
     },
 }
+PRETRAINED_BASE_FILES = {
+    "klm43_x3": {
+        "40k": ("G_KLM43_X3_40k.pth", "D_KLM43_X3_40k.pth"),
+        "48k": ("G_KLM43_X3_48k.pth", "D_KLM43_X3_48k.pth"),
+    },
+    "titan": {
+        "40k": ("G-f040k-TITAN-Medium.pth", "D-f040k-TITAN-Medium.pth"),
+        "48k": ("G-f048k-TITAN-Medium.pth", "D-f048k-TITAN-Medium.pth"),
+    },
+    "lj1995": {
+        "40k": ("f0G40k.pth", "f0D40k.pth"),
+    },
+}
 
 
 def _atomic_write_json(path: Path, data: Any) -> None:
@@ -86,6 +99,9 @@ class RvcManager:
         self._proc: Optional[subprocess.Popen[str]] = None
         self._cancelled = False
         self._engine_sleeping_hint = False
+        self._job_start_ts: float = 0.0
+        self._job_end_ts: float = 0.0
+        self._eta_updated_ts: float = 0.0
         self._job: dict[str, Any] = {
             "active": False,
             "kind": "",
@@ -97,6 +113,9 @@ class RvcManager:
             "result": None,
             "started_at": 0,
             "finished_at": 0,
+            "elapsed_sec": 0.0,
+            "eta_sec": None,
+            "eta_scope": "",
         }
 
     def venv_python(self) -> Path:
@@ -110,18 +129,24 @@ class RvcManager:
     def is_venv_ready(self) -> bool:
         return self.venv_python().is_file()
 
+    def pretrained_bases_status(self) -> dict[str, dict[str, bool]]:
+        pre_dir = self.models_root / "rvc" / "pretrained_v2"
+        return {
+            name: {sr_tag: all((pre_dir / f).is_file() for f in files) for sr_tag, files in sr_map.items()}
+            for name, sr_map in PRETRAINED_BASE_FILES.items()
+        }
+
     def is_weights_ready(self) -> bool:
         rvc = self.models_root / "rvc"
         sep = self.models_root / "separator"
         required = [
             rvc / "rmvpe.pt",
-            rvc / "pretrained_v2" / "f0G40k.pth",
-            rvc / "pretrained_v2" / "f0D40k.pth",
             rvc / "content-vec-best" / "config.json",
             rvc / "content-vec-best" / "pytorch_model.bin",
             sep / "model_bs_roformer_ep_317_sdr_12.9755.ckpt",
         ]
-        return all(p.is_file() for p in required)
+        has_base = any(ok for sr_map in self.pretrained_bases_status().values() for ok in sr_map.values())
+        return has_base and all(p.is_file() for p in required)
 
     def _call_bridge(self, method: str, path: str, timeout: float = 30.0) -> Optional[dict[str, Any]]:
         if not self.update_bridge_url:
@@ -175,8 +200,18 @@ class RvcManager:
             return False, str(err)
 
     def get_status(self) -> dict[str, Any]:
+        now = time.time()
         with self._lock:
             job_copy = dict(self._job)
+            if job_copy["active"] and self._job_start_ts > 0:
+                job_copy["elapsed_sec"] = round(max(0.0, now - self._job_start_ts), 1)
+                raw_eta = job_copy.get("eta_sec")
+                if raw_eta is not None and self._eta_updated_ts > 0:
+                    decayed = float(raw_eta) - max(0.0, now - self._eta_updated_ts)
+                    job_copy["eta_sec"] = round(max(1.0, decayed), 1)
+            elif self._job_start_ts > 0 and self._job_end_ts >= self._job_start_ts:
+                job_copy["elapsed_sec"] = round(self._job_end_ts - self._job_start_ts, 1)
+                job_copy["eta_sec"] = 0.0 if job_copy.get("stage") == "done" else None
         sep = self.models_root / "separator"
         separator_models = {
             group: {key: (sep / fname).is_file() for key, fname in items.items()}
@@ -188,6 +223,7 @@ class RvcManager:
             "ready": self.is_venv_ready() and self.is_weights_ready(),
             "engine_state": self.engine_state(),
             "separator_models": separator_models,
+            "pretrained_bases": self.pretrained_bases_status(),
             "job": job_copy,
         }
 
@@ -215,6 +251,7 @@ class RvcManager:
                 "name": str(meta.get("name") or d.name),
                 "sr": int(meta.get("sr") or 40000),
                 "version": str(meta.get("version") or "v2"),
+                "base_model": str(meta.get("base_model") or ""),
                 "epochs": int(meta.get("epochs") or 0),
                 "clean_vocal_seconds": float(meta.get("clean_vocal_seconds") or 0.0),
                 "median_f0_hz": float(meta.get("median_f0_hz") or 0.0),
@@ -545,11 +582,26 @@ class RvcManager:
                     etype = ev.get("event")
                     with self._lock:
                         if etype == "progress":
-                            self._job["stage"] = str(ev.get("stage") or self._job["stage"])
+                            prev_stage = self._job["stage"]
+                            new_stage = str(ev.get("stage") or prev_stage)
+                            self._job["stage"] = new_stage
                             if "progress" in ev:
                                 self._job["progress"] = float(ev["progress"])
                             if ev.get("message"):
                                 self._job["message"] = str(ev["message"])
+                            if "eta_sec" in ev and ev["eta_sec"] is not None:
+                                self._job["eta_sec"] = round(max(0.0, float(ev["eta_sec"])), 1)
+                                self._job["eta_scope"] = str(ev.get("eta_scope") or "total")
+                                self._eta_updated_ts = time.time()
+                            elif new_stage != prev_stage:
+                                self._job["eta_sec"] = None
+                                self._job["eta_scope"] = ""
+                                self._eta_updated_ts = 0.0
+                            elif self._job["kind"] == "install" and 0.08 <= self._job["progress"] < 0.99 and self._job_start_ts > 0:
+                                elapsed = max(0.1, time.time() - self._job_start_ts)
+                                self._job["eta_sec"] = round(elapsed * (1.0 - self._job["progress"]) / self._job["progress"], 1)
+                                self._job["eta_scope"] = "total"
+                                self._eta_updated_ts = time.time()
                         elif etype == "warning":
                             self._job["warning"] = str(ev.get("message") or "")
                         elif etype == "error":
@@ -563,45 +615,57 @@ class RvcManager:
                 self._proc = None
 
             if cancelled:
+                now = time.time()
                 with self._lock:
+                    self._job_end_ts = now
                     self._job.update({
                         "active": False,
                         "stage": "cancelled",
                         "message": "任务已取消",
-                        "finished_at": int(time.time()),
+                        "finished_at": int(now),
+                        "eta_sec": None,
                     })
                 return
 
             if rc != 0:
+                now = time.time()
                 with self._lock:
+                    self._job_end_ts = now
                     self._job.update({
                         "active": False,
                         "stage": "error",
                         "error": last_error or f"RVC 任务执行失败（退出码 {rc}）",
                         "message": last_error or f"执行失败（退出码 {rc}）",
-                        "finished_at": int(time.time()),
+                        "finished_at": int(now),
+                        "eta_sec": None,
                     })
                 return
 
             result = on_done(done_payload or {}) if on_done else done_payload
+            now = time.time()
             with self._lock:
+                self._job_end_ts = now
                 self._job.update({
                     "active": False,
                     "stage": "done",
                     "progress": 1.0,
                     "message": "完成",
                     "result": result,
-                    "finished_at": int(time.time()),
+                    "finished_at": int(now),
+                    "eta_sec": 0.0,
                 })
         except Exception as exc:
+            now = time.time()
             with self._lock:
                 self._proc = None
+                self._job_end_ts = now
                 self._job.update({
                     "active": False,
                     "stage": "error",
                     "error": str(exc),
                     "message": str(exc),
-                    "finished_at": int(time.time()),
+                    "finished_at": int(now),
+                    "eta_sec": None,
                 })
         finally:
             for p in cleanup_paths:
@@ -614,10 +678,14 @@ class RvcManager:
                     pass
 
     def _begin_job(self, kind: str, message: str) -> None:
+        now = time.time()
         with self._lock:
             if self._job["active"]:
                 raise RuntimeError("当前已有正在进行的音色训练或翻唱任务，请等待完成或先取消。")
             self._cancelled = False
+            self._job_start_ts = now
+            self._job_end_ts = 0.0
+            self._eta_updated_ts = 0.0
             self._job = {
                 "active": True,
                 "kind": kind,
@@ -627,8 +695,11 @@ class RvcManager:
                 "warning": "",
                 "error": "",
                 "result": None,
-                "started_at": int(time.time()),
+                "started_at": int(now),
                 "finished_at": 0,
+                "elapsed_sec": 0.0,
+                "eta_sec": None,
+                "eta_scope": "",
             }
 
     def start_install(self) -> None:
@@ -650,6 +721,8 @@ class RvcManager:
         *,
         epochs: int = 0,
         batch_size: int = 8,
+        sample_rate: int = 0,
+        base_model: str = "auto",
         no_karaoke: bool = False,
         no_dereverb: bool = False,
         append_model_id: str = "",
@@ -699,7 +772,11 @@ class RvcManager:
             str(max(0, min(500, int(epochs)))),
             "--batch-size",
             str(max(2, min(16, int(batch_size)))),
+            "--base",
+            (base_model or "auto").strip().lower() if (base_model or "auto").strip().lower() in ("auto", *PRETRAINED_BASE_FILES.keys()) else "auto",
         ]
+        if int(sample_rate or 0) in (40000, 48000):
+            cmd.extend(["--sample-rate", str(int(sample_rate))])
         if append_id:
             cmd.append("--append")
         if no_karaoke:
@@ -735,9 +812,10 @@ class RvcManager:
         vocal_gain_db: float = 0.0,
         no_karaoke: bool = False,
         no_dereverb: bool = False,
-        karaoke_model: str = "aufr33_viperx",
-        dereverb_model: str = "anvuew",
+        karaoke_model: str = "gabox",
+        dereverb_model: str = "less_aggressive",
         cross_gender: str = "off",
+        smooth_f0: bool = False,
         cleanup_dir: Optional[Path] = None,
     ) -> str:
         if not self.is_venv_ready() or not self.is_weights_ready():
@@ -800,12 +878,14 @@ class RvcManager:
             cmd.append("--no-karaoke")
         if no_dereverb:
             cmd.append("--no-dereverb")
-        if karaoke_model in ("aufr33_viperx", "gabox") and karaoke_model != "aufr33_viperx":
+        if karaoke_model in ("aufr33_viperx", "gabox"):
             cmd.extend(["--karaoke-model", karaoke_model])
-        if dereverb_model in ("anvuew", "less_aggressive") and dereverb_model != "anvuew":
+        if dereverb_model in ("anvuew", "less_aggressive"):
             cmd.extend(["--dereverb-model", dereverb_model])
         if cross_gender in ("f2m", "m2f"):
             cmd.extend(["--cross-gender", cross_gender])
+        if smooth_f0:
+            cmd.append("--smooth-f0")
 
         def _on_done(payload: dict[str, Any]) -> dict[str, Any]:
             meta = {
