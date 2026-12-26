@@ -3,6 +3,7 @@ use std::fs::{self, OpenOptions};
 use std::net::{SocketAddr, TcpStream};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
+use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
 use crate::config::StudioConfig;
@@ -39,6 +40,7 @@ pub struct LaunchStatus {
     pub title: String,
     pub detail: String,
     pub ui_url: Option<String>,
+    pub eta_deadline_ms: Option<u64>,
 }
 
 impl Default for LaunchStatus {
@@ -49,6 +51,7 @@ impl Default for LaunchStatus {
             title: String::new(),
             detail: String::new(),
             ui_url: None,
+            eta_deadline_ms: None,
         }
     }
 }
@@ -174,7 +177,16 @@ impl ServiceSupervisor {
                 "正在启动推理引擎并加载模型",
                 "首次将模型权重加载到显存/内存可能需要 10~30 秒，请耐心等待...",
             );
-            start_engine_daemon(&engine_path, &data_dir, &models_dir, &out_dir, &logs_dir, cfg, "启动")?;
+            start_engine_daemon(
+                &engine_path,
+                &data_dir,
+                &models_dir,
+                &out_dir,
+                &logs_dir,
+                cfg,
+                "启动",
+                &mut |pct, title, detail, _| on_progress(pct, title, detail),
+            )?;
         }
         on_progress(65, "推理引擎已就绪", "正在准备本地扩展与 WebUI 服务...");
 
@@ -185,31 +197,18 @@ impl ServiceSupervisor {
             register_sheetsage2_if_needed(&engine_path, &data_dir, &sheetsage_dir, &out_dir, cfg);
         }
 
-        // 3. Start ui/server.py under cross-platform process tree supervision.
-        if !tcp_port_open(cfg.ui_port) {
-            on_progress(
-                85,
-                "正在启动本地 WebUI 服务",
-                &format!("正在监听端口 {} 并等待工作台页面就绪...", cfg.ui_port),
-            );
-            let mut ui_cmd = Command::new(&python_path);
-            ui_cmd.arg(&ui_server_path);
-            apply_portable_env(&mut ui_cmd, &data_dir, &out_dir, cfg);
-            if let Some(bridge_url) = &self.update_bridge_url {
-                ui_cmd.env("ACEMUSIC_UPDATE_BRIDGE_URL", bridge_url);
-            }
-            attach_log(&mut ui_cmd, &logs_dir.join("desktop-ui.log"));
-            let managed = ManagedProcess::spawn(ui_cmd)?;
-            self.ui_process = Some(managed);
-
-            if !wait_for_port(cfg.ui_port, Duration::from_secs(15)) {
-                self.stop_ui_only();
-                return Err(format!(
-                    "本地 WebUI 服务在端口 {} 未能按时就绪",
-                    cfg.ui_port
-                ));
-            }
-        }
+        // 3. Start (or refresh a detached) ui/server.py so it always has the current bridge URL.
+        self.ensure_ui_server(
+            cfg,
+            &python_path,
+            &ui_server_path,
+            &data_dir,
+            &out_dir,
+            &logs_dir,
+            85,
+            "正在监听端口",
+            &mut on_progress,
+        )?;
 
         on_progress(100, "全部服务已就绪", "正在进入 Ace-Music-Studio 工作台...");
         let url = cfg.ui_url();
@@ -273,30 +272,17 @@ impl ServiceSupervisor {
             self.engine_sleeping = false;
         }
 
-        if !tcp_port_open(cfg.ui_port) {
-            on_progress(
-                28,
-                "正在启动本地 WebUI 服务",
-                &format!("正在监听端口 {} ...", cfg.ui_port),
-            );
-            let mut ui_cmd = Command::new(&python_path);
-            ui_cmd.arg(&ui_server_path);
-            apply_portable_env(&mut ui_cmd, &data_dir, &out_dir, cfg);
-            if let Some(bridge_url) = &self.update_bridge_url {
-                ui_cmd.env("ACEMUSIC_UPDATE_BRIDGE_URL", bridge_url);
-            }
-            attach_log(&mut ui_cmd, &logs_dir.join("desktop-ui.log"));
-            let managed = ManagedProcess::spawn(ui_cmd)?;
-            self.ui_process = Some(managed);
-
-            if !wait_for_port(cfg.ui_port, Duration::from_secs(15)) {
-                self.stop_ui_only();
-                return Err(format!(
-                    "本地 WebUI 服务在端口 {} 未能按时就绪",
-                    cfg.ui_port
-                ));
-            }
-        }
+        self.ensure_ui_server(
+            cfg,
+            &python_path,
+            &ui_server_path,
+            &data_dir,
+            &out_dir,
+            &logs_dir,
+            28,
+            "正在监听端口",
+            &mut on_progress,
+        )?;
 
         let url = cfg.ui_url();
         self.running_ui_url = Some(url.clone());
@@ -313,10 +299,72 @@ impl ServiceSupervisor {
         }
     }
 
-    fn stop_cold_engine_only(&mut self) {
+    pub(crate) fn has_cold_engine(&self) -> bool {
+        self.cold_engine_process.is_some()
+    }
+
+    pub(crate) fn stop_cold_engine_only(&mut self) {
         if let Some(mut proc) = self.cold_engine_process.take() {
             proc.terminate();
         }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn ensure_ui_server(
+        &mut self,
+        cfg: &StudioConfig,
+        python_path: &Path,
+        ui_server_path: &Path,
+        data_dir: &Path,
+        out_dir: &Path,
+        logs_dir: &Path,
+        progress: u8,
+        detail_prefix: &str,
+        on_progress: &mut impl FnMut(u8, &str, &str),
+    ) -> Result<(), String> {
+        if self.ui_process.is_none() && tcp_port_open(cfg.ui_port) {
+            // A detached ui/server.py from a prior launch holds a dead bridge URL; recycle only UI.
+            on_progress(progress, "正在刷新本地 WebUI 服务", "正在重连桌面端控制桥...");
+            if let Ok(client) = reqwest::blocking::Client::builder()
+                .timeout(Duration::from_secs(2))
+                .no_proxy()
+                .build()
+            {
+                let _ = client
+                    .post(format!("{}/api/studio/shutdown", cfg.ui_url()))
+                    .send();
+            }
+            let start = Instant::now();
+            while tcp_port_open(cfg.ui_port) && start.elapsed() < Duration::from_secs(5) {
+                std::thread::sleep(Duration::from_millis(100));
+            }
+        }
+
+        if !tcp_port_open(cfg.ui_port) {
+            on_progress(
+                progress,
+                "正在启动本地 WebUI 服务",
+                &format!("{detail_prefix} {} 并等待工作台页面就绪...", cfg.ui_port),
+            );
+            let mut ui_cmd = Command::new(python_path);
+            ui_cmd.arg(ui_server_path);
+            apply_portable_env(&mut ui_cmd, data_dir, out_dir, cfg);
+            if let Some(bridge_url) = &self.update_bridge_url {
+                ui_cmd.env("ACEMUSIC_UPDATE_BRIDGE_URL", bridge_url);
+            }
+            attach_log(&mut ui_cmd, &logs_dir.join("desktop-ui.log"));
+            let managed = ManagedProcess::spawn(ui_cmd)?;
+            self.ui_process = Some(managed);
+
+            if !wait_for_port(cfg.ui_port, Duration::from_secs(15)) {
+                self.stop_ui_only();
+                return Err(format!(
+                    "本地 WebUI 服务在端口 {} 未能按时就绪",
+                    cfg.ui_port
+                ));
+            }
+        }
+        Ok(())
     }
 
     /// Stops GPU inference workers and brings up a zero-VRAM cold acemusic shell so the library stays online.
@@ -380,49 +428,6 @@ impl ServiceSupervisor {
         }
 
         self.engine_sleeping = true;
-        Ok(())
-    }
-
-    /// Wakes the ACE-Music inference engine after VRAM sleep (in-place /api/model/wake with cold restart fallback).
-    pub fn wake_engine(&mut self, cfg: &StudioConfig) -> Result<(), String> {
-        let Some(data_dir) = cfg.data_dir.clone() else {
-            return Err("未配置数据目录".into());
-        };
-        let os = platform::current_os();
-        let engine_path = platform::paths::engine_path_in(&data_dir, os);
-        if !engine_path.is_file() {
-            return Err("推理引擎可执行文件缺失".into());
-        }
-        let models_dir = cfg.resolved_models_dir().unwrap_or_else(|| data_dir.join("models"));
-        let out_dir = cfg.resolved_out_dir().unwrap_or_else(|| data_dir.join("output"));
-        let logs_dir = out_dir.join("logs");
-        let _ = fs::create_dir_all(&logs_dir);
-
-        let mut woke_in_place = false;
-        if self.cold_engine_process.is_some() && tcp_port_open(cfg.backend_port) {
-            if let Ok(()) = wake_cold_engine_in_place(cfg, &logs_dir.join("desktop-engine.log")) {
-                woke_in_place = true;
-            } else {
-                // Fall back cleanly to stopping the cold shell and launching via `service start`.
-                self.stop_cold_engine_only();
-                let start = Instant::now();
-                while tcp_port_open(cfg.backend_port) && start.elapsed() < Duration::from_secs(10) {
-                    std::thread::sleep(Duration::from_millis(150));
-                }
-            }
-        } else if self.cold_engine_process.is_some() {
-            self.stop_cold_engine_only();
-        }
-
-        if !woke_in_place && !tcp_port_open(cfg.backend_port) {
-            start_engine_daemon(&engine_path, &data_dir, &models_dir, &out_dir, &logs_dir, cfg, "唤醒")?;
-        }
-
-        let sheetsage_dir = models_dir.join("sheetsage2");
-        if sheetsage_dir.join("ready").is_file() {
-            register_sheetsage2_if_needed(&engine_path, &data_dir, &sheetsage_dir, &out_dir, cfg);
-        }
-        self.engine_sleeping = false;
         Ok(())
     }
 
@@ -494,6 +499,199 @@ impl ServiceSupervisor {
     }
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct EngineStage {
+    pub percent: u8,
+    pub title: &'static str,
+    pub detail: &'static str,
+    pub eta_secs: Option<u64>,
+    pub is_first_compile: bool,
+}
+
+struct LogTailer {
+    path: PathBuf,
+    offset: u64,
+}
+
+impl LogTailer {
+    fn from_end(path: &Path) -> Self {
+        let offset = fs::metadata(path).map(|m| m.len()).unwrap_or(0);
+        Self {
+            path: path.to_path_buf(),
+            offset,
+        }
+    }
+
+    fn read_new(&mut self) -> String {
+        use std::io::{Read, Seek, SeekFrom};
+        let Ok(mut file) = fs::File::open(&self.path) else {
+            return String::new();
+        };
+        let Ok(meta) = file.metadata() else {
+            return String::new();
+        };
+        let len = meta.len();
+        if len < self.offset {
+            self.offset = 0;
+        }
+        if len == self.offset {
+            return String::new();
+        }
+        if file.seek(SeekFrom::Start(self.offset)).is_err() {
+            return String::new();
+        }
+        let mut buf = Vec::new();
+        if file.read_to_end(&mut buf).is_err() {
+            return String::new();
+        }
+        self.offset = len;
+        String::from_utf8_lossy(&buf).into_owned()
+    }
+}
+
+pub(crate) fn normal_eta_secs(last_startup_secs: Option<u64>) -> u64 {
+    match last_startup_secs {
+        Some(secs) if (15..=300).contains(&secs) => secs,
+        _ => 90,
+    }
+}
+
+pub(crate) fn parse_engine_log_stage(chunk: &str, last_startup_secs: Option<u64>) -> Option<EngineStage> {
+    if chunk.contains("models ready") || chunk.contains("Service ready at") {
+        return Some(EngineStage {
+            percent: 90,
+            title: "推理引擎已就绪",
+            detail: "正在完成最后检查...",
+            eta_secs: None,
+            is_first_compile: false,
+        });
+    }
+    if chunk.contains("lm worker ready") || chunk.contains("audio worker ready") {
+        return Some(EngineStage {
+            percent: 78,
+            title: "模型权重已加载，正在预热",
+            detail: "正在预热推理管线，即将完成...",
+            eta_secs: Some(15),
+            is_first_compile: false,
+        });
+    }
+    if chunk.contains("compiles the language model") {
+        return Some(EngineStage {
+            percent: 62,
+            title: "正在为当前显卡首次编译模型",
+            detail: "仅更新或首次启动触发，完成后将自动缓存（请勿关闭）",
+            eta_secs: Some(900),
+            is_first_compile: true,
+        });
+    }
+    if chunk.contains("starting the lm worker")
+        || chunk.contains("starting the audio worker")
+        || chunk.contains("Starting ACE Music in the background")
+    {
+        return Some(EngineStage {
+            percent: 48,
+            title: "正在加载推理模型到显存",
+            detail: "可先进入工作台浏览曲库与编辑提示词...",
+            eta_secs: Some(normal_eta_secs(last_startup_secs)),
+            is_first_compile: false,
+        });
+    }
+    if chunk.contains("Python environment verified") || chunk.contains("Environment ready") {
+        return Some(EngineStage {
+            percent: 42,
+            title: "推理环境已就绪",
+            detail: "正在启动推理进程并加载模型...",
+            eta_secs: Some(normal_eta_secs(last_startup_secs)),
+            is_first_compile: false,
+        });
+    }
+    if chunk.contains("Building acemusic") || chunk.contains("Installed ") {
+        return Some(EngineStage {
+            percent: 32,
+            title: "正在安装推理依赖",
+            detail: "正在安装与校验推理所需依赖包...",
+            eta_secs: Some(45),
+            is_first_compile: false,
+        });
+    }
+    if chunk.contains("Preparing the flash environment") || chunk.contains("Creating virtual environment") {
+        return Some(EngineStage {
+            percent: 22,
+            title: "正在重建推理环境",
+            detail: "引擎更新后首次启动，正在创建 Python 虚拟环境...",
+            eta_secs: Some(45),
+            is_first_compile: false,
+        });
+    }
+    None
+}
+
+/// Wakes the inference engine without holding the supervisor mutex during blocking waits.
+pub(crate) fn wake_engine_unlocked(
+    supervisor: &Mutex<ServiceSupervisor>,
+    cfg: &StudioConfig,
+    mut on_progress: impl FnMut(u8, &str, &str, Option<u64>),
+) -> Result<bool, String> {
+    let Some(data_dir) = cfg.data_dir.clone() else {
+        return Err("未配置数据目录".into());
+    };
+    let os = platform::current_os();
+    let engine_path = platform::paths::engine_path_in(&data_dir, os);
+    if !engine_path.is_file() {
+        return Err("推理引擎可执行文件缺失".into());
+    }
+    let models_dir = cfg.resolved_models_dir().unwrap_or_else(|| data_dir.join("models"));
+    let out_dir = cfg.resolved_out_dir().unwrap_or_else(|| data_dir.join("output"));
+    let logs_dir = out_dir.join("logs");
+    let _ = fs::create_dir_all(&logs_dir);
+    let engine_log_path = logs_dir.join("desktop-engine.log");
+
+    let has_cold = supervisor.lock().unwrap().has_cold_engine();
+    let mut woke_in_place = false;
+    let mut is_first_compile = false;
+
+    if has_cold && tcp_port_open(cfg.backend_port) {
+        match wake_cold_engine_in_place(cfg, &engine_log_path, &mut on_progress) {
+            Ok(compiled) => {
+                woke_in_place = true;
+                is_first_compile = compiled;
+            }
+            Err(_) => {
+                supervisor.lock().unwrap().stop_cold_engine_only();
+                let start = Instant::now();
+                while tcp_port_open(cfg.backend_port) && start.elapsed() < Duration::from_secs(10) {
+                    std::thread::sleep(Duration::from_millis(150));
+                }
+            }
+        }
+    } else if has_cold {
+        supervisor.lock().unwrap().stop_cold_engine_only();
+    }
+
+    if !woke_in_place && !tcp_port_open(cfg.backend_port) {
+        is_first_compile = start_engine_daemon(
+            &engine_path,
+            &data_dir,
+            &models_dir,
+            &out_dir,
+            &logs_dir,
+            cfg,
+            "唤醒",
+            &mut on_progress,
+        )?;
+    }
+
+    let sheetsage_dir = models_dir.join("sheetsage2");
+    if sheetsage_dir.join("ready").is_file() {
+        on_progress(92, "正在挂载 SheetSage2 扩展", "即将完成...", None);
+        register_sheetsage2_if_needed(&engine_path, &data_dir, &sheetsage_dir, &out_dir, cfg);
+    }
+
+    supervisor.lock().unwrap().set_engine_sleeping(false);
+    Ok(is_first_compile)
+}
+
+#[allow(clippy::too_many_arguments)]
 fn start_engine_daemon(
     engine_path: &Path,
     data_dir: &Path,
@@ -502,7 +700,8 @@ fn start_engine_daemon(
     logs_dir: &Path,
     cfg: &StudioConfig,
     action: &str,
-) -> Result<(), String> {
+    on_progress: &mut impl FnMut(u8, &str, &str, Option<u64>),
+) -> Result<bool, String> {
     let mut engine_cmd = Command::new(engine_path);
     engine_cmd
         .arg("service")
@@ -517,32 +716,69 @@ fn start_engine_daemon(
     let engine_log_path = logs_dir.join("desktop-engine.log");
     attach_log(&mut engine_cmd, &engine_log_path);
     let log_offset = fs::metadata(&engine_log_path).map(|m| m.len()).unwrap_or(0);
+    let mut tailer = LogTailer::from_end(&engine_log_path);
     #[cfg(windows)]
     {
         use std::os::windows::process::CommandExt;
         engine_cmd.creation_flags(0x0800_0000);
     }
-    let status = engine_cmd
-        .status()
+    let mut child = engine_cmd
+        .spawn()
         .map_err(|e| format!("{action}推理引擎失败：{e}"))?;
+
+    let mut max_percent: u8 = 0;
+    let mut is_first_compile = false;
+    let status = loop {
+        let chunk = tailer.read_new();
+        if !chunk.is_empty() {
+            if let Some(stage) = parse_engine_log_stage(&chunk, cfg.last_startup_secs) {
+                if stage.is_first_compile {
+                    is_first_compile = true;
+                }
+                if stage.percent > max_percent || stage.is_first_compile {
+                    max_percent = max_percent.max(stage.percent);
+                    on_progress(max_percent, stage.title, stage.detail, stage.eta_secs);
+                }
+            }
+        }
+        match child.try_wait() {
+            Ok(Some(st)) => break st,
+            Ok(None) => std::thread::sleep(Duration::from_millis(400)),
+            Err(e) => return Err(format!("{action}推理引擎状态异常：{e}")),
+        }
+    };
+
     if !status.success() {
         return Err(match last_log_error(&engine_log_path, log_offset) {
             Some(detail) => format!("{action}推理引擎失败（{status}）：{detail}"),
             None => format!("{action}推理引擎返回非零退出码：{status}"),
         });
     }
-    Ok(())
+    Ok(is_first_compile)
 }
 
-pub(crate) fn wake_cold_engine_in_place(cfg: &StudioConfig, engine_log_path: &Path) -> Result<(), String> {
+// Cold HDD loads take 5+ min and first-time GPU compilation can take 10–20 min.
+pub(crate) const MODEL_WAKE_TIMEOUT: Duration = Duration::from_secs(1200);
+
+pub(crate) fn wake_cold_engine_in_place(
+    cfg: &StudioConfig,
+    engine_log_path: &Path,
+    on_progress: &mut impl FnMut(u8, &str, &str, Option<u64>),
+) -> Result<bool, String> {
     let log_offset = fs::metadata(engine_log_path).map(|m| m.len()).unwrap_or(0);
-    let client = reqwest::blocking::Client::builder()
-        .timeout(Duration::from_secs(5))
+    let mut tailer = LogTailer::from_end(engine_log_path);
+    let wake_client = reqwest::blocking::Client::builder()
+        .timeout(Duration::from_secs(90))
         .no_proxy()
         .build()
         .map_err(|e| format!("构造本地唤醒请求失败：{e}"))?;
+    let poll_client = reqwest::blocking::Client::builder()
+        .timeout(Duration::from_secs(5))
+        .no_proxy()
+        .build()
+        .map_err(|e| format!("构造本地状态查询失败：{e}"))?;
     let base = cfg.backend_url();
-    let wake_resp = client
+    let wake_resp = wake_client
         .post(format!("{base}/api/model/wake"))
         .json(&serde_json::json!({}))
         .send()
@@ -551,20 +787,34 @@ pub(crate) fn wake_cold_engine_in_place(cfg: &StudioConfig, engine_log_path: &Pa
         return Err(format!("唤醒接口返回状态 {}", wake_resp.status()));
     }
 
-    let deadline = Instant::now() + Duration::from_secs(180);
+    let mut max_percent: u8 = 0;
+    let mut is_first_compile = false;
+    let deadline = Instant::now() + MODEL_WAKE_TIMEOUT;
     while Instant::now() < deadline {
         std::thread::sleep(Duration::from_millis(400));
+        let chunk = tailer.read_new();
+        if !chunk.is_empty() {
+            if let Some(stage) = parse_engine_log_stage(&chunk, cfg.last_startup_secs) {
+                if stage.is_first_compile {
+                    is_first_compile = true;
+                }
+                if stage.percent > max_percent || stage.is_first_compile {
+                    max_percent = max_percent.max(stage.percent);
+                    on_progress(max_percent, stage.title, stage.detail, stage.eta_secs);
+                }
+            }
+        }
         if !tcp_port_open(cfg.backend_port) {
             return Err("冷待机服务在唤醒过程中退出".into());
         }
-        let Ok(resp) = client.get(format!("{base}/api/info")).send() else {
+        let Ok(resp) = poll_client.get(format!("{base}/api/info")).send() else {
             continue;
         };
         let Ok(info) = resp.json::<serde_json::Value>() else {
             continue;
         };
         match info.get("readiness").and_then(|v| v.as_str()) {
-            Some("ready") => return Ok(()),
+            Some("ready") => return Ok(is_first_compile),
             Some("failed") => {
                 return Err(match last_log_error(engine_log_path, log_offset) {
                     Some(detail) => format!("模型唤醒失败：{detail}"),
@@ -711,9 +961,46 @@ fn wait_for_port(port: u16, timeout: Duration) -> bool {
 
 #[cfg(test)]
 mod tests {
-    use super::last_log_error;
+    use super::{last_log_error, normal_eta_secs, parse_engine_log_stage};
     use std::fs;
     use std::time::{SystemTime, UNIX_EPOCH};
+
+    #[test]
+    fn normal_eta_secs_uses_history_and_fallback() {
+        assert_eq!(normal_eta_secs(None), 90);
+        assert_eq!(normal_eta_secs(Some(5)), 90);
+        assert_eq!(normal_eta_secs(Some(45)), 45);
+        assert_eq!(normal_eta_secs(Some(70)), 70);
+        assert_eq!(normal_eta_secs(Some(400)), 90);
+    }
+
+    #[test]
+    fn parse_engine_log_stage_maps_expected_stages() {
+        let s1 = parse_engine_log_stage("Preparing the flash environment...\nCreating virtual environment", None).unwrap();
+        assert_eq!(s1.percent, 22);
+        assert_eq!(s1.eta_secs, Some(45));
+
+        let s2 = parse_engine_log_stage("Installed 98 packages in 29.06s", None).unwrap();
+        assert_eq!(s2.percent, 32);
+
+        let s3 = parse_engine_log_stage("starting the lm worker (loading its models)", Some(72)).unwrap();
+        assert_eq!(s3.percent, 48);
+        assert_eq!(s3.eta_secs, Some(72));
+        assert!(!s3.is_first_compile);
+
+        let s4 = parse_engine_log_stage("The first start compiles the language model for this GPU", Some(72)).unwrap();
+        assert_eq!(s4.percent, 62);
+        assert!(s4.is_first_compile);
+        assert_eq!(s4.eta_secs, Some(900));
+
+        let s5 = parse_engine_log_stage("lm worker ready: {'backend': 'vllm'}", None).unwrap();
+        assert_eq!(s5.percent, 78);
+        assert_eq!(s5.eta_secs, Some(15));
+
+        let s6 = parse_engine_log_stage("models ready: vllm language model on pytorch audio", None).unwrap();
+        assert_eq!(s6.percent, 90);
+        assert_eq!(s6.eta_secs, None);
+    }
 
     #[test]
     fn last_log_error_reads_only_new_output() {

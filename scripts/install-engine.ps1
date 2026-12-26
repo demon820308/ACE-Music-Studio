@@ -20,7 +20,7 @@ if ($env:PROCESSOR_ARCHITECTURE -ne "AMD64") {
 }
 
 $repo = "ACE-Music/ACE-Music-V1-Flash"
-$engineVersion = "v0.3.3"
+$engineVersion = "v0.4.1"
 $asset = "acemusic-windows-amd64.zip"
 $officialBase = "https://github.com/$repo/releases/download/$engineVersion"
 

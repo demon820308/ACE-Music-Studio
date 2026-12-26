@@ -43,6 +43,19 @@ pub struct StudioModelSpec {
 
 pub const STUDIO_MODELS: &[StudioModelSpec] = &[
     StudioModelSpec {
+        id: "bs-roformer",
+        kind: "sep",
+        family: "bs_roformer",
+        license: "Apache-2.0 as listed by the GGUF repository; the checkpoint's source is undocumented",
+        file: StudioModelFile {
+            url: "https://huggingface.co/audio-cpp/audio.cpp-gguf/resolve/6cfb9fb92f11caa4c99665eff95f9ed44daad818/BS-RoFormer-ep368-GGUF/bs-roformer-ep368-q8_0.gguf",
+            sha256: "c3d3fc0ebf20a21f6dec38df66f919c892efed680dd006de367ec462611200bc",
+            size: 172_533_760,
+        },
+        aligner: None,
+        slow_on_cpu: true,
+    },
+    StudioModelSpec {
         id: "htdemucs",
         kind: "sep",
         family: "htdemucs",
@@ -67,19 +80,6 @@ pub const STUDIO_MODELS: &[StudioModelSpec] = &[
         },
         aligner: None,
         slow_on_cpu: false,
-    },
-    StudioModelSpec {
-        id: "bs-roformer",
-        kind: "sep",
-        family: "bs_roformer",
-        license: "Apache-2.0 as listed by the GGUF repository; the checkpoint's source is undocumented",
-        file: StudioModelFile {
-            url: "https://huggingface.co/audio-cpp/audio.cpp-gguf/resolve/6cfb9fb92f11caa4c99665eff95f9ed44daad818/BS-RoFormer-ep368-GGUF/bs-roformer-ep368-q8_0.gguf",
-            sha256: "c3d3fc0ebf20a21f6dec38df66f919c892efed680dd006de367ec462611200bc",
-            size: 172_533_760,
-        },
-        aligner: None,
-        slow_on_cpu: true,
     },
     StudioModelSpec {
         id: "bs-roformer-sw",
@@ -263,18 +263,18 @@ pub const STUDIO_MODELS: &[StudioModelSpec] = &[
 pub fn resolve_audiocpp_asset(os: TargetOs, arch: TargetArch) -> Result<AudioCppAsset, String> {
     match (os, arch) {
         (TargetOs::Windows, TargetArch::X86_64) => Ok(AudioCppAsset {
-            archive_name: "audio-cpu-windows-x64-502ed13375357f37937a8c2f37f5d0b08bf8bf3c46d4cd3a3b1b312aa42308f0.gz",
-            gz_sha256: "4f6f6ae0701c3a884a0fc62dc40c2860292d69c295e2e206117d6384e7484993",
+            archive_name: "audio-cpu-windows-x64-e26941bde42c3509bab8493a0a5db1a8609106ec328655b92abad1a3fbbaf0b4.gz",
+            gz_sha256: "8b27f4a9a894d23065928e8f5267b8f55c0bb89781a1f18fcb97fa903e1ac80a",
             exe_name: "audiocpp_server.exe",
         }),
         (TargetOs::Macos, TargetArch::Aarch64) => Ok(AudioCppAsset {
-            archive_name: "audio-metal-arm64-a6b19fbcc837975ef59c80e838a2c8ae9adf3f440171e68747e7defef4df4922.gz",
-            gz_sha256: "f5c7d8379b13f149ef6629d999d8d2e7123175a9006860dfa1a5cc3ce4db94b5",
+            archive_name: "audio-metal-arm64-e879cd511f6be7ff703903ce0aac9c862996f6560c7e4bc7b1bc20388ea24e02.gz",
+            gz_sha256: "7d2416292885eff05c0596be3cadc2dc42e5e66d899930ff484c0d72aacb6672",
             exe_name: "audiocpp_server",
         }),
         (TargetOs::Linux, TargetArch::X86_64) => Ok(AudioCppAsset {
-            archive_name: "audio-cpu-linux-x64-65d810926ddf041c1a254bc544c5c3c6f49ce44052aca30f6017096e153af6c1.gz",
-            gz_sha256: "10795e7298f2aa17120b22ae654dd71afd380577c0d42ac04b900c68886c92eb",
+            archive_name: "audio-cpu-linux-x64-7e7c8158bb5e3a9d27f680afb3d91c1763e9e567313559a90ee8417d178f55db.gz",
+            gz_sha256: "3155fac9bfe4c2fa19ad709b010f9fd75a111f0289e80c7f89ee16f7fe2bcfff",
             exe_name: "audiocpp_server",
         }),
         _ => Err(format!("暂不支持 {os:?}/{arch:?} 的预编译 audio.cpp 运行时")),

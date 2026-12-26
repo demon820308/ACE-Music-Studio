@@ -22,6 +22,7 @@ pub struct StudioConfig {
     pub model_source: String,
     pub audio_vram_gib: Option<String>,
     pub audiocpp_server_path: Option<PathBuf>,
+    pub last_startup_secs: Option<u64>,
 }
 
 impl Default for StudioConfig {
@@ -38,6 +39,7 @@ impl Default for StudioConfig {
             model_source: "auto".to_string(),
             audio_vram_gib: None,
             audiocpp_server_path: None,
+            last_startup_secs: None,
         }
     }
 }

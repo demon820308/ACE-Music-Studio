@@ -7,6 +7,7 @@ const LLM_DEFAULTS = {
   ollama: { baseUrl: "http://127.0.0.1:11434/v1", model: "qwen2.5:7b", keyLabel: "API Key（本地 Ollama 可留空）" },
   openai: { baseUrl: "https://api.openai.com/v1", model: "gpt-4o-mini", keyLabel: "API Key" },
   anthropic: { baseUrl: "https://api.anthropic.com", model: "claude-sonnet-4-20250514", keyLabel: "API Key" },
+  gemini: { baseUrl: "https://generativelanguage.googleapis.com/v1beta", model: "gemini-2.5-flash", keyLabel: "API Key" },
 };
 const llmUi = { editingId: null, editingMaskedKey: "", fetchSeq: 0 };
 
@@ -39,6 +40,7 @@ function syncLlmSummaryUI() {
       : t("llm.unconfiguredHint");
     pill.classList.toggle("ready", Boolean(active));
   }
+  window.dispatchEvent(new CustomEvent("studio-llm-changed", { detail: cfg }));
 }
 
 function renderLlmProfiles() {
@@ -354,6 +356,13 @@ const lyricsAi = { undo: [], redo: [], abort: null };
 function syncLyricsHistoryBtns() {
   if ($("btn-lyrics-undo")) $("btn-lyrics-undo").hidden = lyricsAi.undo.length === 0;
   if ($("btn-lyrics-redo")) $("btn-lyrics-redo").hidden = lyricsAi.redo.length === 0;
+}
+
+export function pushLyricsUndo(prevText) {
+  lyricsAi.undo.push(prevText);
+  if (lyricsAi.undo.length > 20) lyricsAi.undo.shift();
+  lyricsAi.redo = [];
+  syncLyricsHistoryBtns();
 }
 
 function setLyricsAiLoading(loading) {

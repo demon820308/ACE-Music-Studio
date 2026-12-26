@@ -1,4 +1,4 @@
-import { $, activeModel, state, isWholeSongModel, WHOLE_SONG_MODELS, supportsStreaming, supportsReference, isEngineSleeping, api, MODEL_LABELS, showError, toast, openModal, audio, showDialog } from "/core.js";
+import { $, activeModel, state, isWholeSongModel, WHOLE_SONG_MODELS, supportsStreaming, supportsReference, isEngineSleeping, startEngineBootPoll, api, MODEL_LABELS, showError, toast, openModal, audio, showDialog } from "/core.js";
 import { t } from "/i18n.js";
 import { clearReference, setMode } from "/composer.js";
 import { loadLlmConfig } from "/llm.js";
@@ -81,12 +81,47 @@ function syncModelFormUI(info) {
   }
 
   document.querySelectorAll(".flash-only-field").forEach((el) => { el.hidden = whole; });
+  const hissyRow = $("hissyfilter-row");
+  if (hissyRow) {
+    const isFlash = model === "flash";
+    const canHissy = isFlash && Boolean(info?.hissyfilter);
+    hissyRow.hidden = !isFlash;
+    if ($("hissyfilter")) $("hissyfilter").disabled = !canHissy;
+    if ($("hissyfilter-hint")) $("hissyfilter-hint").hidden = canHissy;
+  }
   if ($("sampling-table")) $("sampling-table").hidden = whole;
   if ($("sampling-title")) $("sampling-title").textContent = whole ? "随机种子" : "采样参数";
   if ($("sampling-subtitle")) $("sampling-subtitle").textContent = "";
 
   syncYue2CoverState();
   syncRetakeVisibility();
+}
+
+let _loadingPollTimer = null;
+function syncLoadingBootBar(isLoading, readiness) {
+  const bar = $("engine-boot-bar");
+  const textEl = $("engine-boot-text");
+  const pctEl = $("engine-boot-pct");
+  const fillEl = $("engine-boot-fill");
+  if (!isLoading) {
+    if (_loadingPollTimer) { clearTimeout(_loadingPollTimer); _loadingPollTimer = null; }
+    if (bar?.dataset.source === "readiness") {
+      bar.hidden = true;
+      delete bar.dataset.source;
+    }
+    return;
+  }
+  if (bar && textEl && pctEl && fillEl && (bar.hidden || bar.dataset.source === "readiness")) {
+    bar.dataset.source = "readiness";
+    bar.hidden = false;
+    bar.classList.remove("error");
+    textEl.textContent = `正在加载推理模型（${readiness || "loading"}）...`;
+    pctEl.textContent = "";
+    fillEl.style.width = "60%";
+  }
+  if (!_loadingPollTimer) {
+    _loadingPollTimer = setTimeout(() => { _loadingPollTimer = null; refreshStatus(); }, 1500);
+  }
 }
 
 // --- Service & Cover Health ---
@@ -100,7 +135,9 @@ export async function refreshStatus() {
     const prec = (!info.model || info.model === "flash") && info.flash_precision ? ` (${info.flash_precision})` : "";
     const isReady = info.readiness === "ready";
     const isSleeping = isEngineSleeping(info);
+    const isLoading = !isReady && !isSleeping && Boolean(info.readiness) && info.readiness !== "idle" && info.readiness !== "failed";
     const isBusy = Boolean(info.busy || info.running?.length || info.queued?.length || state.isRunning);
+    syncLoadingBootBar(isLoading, info.readiness);
     serviceState = isReady ? "ok" : "warn";
     serviceLabel = isReady
       ? "引擎就绪"
@@ -129,8 +166,10 @@ export async function refreshStatus() {
       $("dot-overall").className = "dot warn";
       $("txt-overall").textContent = serviceLabel;
       $("btn-status-pill").title = t("settings.engineStatusTitle", { status: serviceLabel });
+      window.dispatchEvent(new CustomEvent("studio-engine-status", { detail: { info, isReady, isSleeping, isBusy } }));
       return;
     }
+    window.dispatchEvent(new CustomEvent("studio-engine-status", { detail: { info, isReady, isSleeping, isBusy } }));
   } catch {
     $("dot-service").className = "dot err";
     $("txt-service").textContent = "未连接";
@@ -312,6 +351,7 @@ $("btn-wake-model").onclick = async () => {
   try {
     if (state.updateBridge && isEngineSleeping()) {
       toast(t("engine.waking"));
+      startEngineBootPoll();
       await api("/api/studio/engine/wake", {});
     } else {
       await api("/api/model/wake", {});

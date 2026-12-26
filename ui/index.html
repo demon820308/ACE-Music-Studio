@@ -39,6 +39,9 @@
         <button type="button" class="rail-btn active" id="nav-create" title="创作" data-i18n-title="ui.h133">
           <span class="rail-ico"><svg width="18" height="18" viewBox="0 0 24 24" fill="currentColor"><path d="M12 3v10.55A4 4 0 1 0 14 17V7h4V3h-6Z"/></svg></span><span class="rail-lbl" data-i18n="ui.h133">创作</span>
         </button>
+        <button type="button" class="rail-btn" id="nav-immersive" title="沉浸听歌（自动休眠省显存）" data-i18n-title="immersive.entryTitle">
+          <span class="rail-ico"><svg width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><path d="M3 18v-6a9 9 0 0 1 18 0v6"/><path d="M21 19a2 2 0 0 1-2 2h-1a2 2 0 0 1-2-2v-3a2 2 0 0 1 2-2h3Z"/><path d="M3 19a2 2 0 0 0 2 2h1a2 2 0 0 0 2-2v-3a2 2 0 0 0-2-2H3Z"/></svg></span><span class="rail-lbl" data-i18n="immersive.entry">沉浸听歌</span>
+        </button>
         <button type="button" class="rail-btn" id="btn-rewrite-open" title="重写歌词" data-i18n-title="rewrite.title">
           <span class="rail-ico"><svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M12 20h9"/><path d="M16.5 3.5a2.12 2.12 0 1 1 3 3L7 19l-4 1 1-4Z"/></svg></span><span class="rail-lbl" data-i18n="rewrite.title">重写歌词</span>
         </button>
@@ -372,7 +375,15 @@
               <button type="button" class="mini-tag" data-insert="[Chorus]">Chorus</button>
               <button type="button" class="mini-tag" data-insert="[Bridge]">Bridge</button>
               <button type="button" class="mini-tag" data-insert="[Outro]">Outro</button>
-              <button type="button" class="mini-tag" data-insert="[Instrumental]" data-i18n="ui.h362">纯音乐</button>
+              <span class="lyric-tags-tools">
+                <button type="button" class="lyric-tool-icon-btn" id="btn-lyrics-upload" data-tooltip="上传歌词" aria-label="上传歌词" data-i18n-tooltip="comp.lyricsUpload" data-i18n-aria-label="comp.lyricsUpload">
+                  <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round"><path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"/><polyline points="17 8 12 3 7 8"/><line x1="12" y1="3" x2="12" y2="15"/></svg>
+                </button>
+                <input type="file" id="file-lyrics-upload" accept=".txt,.lrc,.srt,.vtt,.ass,.ssa,.md,text/plain" hidden>
+                <button type="button" class="lyric-tool-icon-btn" id="btn-lyrics-format" data-tooltip="转为模型格式" aria-label="转为模型格式" data-i18n-tooltip="comp.lyricsFormat" data-i18n-aria-label="comp.lyricsFormat">
+                  <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round"><path d="M4 6h10"/><path d="M4 12h16"/><path d="M4 18h7"/><path d="m15 16 2 2 4-4"/></svg>
+                </button>
+              </span>
             </div>
             <div class="lyrics-editor-wrap">
               <textarea id="lyrics" rows="8" placeholder="输入歌词，点击上方标签插入段落；留空或 [Instrumental] 生成纯音乐" data-i18n-placeholder="ui.h398"></textarea>
@@ -549,6 +560,14 @@
                   <option value="4" data-i18n="ui.h006">4 小节</option>
                   <option value="8" data-i18n="ui.h007">8 小节</option>
                 </select>
+              </div>
+              <div class="field flash-only-field" id="hissyfilter-row" hidden>
+                <label for="hissyfilter" style="display:flex;justify-content:space-between;align-items:center;">
+                  <span data-i18n="comp.hissyfilter">去嘶声滤镜 (Hissyfilter)</span>
+                  <span id="hissyfilter-val" class="muted" style="font-size:11px;">关闭</span>
+                </label>
+                <input type="range" id="hissyfilter" min="0" max="1" step="0.05" value="0">
+                <div class="muted" id="hissyfilter-hint" style="font-size:11px;margin-top:2px;" data-i18n="comp.hissyHint">需先安装 acemusic setup --audio-encoder</div>
               </div>
               <div class="field flash-only-field" style="display:flex;align-items:flex-end;">
                 <button type="button" class="pill-btn sm" id="btn-sampling-reset" style="width:100%;" data-i18n="ui.h423">重置采样参数</button>
@@ -897,6 +916,7 @@
               <input type="range" id="vol-bar" min="0" max="1" step="0.02" value="0.9">
             </div>
           </div>
+          <button type="button" class="player-icon-btn" id="bar-immersive" title="沉浸听歌（自动休眠省显存）" data-i18n-title="immersive.entryTitle"><svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><path d="M3 18v-6a9 9 0 0 1 18 0v6"/><path d="M21 19a2 2 0 0 1-2 2h-1a2 2 0 0 1-2-2v-3a2 2 0 0 1 2-2h3Z"/><path d="M3 19a2 2 0 0 0 2 2h1a2 2 0 0 0 2-2v-3a2 2 0 0 0-2-2H3Z"/></svg></button>
           <button type="button" class="player-icon-btn" id="bar-detail" title="作品详情与歌词" data-i18n-title="ui.h083"><svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect width="18" height="18" x="3" y="3" rx="3"/><path d="M8 8h8"/><path d="M8 12h8"/><path d="M8 16h5"/></svg></button>
         </div>
       </footer>
@@ -1296,6 +1316,7 @@
                     <option value="ollama" data-i18n="ui.h298">本地 Ollama</option>
                     <option value="openai" data-i18n="ui.h031">OpenAI 兼容格式</option>
                     <option value="anthropic" data-i18n="ui.h020">Anthropic 格式</option>
+                    <option value="gemini" data-i18n="llm.providerGemini">Google Gemini</option>
                   </select>
                 </div>
               </div>
@@ -1958,6 +1979,11 @@
     <a class="ctx-item" data-dl-fmt="ogg" download><span>OGG</span></a>
     <a class="ctx-item" data-dl-fmt="m4a" download><span>M4A</span></a>
     <a class="ctx-item" data-dl-fmt="opus" download><span>OPUS</span></a>
+  </div>
+
+  <!-- Immersive Listening View (Folia Renderer) -->
+  <div id="immersive-view" class="immersive-view" hidden aria-hidden="true">
+    <iframe id="imm-frame" class="imm-frame" title="Immersive Player" allow="autoplay"></iframe>
   </div>
 
   <script src="/abcjs.js"></script>

@@ -7,6 +7,7 @@ import io
 import json
 import logging
 from logging.handlers import RotatingFileHandler
+import mimetypes
 import os
 from pathlib import Path
 import re
@@ -25,6 +26,7 @@ UI_DIR = Path(__file__).resolve().parent
 if str(UI_DIR) not in sys.path:
     sys.path.insert(0, str(UI_DIR))
 import llm_assistant
+import ai_theme
 
 OUT_DIR = Path(os.environ.get("ACEMUSIC_OUT_DIR", str(UI_DIR.parent / "output")))
 BACKEND_URL = os.environ.get("ACEMUSIC_BACKEND_URL", "http://127.0.0.1:23765").rstrip("/")
@@ -33,8 +35,9 @@ UI_HOST = os.environ.get("ACEMUSIC_UI_HOST", "127.0.0.1")
 UI_PORT = int(os.environ.get("ACEMUSIC_UI_PORT", "23766"))
 IDLE_SLEEP_SECONDS = 15 * 60
 IDLE_CHECK_INTERVAL = 30
+STUDIO_LLM_KEY_SENTINEL = "__STUDIO_LLM_KEY__"
 
-_GPU_WAKE_RE = re.compile(r"^/api/sessions(?:/[A-Za-z0-9_-]{4,64}/(?:score|retake|resume))?$")
+_GPU_WAKE_RE = re.compile(r"^/api/sessions(?:/[A-Za-z0-9_-]{4,64}/(?:score|retake|resume|encode))?$")
 _engine_wake_lock = threading.Lock()
 _gpu_state_lock = threading.Lock()
 _last_gpu_active = time.monotonic()
@@ -216,6 +219,7 @@ def _parse_log_entries(lines: list[str]) -> list[dict[str, str]]:
 AUDIO_RE = re.compile(r"/api/sessions/([A-Za-z0-9_-]{4,64})/(mp3|wav|flac|ogg|m4a|opus)")
 COVER_RE = re.compile(r"/api/sessions/([A-Za-z0-9_-]{4,64})/cover")
 COVERS_DIR = UI_DIR / "covers"
+IMMERSIVE_DIR = UI_DIR / "immersive"
 COVER_GENRE_RULES = (
     ("guofeng_trap", ("国风嘻哈", "国风说唱", "古风嘻哈", "古风说唱", "中式说唱", "侠客", "暗黑国风", "guofeng trap", "chinese trap", "oriental trap", "guofeng hiphop", "guofeng hip-hop", "guofeng-hiphop", "guofeng rap")),
     ("guofeng_epic", ("古风史诗", "国风史诗", "战鼓", "金戈", "沙场", "苍凉", "史诗国风", "guofeng epic", "chinese epic", "oriental epic", "wuxia")),
@@ -289,7 +293,7 @@ AUDIO_TYPES = {
     "m4a": "audio/mp4",
     "opus": "audio/ogg",
 }
-TRANSCODE_FMTS = {"ogg"}
+TRANSCODE_FMTS = set()
 _audio_locks = {}
 _audio_locks_guard = threading.Lock()
 _ALIGN_PYTHON_CACHE = None
@@ -439,6 +443,20 @@ class StudioHandler(SimpleHTTPRequestHandler):
             return
         logger.warning(fmt, *args)
 
+    def end_headers(self):
+        path_only = getattr(self, "path", "").split("?", 1)[0]
+        if (
+            (path_only == "/" or path_only.endswith((".js", ".css", ".html")))
+            and not path_only.startswith("/api/")
+            and not path_only.startswith("/immersive/assets/")
+            and not any(
+                h.lower().startswith(b"cache-control:")
+                for h in getattr(self, "_headers_buffer", ())
+            )
+        ):
+            self.send_header("Cache-Control", "no-cache")
+        super().end_headers()
+
     def _should_proxy(self) -> bool:
         path_only = self.path.split("?", 1)[0]
         return (
@@ -579,8 +597,8 @@ class StudioHandler(SimpleHTTPRequestHandler):
                         disp_file.write_text(disp, encoding="utf-8")
                     except urllib.error.HTTPError as err:
                         tmp.unlink(missing_ok=True)
-                        # Fallback to local ffmpeg for m4a when running an older engine (< v0.3.3).
-                        if fmt == "m4a" and err.code == HTTPStatus.NOT_FOUND:
+                        # Fallback to local ffmpeg/soundfile for m4a/ogg when running an older engine (< v0.4.1).
+                        if fmt in ("m4a", "ogg") and err.code == HTTPStatus.NOT_FOUND:
                             wav_cache, wav_disp = self._ensure_upstream_audio(vdir, sid, "wav")
                             if not wav_cache:
                                 return
@@ -589,7 +607,7 @@ class StudioHandler(SimpleHTTPRequestHandler):
                             except FileNotFoundError as ff_err:
                                 return self._send_json(HTTPStatus.NOT_IMPLEMENTED, {"error": str(ff_err)})
                             except Exception as ff_err:
-                                return self._send_json(HTTPStatus.INTERNAL_SERVER_ERROR, {"error": "M4A 转码失败", "detail": str(ff_err)})
+                                return self._send_json(HTTPStatus.INTERNAL_SERVER_ERROR, {"error": f"{fmt.upper()} 转码失败", "detail": str(ff_err)})
                             disp = wav_disp.read_text(encoding="utf-8") if wav_disp.is_file() else ""
                             disp = re.sub(r"\.wav\b", f".{fmt}", disp, flags=re.IGNORECASE) if disp else f'attachment; filename="{sid}.{fmt}"'
                             disp_file.write_text(disp, encoding="utf-8")
@@ -680,6 +698,21 @@ class StudioHandler(SimpleHTTPRequestHandler):
         length = int(self.headers.get("Content-Length") or 0)
         return json.loads(self.rfile.read(length).decode("utf-8")) if length > 0 else {}
 
+    def _resolve_immersive_llm_body(self, body: dict) -> dict:
+        resolved = dict(body or {})
+        raw_key = str(resolved.get("apiKey") or "").strip()
+        active = llm_assistant.get_active_profile(OUT_DIR)
+        if active:
+            real_key = str(active.get("apiKey") or "").strip()
+            masked_key = llm_assistant.mask_key(real_key)
+            if raw_key == STUDIO_LLM_KEY_SENTINEL or (masked_key and raw_key == masked_key):
+                resolved["apiKey"] = real_key
+        if str(resolved.get("protocol") or "").strip().lower() == "anthropic":
+            u = str(resolved.get("apiUrl") or "").strip().rstrip("/")
+            if u and not u.lower().endswith(("/v1", "/messages")):
+                resolved["apiUrl"] = f"{u}/v1"
+        return resolved
+
     def _handle_llm_post(self, path_only: str):
         try:
             req = self._read_json_body()
@@ -745,6 +778,13 @@ class StudioHandler(SimpleHTTPRequestHandler):
                     OUT_DIR,
                     req.get("images") or [],
                     str(req.get("hint") or ""),
+                    target_model=str(req.get("targetModel") or "flash"),
+                )
+                return self._send_json(HTTPStatus.OK, res)
+            if path_only == "/api/studio/llm/format-lyrics":
+                res = llm_assistant.format_lyrics_for_model(
+                    OUT_DIR,
+                    str(req.get("lyrics") or ""),
                     target_model=str(req.get("targetModel") or "flash"),
                 )
                 return self._send_json(HTTPStatus.OK, res)
@@ -1514,6 +1554,40 @@ class StudioHandler(SimpleHTTPRequestHandler):
             return self._handle_get_logs()
         if self.path.split("?", 1)[0] == "/api/studio/loras":
             return self._handle_get_loras()
+        if path_only == "/immersive" or path_only.startswith("/immersive/"):
+            rel = path_only[len("/immersive"):].lstrip("/") or "index.html"
+            root_dir = IMMERSIVE_DIR.resolve()
+            target = (root_dir / rel).resolve()
+            if not target.is_relative_to(root_dir):
+                return self._send_json(HTTPStatus.FORBIDDEN, {"error": "Forbidden"})
+            if target.is_dir():
+                target = target / "index.html"
+            if not target.is_file():
+                return self._send_json(HTTPStatus.NOT_FOUND, {"error": "Immersive asset not found"})
+            ext = target.suffix.lower()
+            mime = {
+                ".html": "text/html; charset=utf-8",
+                ".js": "application/javascript; charset=utf-8",
+                ".mjs": "application/javascript; charset=utf-8",
+                ".css": "text/css; charset=utf-8",
+                ".json": "application/json; charset=utf-8",
+                ".svg": "image/svg+xml",
+                ".wasm": "application/wasm",
+                ".fpx": "application/octet-stream",
+                ".woff2": "font/woff2",
+                ".webp": "image/webp",
+                ".png": "image/png",
+                ".jpg": "image/jpeg",
+            }.get(ext) or mimetypes.guess_type(str(target))[0] or "application/octet-stream"
+            body = target.read_bytes()
+            self.send_response(HTTPStatus.OK)
+            self.send_header("Content-Type", mime)
+            cache = "public, max-age=31536000, immutable" if rel.startswith("assets/") else "no-cache"
+            self.send_header("Cache-Control", cache)
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+            return
         if self._should_proxy():
             return self._proxy()
         if self.path == "/" or self.path.startswith("/?"):
@@ -1603,6 +1677,28 @@ class StudioHandler(SimpleHTTPRequestHandler):
             return
         if path_only.startswith("/api/studio/llm/"):
             return self._handle_llm_post(path_only)
+        if path_only in ("/api/immersive/ai-theme", "/api/immersive/ai-theme/test", "/api/immersive/ai-theme/models"):
+            try:
+                body = self._read_json_body()
+            except Exception:
+                return self._send_json(HTTPStatus.BAD_REQUEST, {"error": "Invalid JSON body"})
+            try:
+                resolved = self._resolve_immersive_llm_body(body)
+                if path_only == "/api/immersive/ai-theme":
+                    return self._send_json(HTTPStatus.OK, ai_theme.generate_ai_theme(resolved))
+                if path_only == "/api/immersive/ai-theme/test":
+                    return self._send_json(HTTPStatus.OK, ai_theme.test_ai_connection(resolved))
+                return self._send_json(HTTPStatus.OK, ai_theme.list_ai_models(resolved))
+            except ValueError as err:
+                payload = {"ok": False, "error": str(err)}
+                if path_only.endswith("/models"):
+                    payload["models"] = []
+                return self._send_json(HTTPStatus.BAD_REQUEST, payload)
+            except Exception as err:
+                payload = {"ok": False, "error": str(err)}
+                if path_only.endswith("/models"):
+                    payload["models"] = []
+                return self._send_json(HTTPStatus.BAD_GATEWAY, payload)
         if path_only == "/api/studio/align-lyrics":
             return self._handle_align_lyrics()
         if path_only == "/api/studio/save-lyrics":

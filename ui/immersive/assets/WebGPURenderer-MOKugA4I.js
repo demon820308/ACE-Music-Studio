@@ -1,0 +1,1 @@
+import{WebGPURenderer as e}from"./lib-Bav0-bNM.js";export{e as WebGPURenderer};

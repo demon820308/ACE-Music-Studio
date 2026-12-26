@@ -9,6 +9,7 @@ let trackAudios = new Map();
 let soloSet = new Set();
 let muteSet = new Set();
 let panelEl = null;
+const DEFAULT_SEP_MODEL = "bs-roformer";
 
 function fmtMb(bytes) {
   if (!bytes) return "";
@@ -70,7 +71,7 @@ function ensurePanel() {
 }
 
 async function onInstallClick() {
-  const modelId = panelEl.querySelector("#st3-model").value || "htdemucs";
+  const modelId = panelEl.querySelector("#st3-model").value || DEFAULT_SEP_MODEL;
   try {
     await api("/api/studio/audiocpp/install", { model_id: modelId });
     startPolling();
@@ -81,7 +82,7 @@ async function onInstallClick() {
 
 async function onSplitClick() {
   if (!currentSong) return;
-  const modelId = panelEl.querySelector("#st3-model").value || "htdemucs";
+  const modelId = panelEl.querySelector("#st3-model").value || DEFAULT_SEP_MODEL;
   try {
     await api(`/api/sessions/${currentSong.id}/stems`, { model: modelId });
     startPolling();

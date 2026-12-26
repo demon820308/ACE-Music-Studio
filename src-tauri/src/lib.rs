@@ -37,15 +37,32 @@ fn set_launch_status(
     title: impl Into<String>,
     detail: impl Into<String>,
     ui_url: Option<String>,
+    eta_secs: Option<u64>,
 ) {
+    let title = title.into();
+    let state = app.state::<AppState>();
+    let mut guard = state.launch_status.lock().unwrap();
+    let eta_deadline_ms = eta_secs.map(|secs| {
+        if guard.phase == "booting" && guard.title == title && guard.eta_deadline_ms.is_some() {
+            guard.eta_deadline_ms.unwrap()
+        } else {
+            let now_ms = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_millis() as u64;
+            now_ms.saturating_add(secs.saturating_mul(1000))
+        }
+    });
     let status = LaunchStatus {
         phase: phase.to_string(),
         percent,
-        title: title.into(),
+        title,
         detail: detail.into(),
         ui_url,
+        eta_deadline_ms,
     };
-    *app.state::<AppState>().launch_status.lock().unwrap() = status.clone();
+    *guard = status.clone();
+    drop(guard);
     let _ = app.emit("launch-progress", &status);
 }
 
@@ -69,6 +86,7 @@ fn spawn_engine_prewarm(app: AppHandle) {
         "正在启动本地服务",
         "可随时点击「进入工作台」先浏览曲库与编辑提示词",
         None,
+        None,
     );
 
     std::thread::spawn(move || {
@@ -78,14 +96,14 @@ fn spawn_engine_prewarm(app: AppHandle) {
         let shell_res = {
             let mut sup = state.supervisor.lock().unwrap();
             sup.start_ui_shell(&cfg, |percent, title, detail| {
-                set_launch_status(&app, "booting", percent, title, detail, None);
+                set_launch_status(&app, "booting", percent, title, detail, None, None);
             })
         };
 
         let (url, needs_model_wake) = match shell_res {
             Ok(v) => v,
             Err(err) => {
-                set_launch_status(&app, "error", 0, "启动失败", err, None);
+                set_launch_status(&app, "error", 0, "启动失败", err, None, None);
                 return;
             }
         };
@@ -107,57 +125,51 @@ fn spawn_engine_prewarm(app: AppHandle) {
                 }
             }
             state.supervisor.lock().unwrap().set_engine_sleeping(false);
-            set_launch_status(&app, "ready", 100, "推理引擎已就绪", "", Some(url));
+            set_launch_status(&app, "ready", 100, "推理引擎已就绪", "", Some(url), None);
             return;
         }
 
         set_launch_status(
             &app,
             "booting",
-            40,
+            35,
             "正在加载推理模型到显存",
             "可先进入工作台浏览曲库与编辑提示词...",
             Some(url.clone()),
+            Some(supervisor::normal_eta_secs(cfg.last_startup_secs)),
         );
 
-        let data_dir = cfg.data_dir.clone().unwrap();
-        let models_dir = cfg.resolved_models_dir().unwrap_or_else(|| data_dir.join("models"));
-        let out_dir = cfg.resolved_out_dir().unwrap_or_else(|| data_dir.join("output"));
-        let logs_dir = out_dir.join("logs");
-        let _ = std::fs::create_dir_all(&logs_dir);
-        let engine_log_path = logs_dir.join("desktop-engine.log");
-
-        let wake_res = supervisor::wake_cold_engine_in_place(&cfg, &engine_log_path).or_else(|_| {
-            // Fall back to supervisor restart path if the cold shell cannot wake in place.
-            state.supervisor.lock().unwrap().wake_engine(&cfg)
-        });
+        let wake_start = std::time::Instant::now();
+        let url_for_cb = url.clone();
+        let app_for_cb = app.clone();
+        let wake_res = supervisor::wake_engine_unlocked(
+            &state.supervisor,
+            &cfg,
+            |pct, title, detail, eta| {
+                set_launch_status(
+                    &app_for_cb,
+                    "booting",
+                    pct,
+                    title,
+                    detail,
+                    Some(url_for_cb.clone()),
+                    eta,
+                );
+            },
+        );
 
         match wake_res {
-            Ok(()) => {
-                let sheetsage_dir = models_dir.join("sheetsage2");
-                if sheetsage_dir.join("ready").is_file() {
-                    set_launch_status(
-                        &app,
-                        "booting",
-                        90,
-                        "正在挂载 SheetSage2 扩展",
-                        "即将完成...",
-                        Some(url.clone()),
-                    );
-                    let engine_path = platform::paths::engine_path_in(&data_dir, platform::current_os());
-                    supervisor::register_sheetsage2_if_needed(
-                        &engine_path,
-                        &data_dir,
-                        &sheetsage_dir,
-                        &out_dir,
-                        &cfg,
-                    );
+            Ok(is_first_compile) => {
+                if !is_first_compile {
+                    let secs = wake_start.elapsed().as_secs().clamp(10, 600);
+                    let mut cfg_guard = state.config.lock().unwrap();
+                    cfg_guard.last_startup_secs = Some(secs);
+                    let _ = save_config_atomic(&config_file_path(), &cfg_guard);
                 }
-                state.supervisor.lock().unwrap().set_engine_sleeping(false);
-                set_launch_status(&app, "ready", 100, "推理引擎已就绪", "", Some(url));
+                set_launch_status(&app, "ready", 100, "推理引擎已就绪", "", Some(url), None);
             }
             Err(err) => {
-                set_launch_status(&app, "error", 0, "推理引擎加载失败", err, Some(url));
+                set_launch_status(&app, "error", 0, "推理引擎加载失败", err, Some(url), None);
             }
         }
     });
@@ -445,7 +457,7 @@ async fn launch_studio(app: AppHandle, _state: State<'_, AppState>) -> Result<St
             // Do not regress progress if background prewarm already progressed further.
             let current = app_state.launch_status.lock().unwrap().clone();
             if current.phase != "booting" || percent > current.percent {
-                set_launch_status(&app_for_task, "booting", percent, title, detail, None);
+                set_launch_status(&app_for_task, "booting", percent, title, detail, None, None);
             }
         })
     })
@@ -455,7 +467,7 @@ async fn launch_studio(app: AppHandle, _state: State<'_, AppState>) -> Result<St
     if needs_model_wake {
         spawn_engine_prewarm(app);
     } else {
-        set_launch_status(&app, "ready", 100, "推理引擎已就绪", "", Some(url.clone()));
+        set_launch_status(&app, "ready", 100, "推理引擎已就绪", "", Some(url.clone()), None);
     }
     Ok(url)
 }
@@ -743,7 +755,7 @@ fn start_update_bridge(app: AppHandle) -> Option<String> {
                                         serde_json::json!({ "error": st.detail }).to_string(),
                                     );
                                 }
-                                if start.elapsed() >= Duration::from_secs(180) {
+                                if start.elapsed() >= supervisor::MODEL_WAKE_TIMEOUT {
                                     break (
                                         "504 Gateway Timeout",
                                         serde_json::json!({ "error": "等待推理引擎加载超时" }).to_string(),
@@ -753,13 +765,45 @@ fn start_update_bridge(app: AppHandle) -> Option<String> {
                             }
                         } else {
                             let cfg = state.config.lock().unwrap().clone();
-                            let res = state.supervisor.lock().unwrap().wake_engine(&cfg);
+                            let url = cfg.ui_url();
+                            set_launch_status(
+                                &app,
+                                "booting",
+                                15,
+                                "正在唤醒推理引擎",
+                                "正在将模型加载回显存...",
+                                Some(url.clone()),
+                                Some(supervisor::normal_eta_secs(cfg.last_startup_secs)),
+                            );
+                            let app_for_cb = app.clone();
+                            let url_for_cb = url.clone();
+                            let res = supervisor::wake_engine_unlocked(
+                                &state.supervisor,
+                                &cfg,
+                                |pct, title, detail, eta| {
+                                    set_launch_status(
+                                        &app_for_cb,
+                                        "booting",
+                                        pct,
+                                        title,
+                                        detail,
+                                        Some(url_for_cb.clone()),
+                                        eta,
+                                    );
+                                },
+                            );
                             match res {
-                                Ok(()) => ("200 OK", serde_json::json!({ "ok": true, "state": "running" }).to_string()),
-                                Err(err) => (
-                                    "500 Internal Server Error",
-                                    serde_json::json!({ "error": err }).to_string(),
-                                ),
+                                Ok(_) => {
+                                    set_launch_status(&app, "ready", 100, "推理引擎已就绪", "", Some(url), None);
+                                    ("200 OK", serde_json::json!({ "ok": true, "state": "running" }).to_string())
+                                }
+                                Err(err) => {
+                                    set_launch_status(&app, "error", 0, "推理引擎唤醒失败", err.clone(), Some(url), None);
+                                    (
+                                        "500 Internal Server Error",
+                                        serde_json::json!({ "error": err }).to_string(),
+                                    )
+                                }
                             }
                         }
                     }

@@ -34,6 +34,7 @@ export const state = {
   promptMine: [],
   modelInfo: null,
   updateBridge: false,
+  immersiveOpen: false,
 };
 
 export const SONG_DRAG_TYPE = "application/x-acemusic-song";
@@ -129,6 +130,7 @@ export function supportsStreaming(info = state.modelInfo) {
 }
 export const supportsReference = (model = activeModel()) => !["ace-step-1.0", "audiocpp"].includes(model);
 export const isEngineSleeping = (info = state.modelInfo) => ["sleeping", "cold"].includes(info?.readiness);
+export function startEngineBootPoll() { window.dispatchEvent(new Event("studio-engine-boot")); }
 
 // --- Modals & In-App Dialog Helper ---
 export function openModal(id) { $(id)?.classList.add("open"); }

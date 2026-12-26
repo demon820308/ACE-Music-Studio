@@ -1,0 +1,1 @@
+import{WebGLRenderer as e}from"./lib-Bav0-bNM.js";export{e as WebGLRenderer};

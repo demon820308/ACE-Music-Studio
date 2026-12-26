@@ -142,7 +142,14 @@
 
     const meta = document.createElement("span");
     meta.className = "notice-meta";
-    meta.textContent = t("launch.elapsed", { pct, sec: elapsedSec });
+    const baseText = t("launch.elapsed", { pct, elapsed: fmtEta(elapsedSec) });
+    if (launchState.etaDeadlineMs) {
+      const remSec = Math.ceil((launchState.etaDeadlineMs - Date.now()) / 1000);
+      const etaLabel = remSec > 0 ? t("launch.etaRemaining", { eta: fmtEta(remSec) }) : t("launch.etaSoon");
+      meta.textContent = `${baseText} · ${etaLabel}`;
+    } else {
+      meta.textContent = baseText;
+    }
 
     row.append(main, meta);
 
@@ -160,7 +167,8 @@
     ui.globalNotice.append(row, detail, track);
   }
 
-  function setLaunchProgress(percent, title, detail) {
+  function setLaunchProgress(percent, title, detail, etaDeadlineMs) {
+    const nextDeadline = typeof etaDeadlineMs === "number" && etaDeadlineMs > 0 ? etaDeadlineMs : null;
     if (!launchState) {
       launchState = {
         startedAt: Date.now(),
@@ -168,10 +176,11 @@
         displayPercent: percent,
         title,
         detail,
+        etaDeadlineMs: nextDeadline,
       };
       launchTicker = setInterval(() => {
         if (!launchState) return;
-        const cap = Math.min(94, launchState.targetPercent + 25);
+        const cap = Math.min(94, launchState.targetPercent + 12);
         if (launchState.displayPercent < launchState.targetPercent) {
           launchState.displayPercent = launchState.targetPercent;
         } else if (launchState.displayPercent < cap) {
@@ -184,6 +193,7 @@
       launchState.displayPercent = Math.max(launchState.displayPercent, percent);
       if (title) launchState.title = title;
       if (detail) launchState.detail = detail;
+      if (etaDeadlineMs !== undefined) launchState.etaDeadlineMs = nextDeadline;
     }
     renderLaunchNotice();
   }
@@ -344,7 +354,7 @@
       return;
     }
     if (typeof p.percent === "number") {
-      setLaunchProgress(p.percent, p.title || t("launch.startingFallback"), p.detail || "");
+      setLaunchProgress(p.percent, p.title || t("launch.startingFallback"), p.detail || "", p.eta_deadline_ms ?? null);
       if (p.ui_url) {
         if (currentState) currentState.is_ui_running = true;
         ui.launchBtn.textContent = t("btn.return");

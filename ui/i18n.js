@@ -73,6 +73,10 @@ export function applyI18n(root = document) {
     const val = t(el.dataset.i18nAriaLabel);
     if (val !== el.dataset.i18nAriaLabel) el.setAttribute("aria-label", val);
   });
+  root.querySelectorAll("[data-i18n-tooltip]").forEach((el) => {
+    const val = t(el.dataset.i18nTooltip);
+    if (val !== el.dataset.i18nTooltip) el.setAttribute("data-tooltip", val);
+  });
 }
 
 // Lookup-based translation helper for legacy inline/dynamic strings:

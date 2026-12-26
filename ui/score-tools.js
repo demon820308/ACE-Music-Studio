@@ -2,7 +2,7 @@ import { Score } from "/score.js";
 import { t, tr } from "/i18n.js";
 import { MelodyEditor } from "/melody-editor.js";
 import { parseMidiToAbc, parseMusicXmlToAbc } from "/score-import.js";
-import { triggerDownload, activeModel, isEngineSleeping } from "/core.js";
+import { triggerDownload, activeModel, isEngineSleeping, startEngineBootPoll } from "/core.js";
 import { refreshStatus } from "/settings.js";
 import { applyLlmExpansion } from "/llm.js";
 // --- Score / Piano Roll / Sheet Modal (reusing /score.js + /abcjs.js) ---
@@ -442,6 +442,7 @@ export async function applyMashupSelection(picked) {
   $("ref-active").hidden = false;
   $("ref-title").textContent = title;
   const wasSleeping = isEngineSleeping();
+  if (wasSleeping) startEngineBootPoll();
   $("ref-status").textContent = wasSleeping ? t("engine.waking") : "正在为两首歌曲扒谱并合并混搭乐谱...";
   $("ref-shift-row").hidden = true;
   renderMashupChips();

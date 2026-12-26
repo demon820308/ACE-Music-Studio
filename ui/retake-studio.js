@@ -14,6 +14,7 @@ import {
   isWholeSongModel,
   activeModel,
   isEngineSleeping,
+  startEngineBootPoll,
   MODEL_LABELS,
   openModal,
   closeAllModals,
@@ -1659,6 +1660,7 @@ function bindRetakeStudioEvents() {
       try {
         setRunningUI(true);
         const wasSleeping = isEngineSleeping();
+        if (wasSleeping) startEngineBootPoll();
         if ($("progress-label")) {
           $("progress-label").textContent = wasSleeping
             ? t("engine.waking")

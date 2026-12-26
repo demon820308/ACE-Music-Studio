@@ -78,6 +78,7 @@ export async function openDetail(id, autoplay = false) {
       $("detail-lyrics").textContent = formatLyricsForDisplay(saved) || "暂无歌词";
       saveLyricCal(id, { offset: 0, anchors: [] });
       renderDetailLyrics(id, saved, song.seconds || (state.playingId === id ? audio.duration : 0), song.title, cap || src);
+      window.dispatchEvent(new CustomEvent("studio-lyrics-changed", { detail: { id, lyrics: saved, clearFia: true } }));
       toast(saved ? "歌词已保存，可点击“自动对齐”" : "已清空自定义歌词", "ok");
     };
     if ($("btn-edit-lyrics") && editor && lyricsInput) {
@@ -247,7 +248,7 @@ $("dl-format").onchange = () => {
 };
 
 // --- Scrolling Lyrics (Detail Hero) ---
-function loadLyricCal(id) {
+export function loadLyricCal(id) {
   try {
     const raw = localStorage.getItem(`acemusic_lrc_cal_${id}`);
     const parsed = raw ? JSON.parse(raw) : null;
@@ -260,7 +261,7 @@ function loadLyricCal(id) {
   }
 }
 
-function saveLyricCal(id, cal) {
+export function saveLyricCal(id, cal) {
   try {
     if (!cal || (cal.offset === 0 && !cal.anchors?.length)) {
       localStorage.removeItem(`acemusic_lrc_cal_${id}`);
@@ -280,7 +281,7 @@ function formatLyricsForDisplay(raw) {
   return out.join("\n").trim();
 }
 
-function parseLyricsTimeline(rawLyrics, durationSec, cal = null) {
+export function parseLyricsTimeline(rawLyrics, durationSec, cal = null) {
   const lines = String(rawLyrics || "").split(/\r?\n/).map((s) => s.trim()).filter(Boolean);
   if (!lines.length) return [];
 
@@ -552,6 +553,7 @@ function renderDetailLyrics(id, rawLyrics, durationSec, title, sub) {
         ok = true;
         saveLyricCal(id, { offset: 0, anchors: [] });
         renderDetailLyrics(id, res.lrc, durationSec, title, sub);
+        window.dispatchEvent(new CustomEvent("studio-lyrics-changed", { detail: { id, lyrics: res.lrc, clearFia: true } }));
         toast("歌词自动对齐完成", "ok");
       }
     } catch (err) {
@@ -691,7 +693,7 @@ export function playAudioSafe() {
   });
 }
 
-function playSession(id, title, sub, fmt = "mp3") {
+export function playSession(id, title, sub, fmt = "mp3") {
   state.playingId = id;
   state.playingTitle = title || "未命名作品";
   state.playingSub = sub || "本地音频";
@@ -706,6 +708,9 @@ function playSession(id, title, sub, fmt = "mp3") {
   audio.src = `/api/sessions/${id}/${fmt}`;
   playAudioSafe();
   renderLibrary();
+  window.dispatchEvent(new CustomEvent("studio-track-changed", {
+    detail: { id, title: state.playingTitle, sub: state.playingSub },
+  }));
 }
 
 $("btn-play").onclick = () => {
@@ -880,6 +885,11 @@ $("btn-reuse-inputs").onclick = () => {
   $("keyscale").value = opts.keyscale || "";
   $("seed").value = opts.seed ?? "";
   $("plan_caption").value = opts.plan_caption || "";
+  if ($("hissyfilter")) {
+    const hf = Number(opts.hissyfilter);
+    $("hissyfilter").value = Number.isFinite(hf) && hf > 0 ? String(Math.min(1, hf)) : "0";
+    $("hissyfilter").dispatchEvent(new Event("input"));
+  }
   if (opts.score) {
     setMode("cover");
     state.reference = {

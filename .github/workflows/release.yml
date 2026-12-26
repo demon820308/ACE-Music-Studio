@@ -97,11 +97,9 @@ jobs:
           Copy-Item $nsis.FullName "$out/ACE-Music-Studio_${ver}_windows-x64-setup.exe"
 
           $portableDir = "portable-staging/ACE-Music-Studio"
-          New-Item -ItemType Directory -Force -Path "$portableDir/ui", "$portableDir/tools" | Out-Null
+          New-Item -ItemType Directory -Force -Path "$portableDir/ui" | Out-Null
           Copy-Item "src-tauri/target/${{ matrix.target }}/release/ace-music-studio.exe" "$portableDir/ACE-Music-Studio.exe"
           Copy-Item "ui/*" "$portableDir/ui/" -Recurse
-          Copy-Item "tools/*" "$portableDir/tools/" -Recurse
-          Copy-Item "人声训练与翻唱.bat" "$portableDir/人声训练与翻唱.bat"
           Compress-Archive -Path "$portableDir/*" -DestinationPath "$out/ACE-Music-Studio_${ver}_windows-x64-portable.zip" -Force
 
       - name: Collect macOS Apple Silicon artifact (DMG)
@@ -163,11 +161,8 @@ jobs:
             > **免费开源声明**：安装包体积小巧，**不包含**上游推理引擎与模型权重；首次启动时会在应用内引导您选择数据目录（建议避开系统盘、预留 ≥ 40 GB 空间），自动从官方 Release（带 SHA-256 校验）与 Hugging Face / 魔搭（ModelScope）下载并配置独立环境。
 
             ### 平台支持矩阵
-            - **Windows x64**：`*-windows-x64-setup.exe`（NSIS 安装包）或 `*-windows-x64-portable.zip`（绿色便携版，已内置 `tools/` 与 `人声训练与翻唱.bat`）
+            - **Windows x64**：`*-windows-x64-setup.exe`（NSIS 安装包）或 `*-windows-x64-portable.zip`（绿色便携版）
             - **macOS Apple Silicon (M1/M2/M3/M4)**：`*-macos-arm64.dmg`（**不支持 Intel Mac `x86_64`**，因上游 `ACE-Music-V1-Flash` 仅发布 `darwin-arm64` 引擎）
-
-            ### 小工具说明
-            安装包与便携版已内置 RVC 人声训练与翻唱小工具（`tools/` 与 `人声训练与翻唱.bat`），不含 PyTorch / `runtime/rvc-venv` 运行环境；使用时优先调用同目录 `runtime\rvc-venv\Scripts\python.exe`，未找到时回退系统 `python`。
 
             ### 未签名应用首次打开说明
             本项目为免费开源软件，未购买商业代码签名证书。下载后请先核对 `SHA256SUMS.txt`：

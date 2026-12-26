@@ -1,11 +1,12 @@
-import { state, $, activeModel, MODEL_LABELS, supportsReference, isEngineSleeping, showError, fmtTime, SOURCE_LABEL, closeAllModals, onModalClose, openModal, api, SONG_DRAG_TYPE, isWholeSongModel, supportsStreaming, showDialog, toast, triggerDownload } from "/core.js";
+import { state, $, activeModel, MODEL_LABELS, supportsReference, isEngineSleeping, startEngineBootPoll, showError, fmtTime, SOURCE_LABEL, closeAllModals, onModalClose, openModal, api, SONG_DRAG_TYPE, isWholeSongModel, supportsStreaming, showDialog, toast, triggerDownload } from "/core.js";
 import { t } from "/i18n.js";
 import { syncYue2CoverState, openSettingsModal, refreshStatus } from "/settings.js";
 import { applyMashupSelection, openScoreUploadModal, renderMashupChips, openMediaSongModal, handleScoreUploadFile } from "/score-tools.js";
 import { openRecordModal, makeWaveBars, openKeyboardModal } from "/audio-tools.js";
 import { loadLibrary } from "/library.js";
 import { openDetail } from "/player-detail.js";
-import { runInspireLlmWrite, applyLlmExpansion, buildInspireContext } from "/llm.js";
+import { runInspireLlmWrite, applyLlmExpansion, buildInspireContext, pushLyricsUndo } from "/llm.js";
+import { decodeLyricsBuffer, convertLyricsToModelFormat } from "/lyrics-format.js";
 
 // --- Mode & Composer ---
 function syncCoverStyleUI() {
@@ -580,7 +581,7 @@ document.addEventListener("click", (e) => {
 
 $("lyric-tags").onclick = (e) => {
   const btn = e.target.closest(".mini-tag");
-  if (!btn) return;
+  if (!btn || !btn.dataset.insert) return;
   const marker = btn.dataset.insert;
   const ta = $("lyrics");
   const start = ta.selectionStart ?? ta.value.length;
@@ -591,6 +592,128 @@ $("lyric-tags").onclick = (e) => {
   ta.focus();
   ta.selectionStart = ta.selectionEnd = start + insert.length;
 };
+
+const LYRICS_EXT_RE = /\.(txt|lrc|srt|vtt|ass|ssa|md)$/i;
+
+async function handleLyricsFileUpload(file) {
+  if (!file) return;
+  if (!LYRICS_EXT_RE.test(file.name || "") && !String(file.type || "").startsWith("text/")) {
+    showError(t("comp.lyricsUnsupported"));
+    return;
+  }
+  if (file.size > 1024 * 1024) {
+    showError(t("comp.lyricsTooLarge"));
+    return;
+  }
+  const buf = await file.arrayBuffer();
+  const decoded = decodeLyricsBuffer(buf).trim();
+  if (!decoded) {
+    showError(t("comp.lyricsEmptyFile"));
+    return;
+  }
+  const ta = $("lyrics");
+  if (!ta) return;
+  if (ta.value.trim() && ta.value !== decoded) {
+    pushLyricsUndo(ta.value);
+  }
+  ta.value = decoded;
+  ta.focus();
+  toast(t("comp.lyricsUploaded", { name: file.name }));
+}
+
+if ($("btn-lyrics-upload") && $("file-lyrics-upload")) {
+  const fileInp = $("file-lyrics-upload");
+  $("btn-lyrics-upload").onclick = () => fileInp.click();
+  fileInp.onchange = async () => {
+    const f = fileInp.files?.[0];
+    fileInp.value = "";
+    try {
+      await handleLyricsFileUpload(f);
+    } catch (err) {
+      showError(err?.message || String(err));
+    }
+  };
+}
+
+const lyricsWrap = document.querySelector(".lyrics-editor-wrap");
+if (lyricsWrap) {
+  lyricsWrap.addEventListener("dragover", (e) => {
+    if (!e.dataTransfer?.types?.includes("Files")) return;
+    e.preventDefault();
+    lyricsWrap.classList.add("drag-over");
+  });
+  lyricsWrap.addEventListener("dragleave", (e) => {
+    if (!lyricsWrap.contains(e.relatedTarget)) lyricsWrap.classList.remove("drag-over");
+  });
+  lyricsWrap.addEventListener("drop", async (e) => {
+    const file = e.dataTransfer?.files?.[0];
+    lyricsWrap.classList.remove("drag-over");
+    if (!file || (!LYRICS_EXT_RE.test(file.name || "") && !String(file.type || "").startsWith("text/"))) return;
+    e.preventDefault();
+    try {
+      await handleLyricsFileUpload(file);
+    } catch (err) {
+      showError(err?.message || String(err));
+    }
+  });
+}
+
+if ($("btn-lyrics-format")) {
+  $("btn-lyrics-format").onclick = async () => {
+    const ta = $("lyrics");
+    const btn = $("btn-lyrics-format");
+    if (!ta || !btn) return;
+    const raw = ta.value;
+    if (!raw.trim()) {
+      toast(t("comp.lyricsNeedInput"));
+      ta.focus();
+      return;
+    }
+    const model = activeModel();
+    const res = convertLyricsToModelFormat(raw, { targetModel: model });
+    let nextText = res.text;
+    let usedAi = false;
+
+    if (!res.hasSectionTags && state.llmConfig?.activeProfileId && res.text.length <= 8000) {
+      btn.disabled = true;
+      btn.classList.add("loading");
+      try {
+        const aiRes = await api("/api/studio/llm/format-lyrics", {
+          lyrics: res.text,
+          targetModel: model,
+        });
+        if (aiRes?.lyrics && String(aiRes.lyrics).trim()) {
+          nextText = String(aiRes.lyrics).trim();
+          usedAi = true;
+        }
+      } catch {
+        // Fallback silently to rule-based conversion result
+      } finally {
+        btn.disabled = false;
+        btn.classList.remove("loading");
+      }
+    }
+
+    if (nextText && nextText !== raw) {
+      pushLyricsUndo(raw);
+      ta.value = nextText;
+      ta.focus();
+    }
+
+    const capLen = ($("caption")?.value || "").trim().length;
+    if (capLen + nextText.length > 4096) {
+      toast(t("comp.lyricsOverBudget"));
+    } else if (usedAi) {
+      toast(t("comp.lyricsFormattedAi"));
+    } else if (res.strippedBilingual) {
+      toast(t("comp.lyricsFormattedBilingual"));
+    } else if (nextText === raw) {
+      toast(t("comp.lyricsAlreadyClean"));
+    } else {
+      toast(t("comp.lyricsFormatted"));
+    }
+  };
+}
 
 $("btn-reset-form").onclick = () => {
   $("caption").value = "";
@@ -705,6 +828,7 @@ function scoreReference(ref) {
 
   ref.scorePromise = (async () => {
     const wasSleeping = isEngineSleeping();
+    if (wasSleeping) startEngineBootPoll();
     try {
       const scored = await api(`/api/sessions/${ref.id}/score`, {});
       if (wasSleeping) refreshStatus();
@@ -1176,8 +1300,23 @@ $("btn-sampling-reset").onclick = () => {
   $("cfg_scale").value = "1";
   $("redo").value = "16";
   $("score_batch").value = "4";
+  if ($("hissyfilter")) {
+    $("hissyfilter").value = "0";
+    $("hissyfilter").dispatchEvent(new Event("input"));
+  }
   document.querySelectorAll("[data-samp]").forEach((el) => { el.value = ""; });
 };
+
+if ($("hissyfilter")) {
+  const syncHissyfilterVal = () => {
+    const v = Number($("hissyfilter").value);
+    if ($("hissyfilter-val")) {
+      $("hissyfilter-val").textContent = Number.isFinite(v) && v > 0 ? v.toFixed(2) : t("comp.hissyOff");
+    }
+  };
+  $("hissyfilter").addEventListener("input", syncHissyfilterVal);
+  syncHissyfilterVal();
+}
 
 function buildGeneratePayload(info, mode, ref, override = null) {
   const model = activeModel(info);
@@ -1249,6 +1388,10 @@ function buildGeneratePayload(info, mode, ref, override = null) {
       samp[stage][key] = Number(el.value);
     });
     if (Object.keys(samp).length) payload.sampling = samp;
+    if (model === "flash" && Boolean(info?.hissyfilter)) {
+      const hfVal = Number($("hissyfilter")?.value);
+      if (Number.isFinite(hfVal) && hfVal > 0) payload.hissyfilter = hfVal;
+    }
   }
 
   if (useRef) {
@@ -1367,6 +1510,7 @@ $("btn-generate").onclick = async () => {
 
   const payload = buildGeneratePayload(state.modelInfo, state.mode, needsRef ? state.reference : null, inspireOverride);
   const wasSleeping = isEngineSleeping();
+  if (wasSleeping) startEngineBootPoll();
   try {
     setProgress(wasSleeping ? t("engine.waking") : "正在提交任务...", null, null, "");
     const version = await api("/api/sessions", payload);

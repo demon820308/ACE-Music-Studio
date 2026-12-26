@@ -9,6 +9,7 @@ import "/score-tools.js";
 import "/audio-tools.js";
 import "/retake-studio.js";
 import "/rewrite.js";
+import { initImmersivePlayer } from "/immersive-player.js";
 
 
 // --- Left Rail Collapse Toggle (like acemusic.ai/create/) ---
@@ -66,6 +67,7 @@ document.querySelectorAll(".box-resize-handle").forEach((handle) => {
 // Init i18n first so DOM and dynamic modules render in the active locale.
 (async () => {
   await initI18n();
+  initImmersivePlayer();
   const langSelect = $("ui-lang-select");
   if (langSelect) {
     langSelect.value = getLocale();
@@ -164,6 +166,8 @@ function initEngineBootBar() {
   let wasBooting = false;
   let shownPct = 0;
 
+  let wakeGraceUntil = 0;
+
   const stop = () => {
     if (timer) {
       clearInterval(timer);
@@ -177,7 +181,7 @@ function initEngineBootBar() {
       if (!st || st.phase === "idle" || st.phase === "ready") {
         bar.hidden = true;
         bar.classList.remove("error");
-        stop();
+        if (wasBooting || Date.now() >= wakeGraceUntil) stop();
         if (wasBooting && st?.phase === "ready") {
           refreshStatus();
           loadLibrary().catch(() => {});
@@ -196,20 +200,37 @@ function initEngineBootBar() {
         return;
       }
       wasBooting = true;
+      delete bar.dataset.source;
       bar.hidden = false;
       bar.classList.remove("error");
       const rawPct = typeof st.percent === "number" ? st.percent : 0;
-      shownPct = Math.min(96, Math.max(shownPct + (shownPct < 92 ? 1.5 : 0), rawPct));
+      const capPct = Math.min(95, rawPct + 12);
+      shownPct = Math.min(capPct, Math.max(shownPct + (shownPct < capPct ? 1.5 : 0), rawPct));
       const displayPct = Math.round(shownPct);
       textEl.textContent = st.detail ? `${st.title} · ${st.detail}` : (st.title || t("boot.loading"));
-      pctEl.textContent = `${displayPct}%`;
+      if (typeof st.eta_deadline_ms === "number" && st.eta_deadline_ms > 0) {
+        const rem = Math.ceil((st.eta_deadline_ms - Date.now()) / 1000);
+        const etaStr = rem > 0
+          ? t("boot.etaRemaining", { eta: rem >= 60 ? `${Math.floor(rem / 60)}m${String(rem % 60).padStart(2, "0")}s` : `${rem}s` })
+          : t("boot.etaSoon");
+        pctEl.textContent = `${displayPct}% · ${etaStr}`;
+      } else {
+        pctEl.textContent = `${displayPct}%`;
+      }
       fillEl.style.width = `${Math.max(4, shownPct).toFixed(1)}%`;
     } catch {
       // Keep current state across transient polling errors.
     }
   };
 
-  poll();
-  timer = setInterval(poll, 1000);
+  const startPolling = (isWake = false) => {
+    shownPct = 0;
+    if (isWake) wakeGraceUntil = Date.now() + 2500;
+    poll();
+    if (!timer) timer = setInterval(poll, 1000);
+  };
+
+  window.addEventListener("studio-engine-boot", () => startPolling(true));
+  startPolling(false);
 }
 

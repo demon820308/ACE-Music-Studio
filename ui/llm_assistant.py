@@ -10,14 +10,16 @@ import subprocess
 import tempfile
 import time
 import urllib.error
+import urllib.parse
 import urllib.request
 import uuid
 
-PROVIDERS = ("ollama", "openai", "anthropic")
+PROVIDERS = ("ollama", "openai", "anthropic", "gemini")
 DEFAULT_URLS = {
     "ollama": "http://127.0.0.1:11434/v1",
     "openai": "https://api.openai.com/v1",
     "anthropic": "https://api.anthropic.com",
+    "gemini": "https://generativelanguage.googleapis.com/v1beta",
 }
 
 
@@ -244,6 +246,20 @@ def fetch_models(out_dir: Path, payload: dict) -> list:
                 raise
         return _extract_model_ids(data)
 
+    if provider == "gemini":
+        if not key:
+            raise ValueError("请先填写 API Key")
+        data = _http_json(f"{base}/models", headers={"x-goog-api-key": key}, timeout=20)
+        models = []
+        for m in data.get("models") or []:
+            if not isinstance(m, dict) or not m.get("name"):
+                continue
+            methods = m.get("supportedGenerationMethods")
+            if methods and "generateContent" not in methods:
+                continue
+            models.append(str(m["name"]).removeprefix("models/"))
+        return sorted(set(models))
+
     # OpenAI compatible
     headers = {"Authorization": f"Bearer {key}"} if key else {}
     try:
@@ -298,6 +314,47 @@ def _chat_completion(prof: dict, system_prompt: str, user_content, max_tokens: i
         data = _http_json(url, method="POST", headers=headers, body=body, timeout=timeout)
         blocks = data.get("content") or []
         text = "".join(b.get("text", "") for b in blocks if isinstance(b, dict) and b.get("type") == "text").strip()
+        if not text:
+            raise RuntimeError("模型返回为空")
+        return text
+
+    if provider == "gemini":
+        if isinstance(user_content, str):
+            parts = [{"text": user_content}]
+        elif isinstance(user_content, list):
+            parts = []
+            for part in user_content:
+                if not isinstance(part, dict):
+                    continue
+                if part.get("type") == "text":
+                    parts.append({"text": str(part.get("text") or "")})
+                elif part.get("type") == "image_url":
+                    raw_url = str((part.get("image_url") or {}).get("url") or "")
+                    m = re.match(r"^data:([^;]+);base64,(.+)$", raw_url, re.DOTALL)
+                    if not m:
+                        raise ValueError("Gemini 接口仅支持 base64 图片数据")
+                    parts.append({"inlineData": {"mimeType": m.group(1), "data": m.group(2)}})
+                elif part.get("type") == "input_audio":
+                    audio_obj = part.get("input_audio") or {}
+                    fmt = str(audio_obj.get("format") or "mp3").strip().lower()
+                    raw_data = str(audio_obj.get("data") or "")
+                    if not raw_data:
+                        continue
+                    parts.append({"inlineData": {"mimeType": f"audio/{fmt}", "data": raw_data}})
+        else:
+            raise ValueError("不支持的消息格式")
+        model_id = model.removeprefix("models/")
+        url = f"{base}/models/{urllib.parse.quote(model_id, safe='.-_')}:generateContent"
+        headers = {"x-goog-api-key": key}
+        body = {
+            "systemInstruction": {"parts": [{"text": system_prompt}]},
+            "contents": [{"role": "user", "parts": parts}],
+            "generationConfig": {"maxOutputTokens": max_tokens, "temperature": 0.7},
+        }
+        data = _http_json(url, method="POST", headers=headers, body=body, timeout=timeout)
+        candidates = data.get("candidates") or []
+        resp_parts = ((candidates[0].get("content") or {}).get("parts") or []) if candidates else []
+        text = "".join(str(p.get("text", "")) for p in resp_parts if isinstance(p, dict)).strip()
         if not text:
             raise RuntimeError("模型返回为空")
         return text
@@ -598,6 +655,38 @@ def rewrite_lyrics(
         "section": sec,
         "model": prof["model"],
     }
+
+
+def format_lyrics_for_model(out_dir: Path, lyrics: str, target_model: str = "flash") -> dict:
+    src = (lyrics or "").strip()
+    if not src:
+        raise ValueError("请先输入或上传歌词")
+    if len(src) > 8000:
+        raise ValueError("歌词过长，请精简至 8000 字符以内")
+    prof = get_active_profile(out_dir)
+    if not prof:
+        raise RuntimeError("尚未配置 AI 辅助模型")
+
+    is_flash = not target_model or target_model == "flash"
+    tag_guide = (
+        "Use standard English bracketed section tags on their own lines, such as "
+        "[Intro], [Verse], [Pre-Chorus], [Chorus], [Bridge], [Outro], [Instrumental]"
+        + (" (brief arrangement cues like [Chorus - Full Band] are allowed)." if is_flash else " (plain tags without extra dashes).")
+    )
+    sys_prompt = (
+        f"You are a lyrics formatter for ACE Music ({target_model or 'flash'}). "
+        "Add model-recognized section tags and clean line breaks to the user's lyrics. "
+        "STRICT RULE: Do NOT rewrite, translate, add, or delete any sung lyric words. "
+        "Only add section tags based on structure and repeated choruses, separate sections with a blank line, "
+        f"and remove any leftover timestamps or credit lines. {tag_guide}\n"
+        'Return ONLY a valid JSON object: {"lyrics": "..."}.'
+    )
+    raw = _chat_completion(prof, sys_prompt, src, max_tokens=2048, timeout=60)
+    parsed = extract_json_object(raw)
+    out = _clean_lyrics(str(parsed.get("lyrics") or ""), instrumental=False, target_model=target_model)
+    if not out:
+        raise ValueError("模型未返回有效歌词")
+    return {"ok": True, "lyrics": out, "model": prof["model"]}
 
 
 def read_style_cache(vdir: Path) -> dict:
