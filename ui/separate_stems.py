@@ -52,6 +52,7 @@ def _separate_chunks(
     mix: torch.Tensor,
     sample_rate: int,
     device: torch.device,
+    on_progress=None,
 ) -> torch.Tensor:
     """Run overlap-add chunked separation on (1, 2, T) tensor -> (4, 2, T) on CPU."""
     total_len = mix.shape[-1]
@@ -59,6 +60,12 @@ def _separate_chunks(
     overlap = OVERLAP_SECONDS * sample_rate
     stride = chunk_len - overlap
     assert stride > 0
+
+    starts = list(range(0, total_len, stride))
+    if len(starts) > 1 and starts[-1] + chunk_len > total_len and starts[-2] + chunk_len >= total_len:
+        starts.pop()
+    total_chunks = max(1, len(starts))
+    dev_label = "GPU" if device.type == "cuda" else "CPU"
 
     num_sources = len(model.sources)
     out = torch.zeros((num_sources, 2, total_len), dtype=torch.float32)
@@ -72,8 +79,10 @@ def _separate_chunks(
 
     model.to(device)
     try:
+        if on_progress:
+            on_progress("separate", f"正在分离音轨 ({dev_label})...", 0, total_chunks)
         with torch.inference_mode():
-            for start in range(0, total_len, stride):
+            for idx, start in enumerate(starts, 1):
                 end = min(total_len, start + chunk_len)
                 seg = mix[..., start:end]
                 seg_len = seg.shape[-1]
@@ -95,6 +104,8 @@ def _separate_chunks(
 
                 out[..., start:end] += est[:, :, :seg_len] * w
                 weight[start:end] += w
+                if on_progress:
+                    on_progress("separate", f"正在分离音轨 ({dev_label} · {idx}/{total_chunks} 段)...", idx, total_chunks)
                 if end == total_len:
                     break
         return out / weight.clamp_min(1e-6)
@@ -104,15 +115,20 @@ def _separate_chunks(
             torch.cuda.empty_cache()
 
 
-def separate_stems_for_session(vdir: Path, wav_path: Path) -> list[dict[str, str]]:
+def separate_stems_for_session(vdir: Path, wav_path: Path, on_progress=None) -> list[dict[str, str]]:
     """Separate wav_path into stems under vdir/studio-stems and return stem metadata."""
     stems_dir = vdir / "studio-stems"
     stems_dir.mkdir(parents=True, exist_ok=True)
 
     with _STEM_LOCK:
+        if on_progress:
+            msg = "正在准备 HDemucs 分轨模型..." if "bundle" in _MODEL_CACHE else "正在加载 HDemucs 分轨模型（首次需下载权重）..."
+            on_progress("load_model", msg, None, None)
         bundle, model = _get_hdemucs()
         target_sr = bundle.sample_rate
 
+        if on_progress:
+            on_progress("prepare", "正在读取并重采样音频...", None, None)
         data, sr = sf.read(str(wav_path), dtype="float32", always_2d=True)
         if data.shape[1] == 1:
             data = np.repeat(data, 2, axis=1)
@@ -124,15 +140,20 @@ def separate_stems_for_session(vdir: Path, wav_path: Path) -> list[dict[str, str
             wav = torchaudio.functional.resample(wav, sr, target_sr)
 
         device = _pick_device()
-        sources = _separate_chunks(model, wav, target_sr, device)
+        sources = _separate_chunks(model, wav, target_sr, device, on_progress=on_progress)
         src_map = {name: sources[idx] for idx, name in enumerate(model.sources)}
         src_map["instrumental"] = src_map["drums"] + src_map["bass"] + src_map["other"]
 
-        for name in ("vocals", "instrumental", "drums", "bass", "other"):
+        stem_names = ("vocals", "instrumental", "drums", "bass", "other")
+        for idx, name in enumerate(stem_names, 1):
+            if on_progress:
+                on_progress("export", f"正在保存分轨音频 ({STEM_LABELS[name]} · {idx}/{len(stem_names)})...", idx - 1, len(stem_names))
             tensor = src_map[name].clamp(-1.0, 1.0).numpy().T
             out_file = stems_dir / f"{name}.wav"
             tmp = stems_dir / f"{name}.wav.part"
             sf.write(str(tmp), tensor, target_sr, subtype="PCM_16", format="WAV")
             tmp.replace(out_file)
+        if on_progress:
+            on_progress("export", "分轨音频保存完成", len(stem_names), len(stem_names))
 
     return [{"id": k, "label": STEM_LABELS[k]} for k in ("vocals", "instrumental", "drums", "bass", "other")]

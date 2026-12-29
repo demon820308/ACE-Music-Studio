@@ -185,6 +185,7 @@ async function runRewrite() {
   const sections = parseLyricSections(sourceText);
   const targetSec = rw.selectedSectionIdx >= 0 ? sections[rw.selectedSectionIdx] : null;
   const runBtn = $("rw-run-btn");
+  const skel = $("rw-ai-skeleton");
   const ac = new AbortController();
   rw.abort = ac;
   if (runBtn) {
@@ -192,6 +193,7 @@ async function runRewrite() {
     runBtn.textContent = "停止";
     runBtn.classList.add("loading");
   }
+  if (skel) skel.hidden = false;
   setStatus(targetSec ? `正在重写 ${targetSec.tag} ...` : "正在重写整首歌词...");
 
   try {
@@ -239,6 +241,7 @@ async function runRewrite() {
     else setStatus(err?.message || "重写失败", true);
   } finally {
     if (rw.abort === ac) rw.abort = null;
+    if (skel) skel.hidden = true;
     if (runBtn) {
       runBtn.textContent = t("rewrite.run") || "开始重写";
       runBtn.classList.remove("loading");

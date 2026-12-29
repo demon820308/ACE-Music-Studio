@@ -263,18 +263,18 @@ pub const STUDIO_MODELS: &[StudioModelSpec] = &[
 pub fn resolve_audiocpp_asset(os: TargetOs, arch: TargetArch) -> Result<AudioCppAsset, String> {
     match (os, arch) {
         (TargetOs::Windows, TargetArch::X86_64) => Ok(AudioCppAsset {
-            archive_name: "audio-cpu-windows-x64-e26941bde42c3509bab8493a0a5db1a8609106ec328655b92abad1a3fbbaf0b4.gz",
-            gz_sha256: "8b27f4a9a894d23065928e8f5267b8f55c0bb89781a1f18fcb97fa903e1ac80a",
+            archive_name: "audio-cpu-windows-x64-9733db0995125ab95289f6f926f696c76f247d9205fda1b529e0bd2e6d622056.gz",
+            gz_sha256: "f474150a8ce08ee5763ecd1a8aa3a8b2f071876dacec61867f8ee1059bad7332",
             exe_name: "audiocpp_server.exe",
         }),
         (TargetOs::Macos, TargetArch::Aarch64) => Ok(AudioCppAsset {
-            archive_name: "audio-metal-arm64-e879cd511f6be7ff703903ce0aac9c862996f6560c7e4bc7b1bc20388ea24e02.gz",
-            gz_sha256: "7d2416292885eff05c0596be3cadc2dc42e5e66d899930ff484c0d72aacb6672",
+            archive_name: "audio-metal-arm64-f328b70492ecfc544424fc262411bb9b21fcef2c7ada7a3803da5cdfd8bfec62.gz",
+            gz_sha256: "973336f558162589c75d0ec777f0e2dafdcacdfc9f206f545a1784b60f50c744",
             exe_name: "audiocpp_server",
         }),
         (TargetOs::Linux, TargetArch::X86_64) => Ok(AudioCppAsset {
-            archive_name: "audio-cpu-linux-x64-7e7c8158bb5e3a9d27f680afb3d91c1763e9e567313559a90ee8417d178f55db.gz",
-            gz_sha256: "3155fac9bfe4c2fa19ad709b010f9fd75a111f0289e80c7f89ee16f7fe2bcfff",
+            archive_name: "audio-cpu-linux-x64-e1cd1bd1498d71a7360db7a51f318b403b10be748cabb36f7de4c45c220e9359.gz",
+            gz_sha256: "4a8608ea99da21498b46e3842b06afb4ad569a88ce5e16112cbef20714ce5cbc",
             exe_name: "audiocpp_server",
         }),
         _ => Err(format!("暂不支持 {os:?}/{arch:?} 的预编译 audio.cpp 运行时")),

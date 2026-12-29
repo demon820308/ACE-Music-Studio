@@ -121,6 +121,29 @@
     <section id="viewSettings" class="shell hidden">
       <div class="card">
         <div class="card-header">
+          <h2 class="card-title" data-i18n="modelsDir.title">模型存放位置</h2>
+          <span class="card-sub" data-i18n="modelsDir.sub">更改后将自动把现有模型移动到新文件夹（会先暂停后台服务）</span>
+        </div>
+        <div class="row">
+          <input id="modelsDirInput" type="text" placeholder="选择存放模型权重的文件夹（默认位于数据目录下的 models）" data-i18n-placeholder="modelsDir.placeholder" style="flex:1" />
+          <button id="browseModelsDirBtn" type="button" data-i18n="modelsDir.browse">浏览目录</button>
+          <button id="moveModelsDirBtn" class="primary" type="button" data-i18n="modelsDir.apply">应用并移动</button>
+          <button id="openModelsDirBtn" type="button" data-i18n="modelsDir.open">打开目录</button>
+        </div>
+        <div id="modelsMoveProgressWrap" class="progress-wrap">
+          <div class="progress-head">
+            <span id="modelsMoveTitle" data-i18n="modelsDir.preparing">准备移动模型...</span>
+            <span id="modelsMoveStats">--</span>
+          </div>
+          <div class="bar-track">
+            <div id="modelsMoveFill" class="bar-fill"></div>
+          </div>
+          <div id="modelsMoveDetail" class="check-desc"></div>
+        </div>
+      </div>
+
+      <div class="card">
+        <div class="card-header">
           <h2 class="card-title" data-i18n="settings.title">网络、显存与端口设置</h2>
           <span class="card-sub" data-i18n="settings.sub">修改后原子写入用户配置，不影响已有模型与作品</span>
         </div>
@@ -142,8 +165,11 @@
 
         <div class="row">
           <div class="field">
-            <label for="vramInput" data-i18n="settings.vram">音频显存上限 GiB（ACEMUSIC_AUDIO_VRAM_GIB）</label>
-            <input id="vramInput" type="text" placeholder="留空自动分配，例如 4.5" data-i18n-placeholder="settings.vramPlaceholder" />
+            <label for="modelLoadModeSelect" data-i18n="settings.modelLoadMode">模型加载模式</label>
+            <select id="modelLoadModeSelect">
+              <option value="on_demand" data-i18n="settings.modelLoadMode.onDemand">按需加载（推荐，默认）</option>
+              <option value="resident" data-i18n="settings.modelLoadMode.resident">常驻显存（边生成边听）</option>
+            </select>
           </div>
           <div class="field" style="max-width:150px;">
             <label for="backendPortInput" data-i18n="settings.backendPort">引擎端口</label>
@@ -154,6 +180,82 @@
             <input id="uiPortInput" type="number" min="1024" max="65535" />
           </div>
         </div>
+
+        <div class="launch-modes" id="launchModes">
+          <label class="launch-radio">
+            <input type="radio" name="launchMode" value="auto" checked />
+            <div>
+              <div class="check-label" data-i18n="settings.launchMode.auto">使用推荐配置</div>
+              <div class="check-desc" data-i18n="settings.launchMode.autoDesc">自动匹配当前硬件</div>
+            </div>
+          </label>
+          <label class="launch-radio">
+            <input type="radio" name="launchMode" value="manual" />
+            <div>
+              <div class="check-label" data-i18n="settings.launchMode.manual">自己选择</div>
+            </div>
+          </label>
+        </div>
+
+        <fieldset id="launchManualFieldset" class="launch-fieldset" disabled>
+          <div class="grid-2">
+            <div class="field">
+              <label for="lmPrecisionSelect" data-i18n="settings.lmPrecision">语言模型</label>
+              <select id="lmPrecisionSelect">
+                <option value="" data-i18n="settings.recommended">推荐</option>
+                <option value="bf16">BF16</option>
+                <option value="mxfp8">MXFP8</option>
+                <option value="fp8">FP8</option>
+                <option value="int8">INT8</option>
+                <option value="int4">INT4</option>
+              </select>
+              <div id="lmPrecisionHintRow" class="row hidden" style="margin-top:6px;gap:8px;align-items:center;">
+                <span id="lmPrecisionHint" class="check-desc"></span>
+                <button id="downloadSelectedLmBtn" type="button" class="hidden" style="padding:4px 10px;font-size:12px;" data-i18n="settings.lmPrecisionDownloadBtn">立即下载</button>
+              </div>
+            </div>
+            <div class="field">
+              <label for="stagedSelect" data-i18n="settings.staged">生成方式</label>
+              <select id="stagedSelect">
+                <option value="false" data-i18n="settings.staged.stream">流式：边生成边听</option>
+                <option value="true" data-i18n="settings.staged.staged" selected>分阶段：先写完整首，再渲染</option>
+              </select>
+            </div>
+          </div>
+
+          <label class="switch-line">
+            <span data-i18n="settings.lowVram">低显存模式：显卡上一次只放一个音频模型</span>
+            <input id="lowVramInput" type="checkbox" />
+          </label>
+
+          <div class="grid-2">
+            <div class="field">
+              <label for="vramInput" data-i18n="settings.vram">低显存模式下音频模型的显存上限 (GiB)</label>
+              <input id="vramInput" type="number" step="0.5" min="1" max="128" placeholder="例如 4.0" data-i18n-placeholder="settings.vramPlaceholder" />
+            </div>
+            <div class="switch-stack">
+              <label class="switch-inline">
+                <span data-i18n="settings.splitVocab">词表拆分 (Split Vocab)</span>
+                <input id="splitVocabInput" type="checkbox" />
+              </label>
+              <label class="switch-inline">
+                <span data-i18n="settings.decoderHalf">半精度解码器 (Decoder Half)</span>
+                <input id="decoderHalfInput" type="checkbox" />
+              </label>
+            </div>
+          </div>
+
+          <div class="grid-2">
+            <div class="field">
+              <label for="gpuUtilInput" data-i18n="settings.gpuUtil">vLLM GPU 利用率</label>
+              <input id="gpuUtilInput" type="number" step="0.05" min="0.05" max="0.98" placeholder="推荐" data-i18n-placeholder="settings.recommended" />
+            </div>
+            <div class="field">
+              <label for="kvCacheMibInput" data-i18n="settings.kvCacheMib">KV Cache (MiB)</label>
+              <input id="kvCacheMibInput" type="number" step="64" min="64" max="65536" placeholder="推荐" data-i18n-placeholder="settings.recommended" />
+            </div>
+          </div>
+        </fieldset>
 
         <label class="toggle-row">
           <div>

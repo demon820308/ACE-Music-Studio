@@ -1,6 +1,6 @@
 import { $, fmtTime, SVG_PAUSE, SVG_PLAY, audio, showError, openModal, api, closeAllModals, onModalClose, state, triggerDownload } from "/core.js";
 import { t } from "/i18n.js";
-import { uploadAudioFile, setMode, renderRefCardVisuals, syncInspireHint } from "/composer.js";
+import { uploadAudioFile, setMode, renderRefCardVisuals, syncInspireHint, runStudioTask } from "/composer.js";
 import { openStudioTracks } from "/studio-tracks.js";
 
 const stemsAudio = new Audio();
@@ -207,9 +207,17 @@ $("btn-stems-extract").onclick = async () => {
   btn.disabled = true;
   btn.textContent = "分轨中...";
   stEl.hidden = false;
-  stEl.textContent = "正在提取音轨（首次运行需加载分离模型），请稍候...";
+  stEl.textContent = "正在准备音轨分离...";
   try {
-    const res = await api("/api/studio/stems", { id: sid });
+    const res = await runStudioTask("/api/studio/stems", { id: sid }, {
+      fallbackLabel: "正在准备音轨分离...",
+      onUpdate: (tk) => {
+        if (stemsState.song?.id !== sid) return;
+        const pct = tk.total > 0 && tk.current != null ? ` · ${Math.min(100, Math.floor((100 * tk.current) / tk.total))}%` : "";
+        const eta = tk.etaText ? ` · ${tk.etaText}` : "";
+        stEl.textContent = `${tk.label}${pct}${eta}`;
+      },
+    });
     if (stemsState.song?.id === sid && Array.isArray(res?.stems)) {
       stemsState.stems = res.stems;
       stEl.hidden = true;

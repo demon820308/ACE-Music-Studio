@@ -28,10 +28,32 @@ function showLlmTestResult(res) {
 }
 
 function syncLlmSummaryUI() {
-  const cfg = state.llmConfig || { activeProfileId: "", profiles: [] };
+  const cfg = state.llmConfig || { activeProfileId: "", audioProfileId: "", profiles: [] };
   const active = (cfg.profiles || []).find((p) => p.id === cfg.activeProfileId) || null;
+  const audioProf = (cfg.profiles || []).find((p) => p.id === cfg.audioProfileId) || null;
   if ($("llm-settings-summary")) {
-    $("llm-settings-summary").textContent = active ? `${active.model || active.name} (${active.provider})` : "未配置";
+    if (active && audioProf && audioProf.id !== active.id) {
+      $("llm-settings-summary").textContent = `${active.model || active.name} · 音频:${audioProf.model || audioProf.name}`;
+    } else {
+      $("llm-settings-summary").textContent = active ? `${active.model || active.name} (${active.provider})` : "未配置";
+    }
+  }
+  const audioRow = $("llm-audio-row");
+  const audioSel = $("llm-audio-profile-select");
+  if (audioRow && audioSel) {
+    audioRow.hidden = !(cfg.profiles || []).length;
+    audioSel.innerHTML = "";
+    const defOpt = document.createElement("option");
+    defOpt.value = "";
+    defOpt.textContent = "跟随当前主模型（不支持音频时自动降级）";
+    audioSel.appendChild(defOpt);
+    for (const p of cfg.profiles || []) {
+      const opt = document.createElement("option");
+      opt.value = p.id;
+      opt.textContent = `${p.model || p.name} (${p.provider})`;
+      audioSel.appendChild(opt);
+    }
+    audioSel.value = cfg.audioProfileId || "";
   }
   const pill = $("inspire-llm-pill");
   if (pill) {
@@ -76,6 +98,12 @@ function renderLlmProfiles() {
       cur.className = "llm-tag current";
       cur.textContent = "当前";
       row.appendChild(cur);
+    }
+    if (cfg.audioProfileId && p.id === cfg.audioProfileId) {
+      const aud = document.createElement("span");
+      aud.className = "llm-tag";
+      aud.textContent = "音频分析";
+      row.appendChild(aud);
     }
     const sub = document.createElement("div");
     sub.className = "llm-profile-sub";
@@ -276,6 +304,17 @@ async function runLlmTest(payload) {
 
 if ($("btn-llm-add")) $("btn-llm-add").onclick = () => openLlmForm(null);
 if ($("btn-llm-cancel")) $("btn-llm-cancel").onclick = closeLlmForm;
+if ($("llm-audio-profile-select")) {
+  $("llm-audio-profile-select").onchange = async () => {
+    try {
+      state.llmConfig = await api("/api/studio/llm/config/audio-profile", { id: $("llm-audio-profile-select").value });
+      syncLlmSummaryUI();
+      renderLlmProfiles();
+    } catch (err) {
+      showLlmTestResult({ ok: false, error: err.message });
+    }
+  };
+}
 if ($("llm-model-select")) {
   $("llm-model-select").onchange = () => {
     const val = $("llm-model-select").value;
@@ -393,7 +432,7 @@ export function buildInspireContext() {
   const bpmInput = Number($("bpm")?.value);
   const bpmHint = Number.isFinite(bpmInput) && bpmInput > 0 ? bpmInput : null;
   return {
-    language: $("language")?.value || "",
+    language: (state.mode === "inspire" && state.inspireInst) ? "" : ($("language")?.value || ""),
     durationSec,
     bpmHint,
     targetModel: activeModel(),
@@ -418,12 +457,7 @@ export function applyLlmExpansion(res, { overwriteCaption = false, fallbackCapti
   }
   if ($("bpm") && !$("bpm").value && res.bpm) $("bpm").value = String(res.bpm);
   if ($("keyscale") && !$("keyscale").value && res.keyscale) $("keyscale").value = res.keyscale;
-  const langEl = $("language");
-  if (langEl && !langEl.value && res.language) {
-    // Only select codes present in the dropdown; unknown languages stay on auto-detect ("").
-    const ok = Array.from(langEl.options).some((opt) => opt.value === res.language);
-    if (ok) langEl.value = res.language;
-  }
+  // Keep #language on auto ("") unless the user explicitly selected one; res.language is passed per-run via override.
 }
 
 export async function runInspireLlmWrite() {

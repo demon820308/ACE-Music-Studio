@@ -2,6 +2,7 @@
 
 from http import HTTPStatus
 from http.server import SimpleHTTPRequestHandler, ThreadingHTTPServer
+import ctypes
 import hashlib
 import io
 import json
@@ -10,6 +11,7 @@ from logging.handlers import RotatingFileHandler
 import mimetypes
 import os
 from pathlib import Path
+import platform
 import re
 import shutil
 import struct
@@ -19,6 +21,7 @@ import threading
 import time
 import urllib.error
 import urllib.request
+import uuid
 import xml.etree.ElementTree as ET
 import zipfile
 
@@ -33,17 +36,493 @@ BACKEND_URL = os.environ.get("ACEMUSIC_BACKEND_URL", "http://127.0.0.1:23765").r
 UPDATE_BRIDGE_URL = os.environ.get("ACEMUSIC_UPDATE_BRIDGE_URL", "").rstrip("/")
 UI_HOST = os.environ.get("ACEMUSIC_UI_HOST", "127.0.0.1")
 UI_PORT = int(os.environ.get("ACEMUSIC_UI_PORT", "23766"))
-IDLE_SLEEP_SECONDS = 15 * 60
-IDLE_CHECK_INTERVAL = 30
 STUDIO_LLM_KEY_SENTINEL = "__STUDIO_LLM_KEY__"
-
-_GPU_WAKE_RE = re.compile(r"^/api/sessions(?:/[A-Za-z0-9_-]{4,64}/(?:score|retake|resume|encode))?$")
+_GPU_WAKE_RE = re.compile(r"^/api/sessions(?:/[A-Za-z0-9_-]{4,64}/(?:retake|resume|encode))?$")
 _engine_wake_lock = threading.Lock()
-_gpu_state_lock = threading.Lock()
-_last_gpu_active = time.monotonic()
-_in_flight_gpu = 0
+
 _last_model_meta: dict = {}
 _LAST_META_KEYS = ("model", "flash_precision", "audio_device", "loop_depth", "lora", "lm_backend", "audio_backend")
+
+_STUDIO_TASKS: dict[str, dict] = {}
+_STUDIO_TASKS_LOCK = threading.Lock()
+_STUDIO_TASK_RE = re.compile(r"^/api/studio/tasks/([a-f0-9]{8,32})$")
+
+_ENG_TIME_RE = re.compile(r"^(\d{2}):(\d{2}):(\d{2})(?:\.(\d+))?\s*\|")
+_ENG_LOADING_RE = re.compile(r"Loading\s+(.+?)\s+\[([^\]]+)\]\s+—\s+(.+)$")
+_ENG_LOADED_RE = re.compile(r"Loaded\s+(.+?)\s+\[([^\]]+)\]\s+in\s+([\d.]+)\s*s(?:\s+—\s+(.+))?$")
+_ENG_WARMUP_RE = re.compile(r"Warmup\s+(\w+):\s+(warming|warmed)\s+\(([\d.]+)\s*s\)")
+_ENG_PREC_RE = re.compile(r"'weight_precision':\s*'([^']+)'")
+_ENG_BACKEND_RE = re.compile(r"'backend':\s*'([^']+)'")
+_ENG_ART_PREC_RE = re.compile(r"(int8|int4|bf16|fp8|mxfp8|fp16)", re.IGNORECASE)
+
+
+def _log_hms_elapsed_sec(line: str, now_ts: float) -> float | None:
+    m = _ENG_TIME_RE.match(line)
+    if not m:
+        return None
+    hh, mm, ss = int(m.group(1)), int(m.group(2)), int(m.group(3))
+    lt = time.localtime(now_ts)
+    line_sec = hh * 3600 + mm * 60 + ss
+    now_sec = lt.tm_hour * 3600 + lt.tm_min * 60 + lt.tm_sec
+    diff = now_sec - line_sec
+    if diff < -43200:
+        diff += 86400
+    elif diff < 0:
+        diff = 0
+    return float(max(0, diff))
+
+
+def _artifact_name(path_text: str) -> str:
+    clean = path_text.strip().rstrip("\\/")
+    return clean.replace("\\", "/").rsplit("/", 1)[-1] if clean else ""
+
+
+def _parse_engine_load_stage(log_path: Path) -> dict:
+    """Parse tail of desktop-engine.log for real-time model load/switch sub-stage and historical durations."""
+    result = {
+        "phase": "idle",
+        "group": None,
+        "detail": "",
+        "artifact": "",
+        "backend": "",
+        "precision": "",
+        "phase_elapsed_sec": None,
+        "durations": {},
+    }
+    if not log_path.is_file():
+        return result
+    try:
+        size = log_path.stat().st_size
+        read_len = min(size, 49152)
+        with log_path.open("rb") as fh:
+            if size > read_len:
+                fh.seek(size - read_len)
+            chunk = fh.read(read_len).decode("utf-8", errors="replace")
+    except Exception:
+        return result
+
+    lines = chunk.splitlines()
+    if size > 49152 and lines:
+        lines = lines[1:]
+
+    durations: dict[str, float] = {}
+    last_prec = ""
+    last_lm_backend = ""
+    last_audio_backend = ""
+    last_lm_artifact = ""
+
+    for line in lines:
+        m_ld = _ENG_LOADED_RE.search(line)
+        if m_ld:
+            what, backend, sec_s, path_s = m_ld.group(1), m_ld.group(2), m_ld.group(3), m_ld.group(4) or ""
+            sec = float(sec_s)
+            wl = what.lower()
+            art = _artifact_name(path_s)
+            if "language model" in wl:
+                durations["lm"] = sec
+                last_lm_backend = backend
+                if art:
+                    last_lm_artifact = art
+            elif "dit" in wl:
+                durations["dit"] = sec
+                last_audio_backend = backend
+            elif "decoder" in wl:
+                durations["decoder"] = sec
+                last_audio_backend = backend
+            continue
+        m_w = _ENG_WARMUP_RE.search(line)
+        if m_w and m_w.group(2) == "warmed":
+            durations[f"warmup_{m_w.group(1).lower()}"] = float(m_w.group(3))
+            continue
+        if "lm worker ready:" in line:
+            mp = _ENG_PREC_RE.search(line)
+            if mp:
+                last_prec = mp.group(1)
+            mb = _ENG_BACKEND_RE.search(line)
+            if mb:
+                last_lm_backend = mb.group(1)
+        elif "audio worker ready:" in line:
+            mb = _ENG_BACKEND_RE.search(line)
+            if mb:
+                last_audio_backend = mb.group(1)
+
+    now_ts = time.time()
+    phase = "idle"
+    group = None
+    detail = ""
+    artifact = last_lm_artifact
+    backend = ""
+    phase_idx = -1
+
+    # Scan backwards to find the latest active load/unload/warmup event before inference resumes.
+    for idx in range(len(lines) - 1, -1, -1):
+        line = lines[idx]
+        if (
+            "plan: sampling starts" in line
+            or "music: sampling starts" in line
+            or "DiT window " in line
+            or "complete:" in line
+            or "models ready:" in line
+        ):
+            break
+        m_w = _ENG_WARMUP_RE.search(line)
+        if m_w:
+            target, state_w = m_w.group(1).lower(), m_w.group(2)
+            if state_w == "warming":
+                phase = f"warmup_{target}"
+                group = "lm" if target == "lm" else "audio"
+                detail = "预热语言模型" if target == "lm" else "预热 DiT 声学模型"
+                backend = last_lm_backend if group == "lm" else last_audio_backend
+                phase_idx = idx
+                break
+            continue
+        if "lm worker ready:" in line:
+            phase, group, detail, backend, phase_idx = "lm_ready", "lm", "语言模型已就绪", last_lm_backend, idx
+            break
+        if "audio worker ready:" in line:
+            phase, group, detail, backend, phase_idx = "audio_ready", "audio", "声学推理进程已就绪", last_audio_backend, idx
+            break
+        m_loading = _ENG_LOADING_RE.search(line)
+        if m_loading:
+            what, bkd, path_s = m_loading.group(1), m_loading.group(2), m_loading.group(3)
+            wl = what.lower()
+            art = _artifact_name(path_s)
+            backend = bkd
+            if "language model" in wl:
+                phase, group, artifact = "loading_lm", "lm", art or last_lm_artifact
+                detail = f"语言模型 {artifact}" if artifact else "语言模型"
+            elif "dit" in wl:
+                phase, group, artifact = "loading_dit", "audio", art or "dit"
+                detail = "DiT 声学模型"
+            elif "decoder" in wl:
+                phase, group, artifact = "loading_decoder", "audio", art or "decoder"
+                detail = "Audio Decoder 音频解码器"
+            else:
+                phase, group, artifact = "loading_lm", "lm", art
+                detail = what
+            phase_idx = idx
+            break
+        if "starting the lm worker" in line:
+            phase, group, detail, backend, phase_idx = "starting_lm", "lm", "启动语言模型进程", last_lm_backend, idx
+            break
+        if "starting the audio worker" in line:
+            phase, group, detail, backend, phase_idx = "starting_audio", "audio", "启动声学渲染进程", last_audio_backend, idx
+            break
+        if "stopping the dit, decoder worker" in line or "handing the device to the language model" in line:
+            phase, group, detail, backend, phase_idx = "unloading_audio", "lm", "卸载 DiT/解码器释放显存", last_lm_backend, idx
+            break
+        if "stopping the lm worker" in line or "handing the device to the DiT" in line:
+            phase, group, detail, backend, phase_idx = "unloading_lm", "audio", "卸载语言模型切换声学渲染", last_audio_backend, idx
+            break
+
+    prec_source = artifact or last_lm_artifact
+    if not last_prec and prec_source:
+        mp_art = _ENG_ART_PREC_RE.search(prec_source)
+        if mp_art:
+            last_prec = mp_art.group(1).upper()
+
+    result["phase"] = phase
+    result["group"] = group
+    result["detail"] = detail
+    result["artifact"] = artifact
+    result["backend"] = backend or (last_lm_backend if group == "lm" else last_audio_backend)
+    result["precision"] = last_prec
+    result["durations"] = durations
+    if phase_idx >= 0:
+        for back in range(phase_idx, max(-1, phase_idx - 4), -1):
+            el = _log_hms_elapsed_sec(lines[back], now_ts)
+            if el is not None:
+                result["phase_elapsed_sec"] = el
+                break
+    return result
+
+_METRICS_LOCK = threading.Lock()
+_METRICS_CACHE: tuple[float, dict] = (0.0, {})
+_CPU_PREV_SAMPLE: tuple[int, int] | None = None
+_NVIDIA_SMI_PATH: str | None = shutil.which("nvidia-smi")
+
+
+def _read_cpu_ticks() -> tuple[int, int] | None:
+    sys_name = platform.system()
+    if sys_name == "Windows":
+        class _FILETIME(ctypes.Structure):
+            _fields_ = [("dwLowDateTime", ctypes.c_uint32), ("dwHighDateTime", ctypes.c_uint32)]
+
+        idle, kernel, user = _FILETIME(), _FILETIME(), _FILETIME()
+        if not ctypes.windll.kernel32.GetSystemTimes(ctypes.byref(idle), ctypes.byref(kernel), ctypes.byref(user)):
+            return None
+        to_int = lambda ft: (ft.dwHighDateTime << 32) | ft.dwLowDateTime
+        idle_t, total_t = to_int(idle), to_int(kernel) + to_int(user)
+        return (idle_t, total_t)
+    if sys_name == "Linux":
+        try:
+            parts = Path("/proc/stat").read_text(encoding="ascii").splitlines()[0].split()[1:]
+            vals = [int(x) for x in parts]
+            idle_t = vals[3] + (vals[4] if len(vals) > 4 else 0)
+            return (idle_t, sum(vals))
+        except Exception:
+            return None
+    return None
+
+
+def _sample_cpu_percent() -> float | None:
+    global _CPU_PREV_SAMPLE
+    cur = _read_cpu_ticks()
+    if cur is not None:
+        if _CPU_PREV_SAMPLE is None:
+            _CPU_PREV_SAMPLE = cur
+            time.sleep(0.12)
+            cur = _read_cpu_ticks() or cur
+        prev_idle, prev_total = _CPU_PREV_SAMPLE
+        _CPU_PREV_SAMPLE = cur
+        d_total = cur[1] - prev_total
+        d_idle = cur[0] - prev_idle
+        if d_total > 0:
+            return round(max(0.0, min(100.0, (1.0 - d_idle / d_total) * 100.0)), 1)
+        return 0.0
+    if platform.system() == "Darwin":
+        try:
+            out = subprocess.check_output(["ps", "-A", "-o", "%cpu"], text=True, timeout=1.5)
+            cpus = os.cpu_count() or 1
+            total = sum(float(x) for x in out.splitlines()[1:] if x.strip())
+            return round(max(0.0, min(100.0, total / cpus)), 1)
+        except Exception:
+            return None
+    return None
+
+
+def _sample_memory() -> tuple[float | None, float | None, float | None]:
+    sys_name = platform.system()
+    if sys_name == "Windows":
+        class _MEMORYSTATUSEX(ctypes.Structure):
+            _fields_ = [
+                ("dwLength", ctypes.c_uint32),
+                ("dwMemoryLoad", ctypes.c_uint32),
+                ("ullTotalPhys", ctypes.c_uint64),
+                ("ullAvailPhys", ctypes.c_uint64),
+                ("ullTotalPageFile", ctypes.c_uint64),
+                ("ullAvailPageFile", ctypes.c_uint64),
+                ("ullTotalVirtual", ctypes.c_uint64),
+                ("ullAvailVirtual", ctypes.c_uint64),
+                ("ullAvailExtendedVirtual", ctypes.c_uint64),
+            ]
+
+        st = _MEMORYSTATUSEX()
+        st.dwLength = ctypes.sizeof(_MEMORYSTATUSEX)
+        if not ctypes.windll.kernel32.GlobalMemoryStatusEx(ctypes.byref(st)):
+            return (None, None, None)
+        total_gb = st.ullTotalPhys / (1024 ** 3)
+        used_gb = max(0.0, (st.ullTotalPhys - st.ullAvailPhys) / (1024 ** 3))
+        pct = (used_gb / total_gb * 100.0) if total_gb > 0 else float(st.dwMemoryLoad)
+        return (round(pct, 1), round(used_gb, 1), round(total_gb, 1))
+    if sys_name == "Linux":
+        try:
+            info = {}
+            for line in Path("/proc/meminfo").read_text(encoding="ascii").splitlines():
+                k, _, rest = line.partition(":")
+                if k in ("MemTotal", "MemAvailable"):
+                    info[k] = int(rest.strip().split()[0]) * 1024
+            if "MemTotal" in info and "MemAvailable" in info and info["MemTotal"] > 0:
+                total_gb = info["MemTotal"] / (1024 ** 3)
+                used_gb = max(0.0, (info["MemTotal"] - info["MemAvailable"]) / (1024 ** 3))
+                return (round(used_gb / total_gb * 100.0, 1), round(used_gb, 1), round(total_gb, 1))
+        except Exception:
+            return (None, None, None)
+    if sys_name == "Darwin":
+        try:
+            total_b = int(subprocess.check_output(["sysctl", "-n", "hw.memsize"], text=True, timeout=1.5).strip())
+            vm = subprocess.check_output(["vm_stat"], text=True, timeout=1.5)
+            page_m = re.search(r"page size of (\d+) bytes", vm)
+            page_sz = int(page_m.group(1)) if page_m else 4096
+            counts = {}
+            for line in vm.splitlines():
+                m = re.match(r"^([^:]+):\s+(\d+)\.", line)
+                if m:
+                    counts[m.group(1).strip()] = int(m.group(2))
+            used_pages = counts.get("Pages active", 0) + counts.get("Pages wired down", 0) + counts.get("Pages occupied by compressor", 0)
+            total_gb = total_b / (1024 ** 3)
+            used_gb = min(total_gb, (used_pages * page_sz) / (1024 ** 3))
+            return (round(used_gb / total_gb * 100.0, 1), round(used_gb, 1), round(total_gb, 1))
+        except Exception:
+            return (None, None, None)
+    return (None, None, None)
+
+
+def _sample_gpu() -> dict | None:
+    if not _NVIDIA_SMI_PATH:
+        return None
+    try:
+        kwargs: dict = {"capture_output": True, "text": True, "timeout": 1.5}
+        if os.name == "nt":
+            kwargs["creationflags"] = getattr(subprocess, "CREATE_NO_WINDOW", 0x08000000)
+        res = subprocess.run(
+            [_NVIDIA_SMI_PATH, "--query-gpu=utilization.gpu,memory.used,memory.total,name", "--format=csv,noheader,nounits"],
+            **kwargs,
+        )
+        if res.returncode != 0 or not res.stdout.strip():
+            return None
+        parts = [p.strip() for p in res.stdout.strip().splitlines()[0].split(",")]
+        if len(parts) < 4:
+            return None
+        util = float(parts[0]) if parts[0] not in ("", "N/A", "[N/A]") else None
+        v_used = float(parts[1]) if parts[1] not in ("", "N/A", "[N/A]") else None
+        v_total = float(parts[2]) if parts[2] not in ("", "N/A", "[N/A]") else None
+        v_pct = round(v_used / v_total * 100.0, 1) if (v_used is not None and v_total and v_total > 0) else None
+        return {
+            "percent": round(util, 1) if util is not None else None,
+            "vram_used_mb": round(v_used) if v_used is not None else None,
+            "vram_total_mb": round(v_total) if v_total is not None else None,
+            "vram_percent": v_pct,
+            "name": ",".join(parts[3:]).strip(),
+        }
+    except Exception:
+        return None
+
+
+def _collect_system_metrics() -> dict:
+    global _METRICS_CACHE
+    with _METRICS_LOCK:
+        now = time.monotonic()
+        if _METRICS_CACHE[1] and (now - _METRICS_CACHE[0]) < 1.0:
+            return _METRICS_CACHE[1]
+        cpu_pct = _sample_cpu_percent()
+        mem_pct, mem_used, mem_total = _sample_memory()
+        gpu = _sample_gpu()
+        data = {
+            "cpu_percent": cpu_pct,
+            "mem_percent": mem_pct,
+            "mem_used_gb": mem_used,
+            "mem_total_gb": mem_total,
+            "gpu": gpu,
+        }
+        _METRICS_CACHE = (time.monotonic(), data)
+        return data
+
+
+def _prune_studio_tasks_locked(now: float) -> None:
+    stale = [tid for tid, t in _STUDIO_TASKS.items() if t["status"] != "running" and now - t["updated_at"] > 1800]
+    for tid in stale:
+        _STUDIO_TASKS.pop(tid, None)
+
+
+def _start_studio_task(kind: str, sid: str, initial_label: str, worker_fn) -> dict:
+    """Start or reuse an in-flight background studio task and return its initial snapshot."""
+    now = time.time()
+    with _STUDIO_TASKS_LOCK:
+        _prune_studio_tasks_locked(now)
+        for task in _STUDIO_TASKS.values():
+            if task["kind"] == kind and task["sid"] == sid and task["status"] == "running":
+                return dict(task)
+        tid = uuid.uuid4().hex[:16]
+        task = {
+            "task_id": tid,
+            "kind": kind,
+            "sid": sid,
+            "status": "running",
+            "stage": "init",
+            "label": initial_label,
+            "current": None,
+            "total": None,
+            "started_at": now,
+            "updated_at": now,
+            "result": None,
+            "error": None,
+        }
+        _STUDIO_TASKS[tid] = task
+        snap = dict(task)
+
+    def _on_progress(stage: str, label: str, current=None, total=None):
+        with _STUDIO_TASKS_LOCK:
+            t = _STUDIO_TASKS.get(tid)
+            if t and t["status"] == "running":
+                t["stage"] = stage
+                t["label"] = label
+                t["current"] = current
+                t["total"] = total
+                t["updated_at"] = time.time()
+
+    def _runner():
+        try:
+            result = worker_fn(_on_progress)
+            with _STUDIO_TASKS_LOCK:
+                t = _STUDIO_TASKS.get(tid)
+                if t:
+                    t["status"] = "done"
+                    t["result"] = result
+                    t["updated_at"] = time.time()
+        except Exception as exc:
+            logger.exception("Studio task %s (%s) failed for %s", kind, tid, sid)
+            with _STUDIO_TASKS_LOCK:
+                t = _STUDIO_TASKS.get(tid)
+                if t:
+                    t["status"] = "error"
+                    t["error"] = str(exc)
+                    t["updated_at"] = time.time()
+
+    threading.Thread(target=_runner, daemon=True).start()
+    return snap
+
+
+def _get_studio_task(tid: str) -> dict | None:
+    with _STUDIO_TASKS_LOCK:
+        task = _STUDIO_TASKS.get(tid)
+        return dict(task) if task else None
+
+
+def _run_align_lyrics(vdir: Path, raw_lyrics: str | None, on_progress=None) -> str:
+    py = _find_align_python()
+    if py and py != sys.executable:
+        proc = subprocess.Popen(
+            [py, str(UI_DIR / "align_lyrics.py"), str(vdir), "--json", "--progress"],
+            stdin=subprocess.PIPE,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+            encoding="utf-8",
+        )
+        assert proc.stdin and proc.stdout and proc.stderr
+        try:
+            proc.stdin.write(json.dumps({"raw_lyrics": raw_lyrics}, ensure_ascii=False))
+            proc.stdin.close()
+        except Exception:
+            pass
+        stderr_lines: list[str] = []
+
+        def _drain_stderr():
+            for line in proc.stderr:
+                s = line.strip()
+                if s.startswith("@@PROGRESS@@"):
+                    if on_progress:
+                        try:
+                            p = json.loads(s[len("@@PROGRESS@@"):])
+                            on_progress(p.get("stage") or "align", p.get("label") or "正在对齐歌词...", p.get("current"), p.get("total"))
+                        except Exception:
+                            pass
+                elif s:
+                    stderr_lines.append(s)
+
+        t_err = threading.Thread(target=_drain_stderr, daemon=True)
+        t_err.start()
+        try:
+            out_txt = proc.stdout.read()
+            proc.wait(timeout=180)
+        except subprocess.TimeoutExpired:
+            proc.kill()
+            raise RuntimeError("歌词对齐超时 (180s)")
+        finally:
+            t_err.join(timeout=2)
+        if proc.returncode != 0:
+            err_msg = stderr_lines[-1] if stderr_lines else "Alignment failed"
+            raise RuntimeError(err_msg)
+        lrc = json.loads(out_txt).get("lrc", "")
+    else:
+        if str(UI_DIR) not in sys.path:
+            sys.path.insert(0, str(UI_DIR))
+        from align_lyrics import align_lyrics_for_session
+
+        lrc = align_lyrics_for_session(vdir, raw_lyrics=raw_lyrics, on_progress=on_progress)
+    (vdir / "lyrics.lrc").write_text(lrc, encoding="utf-8")
+    return lrc
 
 
 def _no_proxy_json(url: str, method: str = "GET", data: bytes | None = None, timeout: float = 5.0):
@@ -55,20 +534,8 @@ def _no_proxy_json(url: str, method: str = "GET", data: bytes | None = None, tim
         return json.loads(raw.decode("utf-8")) if raw else {}
 
 
-def _touch_gpu_activity() -> None:
-    global _last_gpu_active
-    with _gpu_state_lock:
-        _last_gpu_active = time.monotonic()
-
-
-def _is_engine_busy(info: dict | None) -> bool:
-    if not isinstance(info, dict):
-        return False
-    return bool(info.get("busy") or info.get("running") or info.get("queued"))
-
-
 def _ensure_engine_awake() -> tuple[bool, str]:
-    """Wakes a sleeping/cold engine on demand, serialized so concurrent requests wake only once."""
+    """Wakes a cold engine on demand before forwarding GPU requests."""
     if not UPDATE_BRIDGE_URL:
         return True, ""
     with _engine_wake_lock:
@@ -78,24 +545,18 @@ def _ensure_engine_awake() -> tuple[bool, str]:
         except Exception:
             eng_state = None
         if eng_state == "running":
-            _touch_gpu_activity()
             return True, ""
         if eng_state is None:
-            # Fallback to backend readiness when the bridge status call briefly times out.
             try:
                 info = _no_proxy_json(f"{BACKEND_URL}/api/info", timeout=2.0)
-                if info.get("readiness") == "ready":
-                    _touch_gpu_activity()
-                    return True, ""
                 if info.get("readiness") != "cold":
                     return True, ""
             except Exception:
                 return True, ""
         logger.info("Lazy-waking ACE Music engine (state=%s)...", eng_state)
         try:
-            res = _no_proxy_json(f"{UPDATE_BRIDGE_URL}/engine/wake", method="POST", data=b"{}", timeout=240.0)
+            res = _no_proxy_json(f"{UPDATE_BRIDGE_URL}/engine/wake", method="POST", data=b"{}", timeout=1260.0)
             if isinstance(res, dict) and res.get("ok"):
-                _touch_gpu_activity()
                 return True, ""
             return False, str((res or {}).get("error") or "唤醒 ACE Music 引擎失败")
         except urllib.error.HTTPError as err:
@@ -106,39 +567,6 @@ def _ensure_engine_awake() -> tuple[bool, str]:
                 return False, f"唤醒失败 ({err.code})"
         except Exception as err:
             return False, f"唤醒 ACE Music 引擎失败：{err}"
-
-
-def _idle_sleep_loop() -> None:
-    """Puts the engine into zero-VRAM cold standby after IDLE_SLEEP_SECONDS of GPU inactivity."""
-    while True:
-        time.sleep(IDLE_CHECK_INTERVAL)
-        if not UPDATE_BRIDGE_URL:
-            return
-        with _gpu_state_lock:
-            idle_for = time.monotonic() - _last_gpu_active
-            in_flight = _in_flight_gpu
-        if in_flight > 0 or idle_for < IDLE_SLEEP_SECONDS:
-            continue
-        try:
-            info = _no_proxy_json(f"{BACKEND_URL}/api/info", timeout=3.0)
-        except Exception:
-            continue
-        if _is_engine_busy(info):
-            _touch_gpu_activity()
-            continue
-        if info.get("readiness") != "ready":
-            continue
-        try:
-            st = _no_proxy_json(f"{UPDATE_BRIDGE_URL}/engine/status", timeout=3.0)
-            if st.get("state") != "running":
-                continue
-        except Exception:
-            continue
-        logger.info("Engine idle for %.0fs; entering zero-VRAM cold standby...", idle_for)
-        try:
-            _no_proxy_json(f"{UPDATE_BRIDGE_URL}/engine/sleep", method="POST", data=b"{}", timeout=30.0)
-        except Exception as err:
-            logger.warning("Auto-sleep request failed: %s", err)
 
 
 def _setup_logger() -> logging.Logger:
@@ -723,6 +1151,8 @@ class StudioHandler(SimpleHTTPRequestHandler):
                 return self._send_json(HTTPStatus.OK, llm_assistant.save_profile(OUT_DIR, req))
             if path_only == "/api/studio/llm/config/activate":
                 return self._send_json(HTTPStatus.OK, llm_assistant.activate_profile(OUT_DIR, str(req.get("id") or "")))
+            if path_only == "/api/studio/llm/config/audio-profile":
+                return self._send_json(HTTPStatus.OK, llm_assistant.set_audio_profile(OUT_DIR, str(req.get("id") or "")))
             if path_only == "/api/studio/llm/config/delete":
                 return self._send_json(HTTPStatus.OK, llm_assistant.delete_profile(OUT_DIR, str(req.get("id") or "")))
             if path_only == "/api/studio/llm/models":
@@ -768,10 +1198,19 @@ class StudioHandler(SimpleHTTPRequestHandler):
                 vdir = OUT_DIR / "versions" / sid
                 if not vdir.is_dir():
                     return self._send_json(HTTPStatus.NOT_FOUND, {"error": "未找到音频目录"})
-                audio_path = self._ensure_upstream_audio(sid, "mp3")
-                if not audio_path or not audio_path.is_file():
+                audio_path, _ = self._ensure_upstream_audio(vdir, sid, "wav")
+                if not audio_path:
+                    return
+                if not audio_path.is_file():
                     return self._send_json(HTTPStatus.NOT_FOUND, {"error": "无法获取参考音频文件"})
-                res = llm_assistant.analyze_audio_style(OUT_DIR, sid, audio_path)
+                res = llm_assistant.analyze_audio_style(
+                    OUT_DIR,
+                    sid,
+                    audio_path,
+                    abc=str(req.get("abc") or ""),
+                    mode=str(req.get("mode") or "auto"),
+                    extract_lyrics=bool(req.get("extractLyrics")),
+                )
                 return self._send_json(HTTPStatus.OK, res)
             if path_only == "/api/studio/llm/analyze-media":
                 res = llm_assistant.analyze_media_for_song(
@@ -785,6 +1224,25 @@ class StudioHandler(SimpleHTTPRequestHandler):
                 res = llm_assistant.format_lyrics_for_model(
                     OUT_DIR,
                     str(req.get("lyrics") or ""),
+                    target_model=str(req.get("targetModel") or "flash"),
+                )
+                return self._send_json(HTTPStatus.OK, res)
+            if path_only == "/api/studio/llm/optimize-prompts":
+                res = llm_assistant.optimize_prompts(
+                    OUT_DIR,
+                    caption=str(req.get("caption") or ""),
+                    lyrics=str(req.get("lyrics") or ""),
+                    target=str(req.get("target") or "caption"),
+                    target_model=str(req.get("targetModel") or "flash"),
+                )
+                return self._send_json(HTTPStatus.OK, res)
+            if path_only == "/api/studio/llm/rewrite-style":
+                res = llm_assistant.rewrite_style_prompt(
+                    OUT_DIR,
+                    caption=str(req.get("caption") or ""),
+                    lyrics=str(req.get("lyrics") or ""),
+                    options=req.get("options") if isinstance(req.get("options"), dict) else {},
+                    sync_lyrics=bool(req.get("syncLyrics")),
                     target_model=str(req.get("targetModel") or "flash"),
                 )
                 return self._send_json(HTTPStatus.OK, res)
@@ -808,30 +1266,17 @@ class StudioHandler(SimpleHTTPRequestHandler):
         vdir = OUT_DIR / "versions" / sid
         if not vdir.is_dir():
             return self._send_json(HTTPStatus.NOT_FOUND, {"error": "Session directory not found"})
+        raw_lyrics = req.get("lyrics") or None
+        if req.get("async"):
+            snap = _start_studio_task(
+                "align_lyrics",
+                sid,
+                "正在准备歌词对齐...",
+                lambda cb: {"id": sid, "lrc": _run_align_lyrics(vdir, raw_lyrics, on_progress=cb)},
+            )
+            return self._send_json(HTTPStatus.ACCEPTED, snap)
         try:
-            raw_lyrics = req.get("lyrics") or None
-            py = _find_align_python()
-            if py and py != sys.executable:
-                res = subprocess.run(
-                    [py, str(UI_DIR / "align_lyrics.py"), str(vdir), "--json"],
-                    input=json.dumps({"raw_lyrics": raw_lyrics}, ensure_ascii=False),
-                    text=True,
-                    capture_output=True,
-                    encoding="utf-8",
-                    timeout=180,
-                )
-                if res.returncode != 0:
-                    err_msg = (res.stderr or res.stdout or "").strip().splitlines()[-1:] or ["Alignment failed"]
-                    logger.error("Align lyrics failed for %s (rc=%s): %s", sid, res.returncode, err_msg[0])
-                    return self._send_json(HTTPStatus.INTERNAL_SERVER_ERROR, {"error": err_msg[0]})
-                lrc = json.loads(res.stdout).get("lrc", "")
-            else:
-                if str(UI_DIR) not in sys.path:
-                    sys.path.insert(0, str(UI_DIR))
-                from align_lyrics import align_lyrics_for_session
-
-                lrc = align_lyrics_for_session(vdir, raw_lyrics=raw_lyrics)
-            (vdir / "lyrics.lrc").write_text(lrc, encoding="utf-8")
+            lrc = _run_align_lyrics(vdir, raw_lyrics)
             return self._send_json(HTTPStatus.OK, {"id": sid, "lrc": lrc})
         except Exception as exc:
             logger.exception("Align lyrics exception for %s", sid)
@@ -939,6 +1384,17 @@ class StudioHandler(SimpleHTTPRequestHandler):
         wav_cache, _ = self._ensure_upstream_audio(vdir, sid, "wav")
         if not wav_cache:
             return
+        if req.get("async"):
+            def _worker(cb):
+                if str(UI_DIR) not in sys.path:
+                    sys.path.insert(0, str(UI_DIR))
+                from separate_stems import separate_stems_for_session
+
+                stems = separate_stems_for_session(vdir, wav_cache, on_progress=cb)
+                return {"id": sid, "stems": stems}
+
+            snap = _start_studio_task("stems", sid, "正在准备音轨分离...", _worker)
+            return self._send_json(HTTPStatus.ACCEPTED, snap)
         try:
             if str(UI_DIR) not in sys.path:
                 sys.path.insert(0, str(UI_DIR))
@@ -1396,8 +1852,6 @@ class StudioHandler(SimpleHTTPRequestHandler):
             try:
                 info = json.loads(raw.decode("utf-8"))
                 if isinstance(info, dict):
-                    if _is_engine_busy(info):
-                        _touch_gpu_activity()
                     readiness = info.get("readiness")
                     if readiness == "ready":
                         for k in _LAST_META_KEYS:
@@ -1491,6 +1945,8 @@ class StudioHandler(SimpleHTTPRequestHandler):
             return self._proxy_update_bridge("GET", "/check")
         if path_only == "/api/studio/audiocpp/status":
             return self._proxy_update_bridge("GET", "/audiocpp/status")
+        if path_only == "/api/studio/models/precisions":
+            return self._proxy_update_bridge("GET", "/models/precisions")
         if path_only == "/api/studio-config":
             payload = json.dumps(
                 {
@@ -1548,12 +2004,22 @@ class StudioHandler(SimpleHTTPRequestHandler):
             if not wav.is_file():
                 return self._send_json(HTTPStatus.NOT_FOUND, {"error": "修复音频文件不存在或已清理"})
             return self._serve_file_with_range(wav, "audio/wav", f'attachment; filename="{sid}-repaired-{pid}.wav"')
+        task_m = _STUDIO_TASK_RE.fullmatch(path_only)
+        if task_m:
+            task = _get_studio_task(task_m[1])
+            if not task:
+                return self._send_json(HTTPStatus.NOT_FOUND, {"error": "Task not found"})
+            return self._send_json(HTTPStatus.OK, task)
         if self.path.split("?", 1)[0] == "/api/studio/llm/config":
             return self._send_json(HTTPStatus.OK, llm_assistant.get_masked_config(OUT_DIR))
         if self.path.split("?", 1)[0] == "/api/studio/logs":
             return self._handle_get_logs()
         if self.path.split("?", 1)[0] == "/api/studio/loras":
             return self._handle_get_loras()
+        if path_only == "/api/studio/engine/stage":
+            return self._send_json(HTTPStatus.OK, _parse_engine_load_stage(OUT_DIR / "logs" / "desktop-engine.log"))
+        if path_only == "/api/studio/system/metrics":
+            return self._send_json(HTTPStatus.OK, _collect_system_metrics())
         if path_only == "/immersive" or path_only.startswith("/immersive/"):
             rel = path_only[len("/immersive"):].lstrip("/") or "index.html"
             root_dir = IMMERSIVE_DIR.resolve()
@@ -1652,13 +2118,9 @@ class StudioHandler(SimpleHTTPRequestHandler):
         path_only = self.path.split("?", 1)[0]
         if path_only == "/api/studio/navigate/launcher":
             return self._proxy_update_bridge("POST", "/navigate/launcher")
-        if path_only == "/api/studio/engine/sleep":
-            return self._proxy_update_bridge("POST", "/engine/sleep", timeout=30)
         if path_only == "/api/studio/engine/wake":
             with _engine_wake_lock:
-                res = self._proxy_update_bridge("POST", "/engine/wake", timeout=240)
-            _touch_gpu_activity()
-            return res
+                return self._proxy_update_bridge("POST", "/engine/wake", timeout=1260)
         if path_only == "/api/studio/app-update/install":
             return self._proxy_update_bridge("POST", "/install")
         if path_only == "/api/studio/app-update/open-release":
@@ -1724,19 +2186,9 @@ class StudioHandler(SimpleHTTPRequestHandler):
                 _mark_custom_cover(cover_m[1])
             return
         if _GPU_WAKE_RE.fullmatch(path_only):
-            global _in_flight_gpu
-            with _gpu_state_lock:
-                _in_flight_gpu += 1
-            try:
-                ok, err = _ensure_engine_awake()
-                if not ok:
-                    return self._send_json(HTTPStatus.BAD_GATEWAY, {"error": err})
-                _touch_gpu_activity()
-                return self._proxy()
-            finally:
-                with _gpu_state_lock:
-                    _in_flight_gpu = max(0, _in_flight_gpu - 1)
-                _touch_gpu_activity()
+            ok, err = _ensure_engine_awake()
+            if not ok:
+                return self._send_json(HTTPStatus.SERVICE_UNAVAILABLE, {"error": err})
         return self._proxy() if self._should_proxy() else self.send_error(HTTPStatus.NOT_FOUND)
 
     def do_PUT(self):
@@ -1755,8 +2207,6 @@ class StudioHandler(SimpleHTTPRequestHandler):
 def main():
     # Self-check: ensure index.html exists before binding.
     assert (UI_DIR / "index.html").is_file(), f"Missing {UI_DIR / 'index.html'}"
-    if UPDATE_BRIDGE_URL:
-        threading.Thread(target=_idle_sleep_loop, name="idle-sleep", daemon=True).start()
     server = ThreadingHTTPServer((UI_HOST, UI_PORT), StudioHandler)
     logger.info("Ace-Music-Studio UI starting on http://%s:%s -> %s", UI_HOST, UI_PORT, BACKEND_URL)
     print(f"Ace-Music-Studio UI running at http://{UI_HOST}:{UI_PORT} -> {BACKEND_URL}", flush=True)

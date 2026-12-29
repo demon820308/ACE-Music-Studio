@@ -1,13 +1,12 @@
 // Same-origin bridge connecting ACE Music Studio's shared #audio, library, and lyrics
 // to YoYo-RVC-Cover's pre-built Folia immersive renderer iframe (/immersive/index.html).
-// Entering immersive mode auto-sleeps the inference engine (deferred while generating);
-// exiting NEVER wakes the engine.
-import { $, state, api, audio, toast, isEngineSleeping, SVG_VOL, SVG_MUTE } from "/core.js";
+// Entering or exiting immersive mode leaves the inference engine state unchanged.
+import { $, state, api, audio, toast, SVG_VOL, SVG_MUTE } from "/core.js";
 import { t, getLocale } from "/i18n.js";
-import { refreshStatus } from "/settings.js";
 import { filteredSessions, loadLibrary } from "/library.js";
 import { loadLlmConfig } from "/llm.js";
 import { playSession, playAudioSafe, parseLyricsTimeline, loadLyricCal, saveLyricCal } from "/player-detail.js";
+import { runStudioTask } from "/composer.js";
 
 const LOOP_KEY = "acemusic_imm_loop";
 const FIA_KEY = "acemusic_imm_fia_v1";
@@ -26,8 +25,6 @@ let hideTimer = 0;
 let frameLoaded = false;
 let lastMediaMetaKey = "";
 let loopMode = "all";
-let pendingAutoSleep = false;
-let sleepInFlight = false;
 let alignActiveId = "";
 
 let studioLlmSig = "";
@@ -347,32 +344,6 @@ function getTrackDuration(s) {
   return Number(s?.seconds || s?.duration || 0);
 }
 
-function hasBusyGeneration() {
-  return Boolean(state.isRunning) || state.sessions.some((s) => s.status === "running" || s.status === "queued");
-}
-
-async function requestAutoSleep() {
-  if (hasBusyGeneration()) {
-    if (!pendingAutoSleep) {
-      pendingAutoSleep = true;
-      toast(t("immersive.sleepPendingToast"), "info");
-    }
-    return;
-  }
-  pendingAutoSleep = false;
-  if (isEngineSleeping() || sleepInFlight) return;
-  sleepInFlight = true;
-  try {
-    await api("/api/studio/engine/sleep", {});
-    await refreshStatus();
-    toast(t("immersive.sleepDoneToast"), "ok");
-  } catch {
-    // Pure local mode or sleep bridge unavailable; stay silently usable.
-  } finally {
-    sleepInFlight = false;
-  }
-}
-
 function syncMediaSession() {
   if (typeof navigator === "undefined" || !("mediaSession" in navigator)) return;
   const ms = navigator.mediaSession;
@@ -625,7 +596,9 @@ function installBridge() {
       alignActiveId = id;
       notifySubscribers();
       try {
-        const res = await api("/api/studio/align-lyrics", { id, lyrics: raw });
+        const res = await runStudioTask("/api/studio/align-lyrics", { id, lyrics: raw }, {
+          fallbackLabel: "正在准备歌词对齐...",
+        });
         if (res?.lrc) {
           lyricsCache.set(id, res.lrc);
           if (fiaCache.delete(id)) persistFiaCache();
@@ -697,7 +670,6 @@ export function openImmersive() {
     void ensureTrackLyrics(getCurrentTrackId(), { force: true });
   }
 
-  void requestAutoSleep();
   notifySubscribers();
 }
 
@@ -705,7 +677,6 @@ export function closeImmersive() {
   const view = $("immersive-view");
   if (!view || !state.immersiveOpen) return;
   void syncImmersiveLlmToStudio();
-  pendingAutoSleep = false;
   state.immersiveOpen = false;
   view.classList.remove("open");
   view.setAttribute("aria-hidden", "true");
@@ -765,12 +736,6 @@ export function initImmersivePlayer() {
     lyricsCache.set(id, String(e.detail.lyrics || "").trim());
     if (e.detail.clearFia && fiaCache.delete(id)) persistFiaCache();
     if (getCurrentTrackId() === id) notifySubscribers();
-  });
-
-  window.addEventListener("studio-engine-status", () => {
-    if (state.immersiveOpen && pendingAutoSleep && !hasBusyGeneration()) {
-      void requestAutoSleep();
-    }
   });
 
   window.addEventListener("studio-llm-changed", (e) => {

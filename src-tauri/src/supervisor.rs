@@ -9,6 +9,13 @@ use std::time::{Duration, Instant};
 use crate::config::StudioConfig;
 use crate::platform::{self, process::ManagedProcess};
 
+#[derive(Debug, Clone, Serialize, PartialEq, Eq)]
+pub struct LmPrecisionStatus {
+    pub id: String,
+    pub dir_name: String,
+    pub installed: bool,
+}
+
 #[derive(Debug, Clone, Serialize)]
 pub struct EnvironmentCheck {
     pub data_dir: Option<PathBuf>,
@@ -17,8 +24,43 @@ pub struct EnvironmentCheck {
     pub python_path: Option<PathBuf>,
     pub ui_server_path: Option<PathBuf>,
     pub models_ready: bool,
+    pub lm_precisions: Vec<LmPrecisionStatus>,
     pub expected_asset: Result<String, String>,
     pub missing_items: Vec<String>,
+}
+
+const LM_PRECISION_DIRS: &[(&str, &str)] = &[
+    ("bf16", "lm"),
+    ("mxfp8", "lm-mxfp8"),
+    ("fp8", "lm-fp8"),
+    ("int8", "lm-int8"),
+    ("int4", "lm-int4"),
+];
+
+fn is_non_empty_file(path: &Path) -> bool {
+    fs::metadata(path)
+        .map(|m| m.is_file() && m.len() > 0)
+        .unwrap_or(false)
+}
+
+fn is_lm_dir_installed(dir: &Path) -> bool {
+    let has_weights = is_non_empty_file(&dir.join("model.safetensors"))
+        || is_non_empty_file(&dir.join("model.safetensors.index.json"));
+    has_weights
+        && is_non_empty_file(&dir.join("config.json"))
+        && is_non_empty_file(&dir.join("tokenizer.json"))
+        && is_non_empty_file(&dir.join("loop").join("weights.safetensors"))
+}
+
+pub fn inspect_lm_precisions(models_dir: &Path) -> Vec<LmPrecisionStatus> {
+    LM_PRECISION_DIRS
+        .iter()
+        .map(|(id, dir_name)| LmPrecisionStatus {
+            id: (*id).to_string(),
+            dir_name: (*dir_name).to_string(),
+            installed: is_lm_dir_installed(&models_dir.join(dir_name)),
+        })
+        .collect()
 }
 
 pub struct StopReport {
@@ -94,6 +136,14 @@ impl ServiceSupervisor {
                 python_path: None,
                 ui_server_path: None,
                 models_ready: false,
+                lm_precisions: LM_PRECISION_DIRS
+                    .iter()
+                    .map(|(id, dir_name)| LmPrecisionStatus {
+                        id: (*id).to_string(),
+                        dir_name: (*dir_name).to_string(),
+                        installed: false,
+                    })
+                    .collect(),
                 expected_asset,
                 missing_items: vec!["尚未选择数据目录（用于存放模型与作品，建议避开系统盘）".to_string()],
             };
@@ -106,6 +156,7 @@ impl ServiceSupervisor {
         let models_dir = cfg.resolved_models_dir().unwrap_or_else(|| data_dir.join("models"));
         let models_ready = models_dir.join("dit").join("weights.safetensors").is_file()
             && models_dir.join("decoder").join("weights.safetensors").is_file();
+        let lm_precisions = inspect_lm_precisions(&models_dir);
 
         let mut missing_items = Vec::new();
         if !engine_exists {
@@ -128,6 +179,7 @@ impl ServiceSupervisor {
             python_path,
             ui_server_path,
             models_ready,
+            lm_precisions,
             expected_asset,
             missing_items,
         }
@@ -258,6 +310,7 @@ impl ServiceSupervisor {
                 .arg("--out")
                 .arg(&out_dir)
                 .env("ACEMUSIC_DEFER_MODELS", "1");
+            apply_engine_launch_options(&mut cold_cmd, cfg);
             apply_portable_env(&mut cold_cmd, &data_dir, &out_dir, cfg);
             attach_log(&mut cold_cmd, &logs_dir.join("desktop-engine.log"));
             let managed = ManagedProcess::spawn(cold_cmd)?;
@@ -364,70 +417,6 @@ impl ServiceSupervisor {
                 ));
             }
         }
-        Ok(())
-    }
-
-    /// Stops GPU inference workers and brings up a zero-VRAM cold acemusic shell so the library stays online.
-    pub fn sleep_engine(&mut self, cfg: &StudioConfig) -> Result<(), String> {
-        let Some(data_dir) = cfg.data_dir.clone() else {
-            return Err("未配置数据目录".into());
-        };
-        let os = platform::current_os();
-        let engine_path = platform::paths::engine_path_in(&data_dir, os);
-        if !engine_path.is_file() {
-            return Err("推理引擎可执行文件缺失".into());
-        }
-        let models_dir = cfg.resolved_models_dir().unwrap_or_else(|| data_dir.join("models"));
-        let out_dir = cfg.resolved_out_dir().unwrap_or_else(|| data_dir.join("output"));
-        let logs_dir = out_dir.join("logs");
-        let _ = fs::create_dir_all(&logs_dir);
-
-        if self.engine_sleeping && self.cold_engine_process.is_some() && tcp_port_open(cfg.backend_port) {
-            return Ok(());
-        }
-
-        // Stop any previously managed cold shell or resident GPU service and wait for the port to close.
-        self.stop_cold_engine_only();
-        if tcp_port_open(cfg.backend_port) {
-            let mut cmd = Command::new(&engine_path);
-            cmd.arg("service").arg("stop");
-            cmd.env("ACEMUSIC_HOST", cfg.backend_url());
-            #[cfg(windows)]
-            {
-                use std::os::windows::process::CommandExt;
-                cmd.creation_flags(0x0800_0000);
-            }
-            let _ = cmd.status();
-            let start = Instant::now();
-            while tcp_port_open(cfg.backend_port) && start.elapsed() < Duration::from_secs(15) {
-                std::thread::sleep(Duration::from_millis(200));
-            }
-            if tcp_port_open(cfg.backend_port) {
-                return Err("推理引擎未能按时释放显存并停止".into());
-            }
-        }
-
-        // Relaunch acemusic as a zero-VRAM cold HTTP/library server.
-        let mut cold_cmd = Command::new(&engine_path);
-        cold_cmd
-            .arg("serve")
-            .arg("--port")
-            .arg(cfg.backend_port.to_string())
-            .arg("--models")
-            .arg(&models_dir)
-            .arg("--out")
-            .arg(&out_dir)
-            .env("ACEMUSIC_DEFER_MODELS", "1");
-        apply_portable_env(&mut cold_cmd, &data_dir, &out_dir, cfg);
-        attach_log(&mut cold_cmd, &logs_dir.join("desktop-engine.log"));
-        let managed = ManagedProcess::spawn(cold_cmd)?;
-        self.cold_engine_process = Some(managed);
-        if !wait_for_port(cfg.backend_port, Duration::from_secs(10)) {
-            self.stop_cold_engine_only();
-            return Err("冷待机服务启动超时".into());
-        }
-
-        self.engine_sleeping = true;
         Ok(())
     }
 
@@ -712,6 +701,7 @@ fn start_engine_daemon(
         .arg(models_dir)
         .arg("--out")
         .arg(out_dir);
+    apply_engine_launch_options(&mut engine_cmd, cfg);
     apply_portable_env(&mut engine_cmd, data_dir, out_dir, cfg);
     let engine_log_path = logs_dir.join("desktop-engine.log");
     attach_log(&mut engine_cmd, &engine_log_path);
@@ -859,6 +849,33 @@ pub(crate) fn register_sheetsage2_if_needed(
     let _ = reg_cmd.status();
 }
 
+fn apply_engine_launch_options(cmd: &mut Command, cfg: &StudioConfig) {
+    if cfg.launch_mode == "manual" {
+        if cfg.staged {
+            cmd.arg("--staged");
+        }
+        if let Some(prec) = &cfg.lm_precision {
+            if !prec.is_empty() {
+                cmd.arg("--precision").arg(prec);
+            }
+        }
+        if let Some(util) = &cfg.gpu_memory_utilization {
+            if !util.is_empty() {
+                cmd.arg("--gpu-memory-utilization").arg(util);
+            }
+        }
+        if let Some(kv_mib) = cfg.kv_cache_memory_mib {
+            cmd.arg("--kv-cache-memory-bytes")
+                .arg((kv_mib * 1024 * 1024).to_string());
+        }
+        cmd.env("ACEMUSIC_LOW_VRAM", if cfg.low_vram { "1" } else { "0" })
+            .env("ACEMUSIC_SPLIT_VOCAB", if cfg.split_vocab { "1" } else { "0" })
+            .env("ACEMUSIC_DECODER_HALF", if cfg.decoder_half { "1" } else { "0" });
+    } else if cfg.model_load_mode != "resident" {
+        cmd.arg("--staged");
+    }
+}
+
 fn apply_portable_env(cmd: &mut Command, data_dir: &Path, out_dir: &Path, cfg: &StudioConfig) {
     cmd.env("ACEMUSIC_APP_VERSION", env!("CARGO_PKG_VERSION"))
         .env("ACEMUSIC_BACKEND_PORT", cfg.backend_port.to_string())
@@ -874,8 +891,10 @@ fn apply_portable_env(cmd: &mut Command, data_dir: &Path, out_dir: &Path, cfg: &
     if let Some(proxy) = &cfg.http_proxy {
         cmd.env("HTTP_PROXY", proxy).env("HTTPS_PROXY", proxy);
     }
-    if let Some(vram) = &cfg.audio_vram_gib {
-        cmd.env("ACEMUSIC_AUDIO_VRAM_GIB", vram);
+    if cfg.launch_mode != "manual" || cfg.low_vram {
+        if let Some(vram) = &cfg.audio_vram_gib {
+            cmd.env("ACEMUSIC_AUDIO_VRAM_GIB", vram);
+        }
     }
     if let Some(server) = crate::audiocpp::resolve_server_path(cfg) {
         cmd.env("ACEMUSIC_AUDIOCPP_SERVER", server);
@@ -1035,5 +1054,39 @@ mod tests {
         );
 
         let _ = fs::remove_file(&path);
+    }
+
+    #[test]
+    fn inspect_lm_precisions_detects_installed_and_incomplete() {
+        let root = std::env::temp_dir().join(format!(
+            "acemusic-lm-prec-test-{}",
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let bf16_dir = root.join("lm");
+        fs::create_dir_all(bf16_dir.join("loop")).unwrap();
+        fs::write(bf16_dir.join("model.safetensors"), b"weights").unwrap();
+        fs::write(bf16_dir.join("config.json"), b"{}").unwrap();
+        fs::write(bf16_dir.join("tokenizer.json"), b"{}").unwrap();
+        fs::write(bf16_dir.join("loop").join("weights.safetensors"), b"loop").unwrap();
+
+        // Incomplete int8 dir (missing loop/weights.safetensors) must not report installed.
+        let int8_dir = root.join("lm-int8");
+        fs::create_dir_all(&int8_dir).unwrap();
+        fs::write(int8_dir.join("model.safetensors"), b"weights").unwrap();
+        fs::write(int8_dir.join("config.json"), b"{}").unwrap();
+        fs::write(int8_dir.join("tokenizer.json"), b"{}").unwrap();
+
+        let statuses = super::inspect_lm_precisions(&root);
+        let find = |id: &str| statuses.iter().find(|s| s.id == id).unwrap().installed;
+        assert!(find("bf16"));
+        assert!(!find("int8"));
+        assert!(!find("fp8"));
+        assert!(!find("int4"));
+        assert!(!find("mxfp8"));
+
+        let _ = fs::remove_dir_all(&root);
     }
 }

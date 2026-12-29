@@ -1,4 +1,4 @@
-import { state, $, activeModel, MODEL_LABELS, supportsReference, isEngineSleeping, startEngineBootPoll, showError, fmtTime, SOURCE_LABEL, closeAllModals, onModalClose, openModal, api, SONG_DRAG_TYPE, isWholeSongModel, supportsStreaming, showDialog, toast, triggerDownload } from "/core.js";
+import { state, $, activeModel, MODEL_LABELS, supportsReference, isEngineSleeping, startEngineBootPoll, showError, fmtTime, SOURCE_LABEL, closeAllModals, closeModal, onModalClose, openModal, api, SONG_DRAG_TYPE, isWholeSongModel, supportsStreaming, showDialog, toast, triggerDownload } from "/core.js";
 import { t } from "/i18n.js";
 import { syncYue2CoverState, openSettingsModal, refreshStatus } from "/settings.js";
 import { applyMashupSelection, openScoreUploadModal, renderMashupChips, openMediaSongModal, handleScoreUploadFile } from "/score-tools.js";
@@ -12,15 +12,10 @@ import { decodeLyricsBuffer, convertLyricsToModelFormat } from "/lyrics-format.j
 function syncCoverStyleUI() {
   const ref = state.reference;
   const hasRef = state.mode !== "inspire" && Boolean(ref);
-  const locked = hasRef && state.coverLockStyle;
 
   if ($("style-section")) {
     $("style-section").hidden = false;
-    $("style-section").classList.toggle("is-locked", locked);
   }
-  if ($("caption")) $("caption").readOnly = locked;
-  if ($("cover-lock-wrap")) $("cover-lock-wrap").hidden = !hasRef;
-  if ($("cover-lock-style")) $("cover-lock-style").checked = locked;
   if ($("cover-lyrics-tools")) $("cover-lyrics-tools").hidden = !hasRef;
   if ($("cover-lyrics-hint")) $("cover-lyrics-hint").hidden = !hasRef;
   if ($("btn-restore-ref-lyrics")) $("btn-restore-ref-lyrics").hidden = !ref?.origLyrics;
@@ -32,31 +27,125 @@ function syncCoverStyleUI() {
   }
 
   const badge = $("cover-style-badge");
-  const analyzeBtn = $("btn-analyze-ref-style");
   if (!hasRef) {
     if (badge) badge.hidden = true;
-    if (analyzeBtn) analyzeBtn.hidden = true;
     return;
   }
   if (badge) {
     badge.hidden = false;
-    if (locked) {
-      badge.textContent = ref.styleSource === "direct" ? "已锁定原声参考" : "已锁定原曲风格";
-    } else if (ref.styleSource === "library") {
+    if (ref.styleSource === "library") {
       badge.textContent = "已填入原曲风格";
     } else if (ref.styleSource === "cache") {
-      badge.textContent = "已填入 AI 反推风格";
+      if (ref.analysisSource === "audio_llm") badge.textContent = "已填入音频精析风格";
+      else if (ref.analysisSource === "llm_text") badge.textContent = "已填入乐理推断风格";
+      else badge.textContent = "已填入 AI 反推风格";
     } else if (ref.direct || activeModel() === "ace-step-1.5") {
       badge.textContent = "原声波形参考";
     } else {
       badge.textContent = "外部参考音频";
     }
   }
-  if (analyzeBtn) {
-    const canAnalyze = ref.styleSource === "external" || ref.styleSource === "cache";
-    analyzeBtn.hidden = !canAnalyze || locked;
-    analyzeBtn.textContent = ref.styleSource === "cache" ? "重新反推" : "AI 反推风格";
+  renderRefAnalysisSummary(ref);
+}
+
+function renderRefAnalysisSummary(ref) {
+  const el = $("ref-analysis-summary");
+  if (!el) return;
+  if (!ref || state.mode === "inspire") {
+    el.hidden = true;
+    el.innerHTML = "";
+    return;
   }
+  const chips = [];
+  if (ref.analysisSource === "audio_llm") chips.push({ text: "音频精析", cls: "src-audio" });
+  else if (ref.analysisSource === "llm_text") chips.push({ text: "乐理推断", cls: "src-text" });
+  else if (ref.analysisSource === "local") chips.push({ text: "本地乐理", cls: "" });
+  if (ref.styleSummary) chips.push({ text: ref.styleSummary, cls: "" });
+  if (ref.origBpm && !String(ref.styleSummary || "").includes(`${ref.origBpm}`)) chips.push({ text: `${ref.origBpm} BPM`, cls: "" });
+  if (ref.origKeyscale && !String(ref.styleSummary || "").includes(ref.origKeyscale)) chips.push({ text: ref.origKeyscale, cls: "" });
+  if (ref.origTimesig && !String(ref.styleSummary || "").includes(ref.origTimesig)) chips.push({ text: ref.origTimesig, cls: "" });
+  if (ref.origLanguage) chips.push({ text: `语种:${ref.origLanguage}`, cls: "" });
+  if (ref.hasVocal === false) chips.push({ text: "纯音乐", cls: "" });
+
+  const hasSections = Array.isArray(ref.styleSections) && ref.styleSections.length > 0;
+  if (!chips.length && !hasSections && !ref.styleNote) {
+    el.hidden = true;
+    el.innerHTML = "";
+    return;
+  }
+  el.innerHTML = "";
+  for (const c of chips) {
+    const span = document.createElement("span");
+    span.className = `ref-analysis-chip${c.cls ? ` ${c.cls}` : ""}`;
+    span.textContent = c.text;
+    el.appendChild(span);
+  }
+  if (hasSections) {
+    const btn = document.createElement("button");
+    btn.type = "button";
+    btn.className = "mini-tag";
+    btn.textContent = `应用段落骨架 (${ref.styleSections.length})`;
+    btn.onclick = () => {
+      const ta = $("lyrics");
+      if (!ta) return;
+      ta.value = `${ref.styleSections.join("\n\n")}\n`;
+      ta.focus();
+    };
+    el.appendChild(btn);
+  }
+  if (ref.styleNote) {
+    const note = document.createElement("div");
+    note.className = "ref-analysis-note";
+    note.textContent = ref.styleNote;
+    el.appendChild(note);
+  }
+  el.hidden = false;
+}
+
+function applyRefAnalysisResult(ref, res, overwrite = false) {
+  if (!res || state.reference !== ref) return;
+  if (res.source) ref.analysisSource = res.source;
+  if (res.summary) ref.styleSummary = res.summary;
+  ref.styleNote = res.note || "";
+  if (res.bpm) ref.origBpm = res.bpm;
+  if (res.keyscale) ref.origKeyscale = res.keyscale;
+  if (res.timesignature) ref.origTimesig = res.timesignature;
+  if (res.language) ref.origLanguage = res.language;
+  if (res.plan_caption) ref.origPlanCaption = res.plan_caption;
+  if (res.hasVocal !== undefined && res.hasVocal !== null) ref.hasVocal = res.hasVocal;
+  if (Array.isArray(res.sections) && res.sections.length) ref.styleSections = res.sections;
+  if (res.caption) {
+    ref.origCaption = res.caption;
+    ref.styleSource = "cache";
+    if (overwrite || !$("caption").value.trim()) {
+      $("caption").value = res.caption;
+      syncStyleChips();
+    }
+  }
+  if ($("plan_caption") && res.plan_caption && (overwrite || !$("plan_caption").value.trim())) {
+    $("plan_caption").value = res.plan_caption;
+  }
+  if ($("bpm") && ref.origBpm && (overwrite || !$("bpm").value)) $("bpm").value = String(ref.origBpm);
+  if ($("keyscale") && ref.origKeyscale && (overwrite || !$("keyscale").value.trim())) $("keyscale").value = ref.origKeyscale;
+  if ($("timesignature") && ref.origTimesig && (overwrite || !$("timesignature").value.trim())) $("timesignature").value = ref.origTimesig;
+  if ($("language") && ref.origLanguage && (overwrite || !$("language").value)) $("language").value = ref.origLanguage;
+  if (res.lyrics && !ref.origLyrics) {
+    ref.origLyrics = res.lyrics;
+    if (!$("lyrics").value.trim()) $("lyrics").value = res.lyrics;
+  }
+  syncCoverStyleUI();
+}
+
+async function runLocalRefAnalysis(ref) {
+  if (!ref?.id) return;
+  try {
+    const res = await api("/api/studio/llm/analyze-audio", {
+      id: ref.id,
+      abc: ref.abc || "",
+      mode: "local",
+    });
+    if (state.reference === ref) applyRefAnalysisResult(ref, res, false);
+  } catch { /* silent best-effort L1 analysis */ }
 }
 
 export function setMode(mode) {
@@ -87,6 +176,7 @@ export function setMode(mode) {
   if ($("output-mode-row")) $("output-mode-row").hidden = isRetake;
   syncCoverStyleUI();
   syncYue2CoverState();
+  syncInspireLangUI();
   syncIdleProgress();
   try { localStorage.setItem("acemusic_mode", mode); } catch {}
 }
@@ -328,15 +418,6 @@ $("quick-inst").onclick = () => {
   ta.focus();
 };
 
-$("cover-lock-style").onchange = (e) => {
-  state.coverLockStyle = e.target.checked;
-  if (state.coverLockStyle && state.reference?.origCaption && !$("caption").value.trim()) {
-    $("caption").value = state.reference.origCaption;
-    syncStyleChips();
-  }
-  syncCoverStyleUI();
-};
-
 $("btn-clear-keep-tags").onclick = () => {
   const src = $("lyrics").value.trim() || state.reference?.origLyrics || "";
   const tags = src.split(/\r?\n/).map((l) => l.trim()).filter((l) => /^\[[^\]]+\]$/.test(l));
@@ -352,34 +433,466 @@ $("btn-restore-ref-lyrics").onclick = () => {
   }
 };
 
-$("btn-analyze-ref-style").onclick = async () => {
-  const ref = state.reference;
-  if (!ref?.id) return;
-  const btn = $("btn-analyze-ref-style");
-  const prevText = btn.textContent;
-  btn.disabled = true;
-  btn.textContent = "AI 分析中...";
-  showError("");
-  try {
-    const res = await api("/api/studio/llm/analyze-audio", { id: ref.id });
-    if (state.reference !== ref) return;
-    ref.origCaption = res.caption || "";
-    ref.styleSummary = res.summary || res.caption?.slice(0, 60) || "";
-    ref.styleSource = "cache";
-    if (res.bpm && !ref.origBpm) ref.origBpm = res.bpm;
-    if (res.keyscale && !ref.origKeyscale) ref.origKeyscale = res.keyscale;
-    if (ref.origCaption) {
-      $("caption").value = ref.origCaption;
-      syncStyleChips();
+if ($("btn-optimize-style")) {
+  $("btn-optimize-style").onclick = async () => {
+    const ta = $("caption");
+    const btn = $("btn-optimize-style");
+    const skel = $("style-ai-skeleton");
+    if (!ta || !btn) return;
+    const raw = ta.value.trim();
+    if (!raw) {
+      toast(t("comp.styleNeedInput"));
+      ta.focus();
+      return;
     }
-    syncCoverStyleUI();
-  } catch (err) {
-    showError(err.message);
-  } finally {
-    btn.disabled = false;
-    btn.textContent = prevText;
-  }
+    const prevText = btn.textContent;
+    btn.disabled = true;
+    btn.classList.add("ai-btn-loading");
+    btn.textContent = "优化中...";
+    if (skel) skel.hidden = false;
+    showError("");
+    try {
+      const res = await api("/api/studio/llm/optimize-prompts", {
+        caption: raw,
+        target: "caption",
+        targetModel: activeModel(),
+      });
+      if (res?.caption && String(res.caption).trim()) {
+        ta.value = String(res.caption).trim();
+        syncStyleChips();
+        toast(res.summary ? `${t("comp.styleOptimized")}：${res.summary}` : t("comp.styleOptimized"));
+      }
+    } catch (err) {
+      showError(err.message);
+    } finally {
+      if (skel) skel.hidden = true;
+      btn.classList.remove("ai-btn-loading");
+      btn.disabled = false;
+      btn.textContent = prevText;
+    }
+  };
+}
+
+const RESTYLE_SINGERS = [
+  { label: "保持原样", value: "" },
+  { label: "女声独唱", value: "Solo Female Vocal" },
+  { label: "男声独唱", value: "Solo Male Vocal" },
+  { label: "男女对唱", value: "Male and Female Duet" },
+  { label: "女高音", value: "Female Soprano Vocal" },
+  { label: "女中低音", value: "Female Alto / Contralto Vocal" },
+  { label: "男高音", value: "Male Tenor Vocal" },
+  { label: "男低音", value: "Male Baritone / Bass Vocal" },
+  { label: "童声独唱", value: "Solo Child Vocal" },
+  { label: "戏腔/民族女声", value: "Chinese Opera / Folk Female Vocal" },
+  { label: "戏腔/民族男声", value: "Chinese Opera / Folk Male Vocal" },
+  { label: "纯音乐(无人声)", value: "Instrumental Only, No Vocals" },
+];
+
+const RESTYLE_TRAITS = [
+  { label: "清澈自然", value: "clear natural tone" },
+  { label: "温暖醇厚", value: "warm rich chest resonance" },
+  { label: "磁性低沉", value: "deep husky magnetic voice" },
+  { label: "沙哑烟嗓", value: "raspy gritty smoky voice" },
+  { label: "高亢爆发", value: "powerful supported mixed-belt vocal" },
+  { label: "柔美气声", value: "soft tender gentle vocal" },
+  { label: "甜美清亮", value: "sweet bright youthful vocal" },
+  { label: "慵懒微醺", value: "laid-back smooth sultry vocal" },
+  { label: "冷峻克制", value: "cool restrained understated delivery" },
+  { label: "说唱/旋律说唱", value: "melodic rap / rhythmic vocal delivery" },
+  { label: "摇滚嘶吼", value: "intense rock grit and raw vocal edge" },
+  { label: "美声/歌剧", value: "classical operatic vibrato vocal" },
+  { label: "深情哭腔", value: "emotional expressive cracked-voice nuance" },
+];
+
+const RESTYLE_GENRE_CATS = [
+  {
+    id: "pop", label: "流行",
+    items: [
+      { label: "流行抒情", value: "Pop Ballad" },
+      { label: "华语流行", value: "Mandopop / C-Pop" },
+      { label: "都市流行 City Pop", value: "80s Japanese City Pop" },
+      { label: "日系流行 J-Pop", value: "J-Pop" },
+      { label: "韩系流行 K-Pop", value: "K-Pop" },
+      { label: "复古港风", value: "90s Hong Kong Cantopop" },
+      { label: "独立流行", value: "Indie Pop" },
+      { label: "梦幻流行", value: "Dream Pop" },
+    ],
+  },
+  {
+    id: "rock", label: "摇滚/金属",
+    items: [
+      { label: "流行摇滚", value: "Pop Rock" },
+      { label: "另类/独立摇滚", value: "Alternative / Indie Rock" },
+      { label: "英伦摇滚", value: "Britpop Rock" },
+      { label: "朋克摇滚", value: "Pop Punk / Punk Rock" },
+      { label: "硬摇滚", value: "Hard Rock" },
+      { label: "旋律金属", value: "Melodic Metal" },
+      { label: "后摇", value: "Post-Rock" },
+      { label: "民谣摇滚", value: "Folk Rock" },
+    ],
+  },
+  {
+    id: "electronic", label: "电子/舞曲",
+    items: [
+      { label: "复古合成器 Synthwave", value: "Synthwave / Retrowave" },
+      { label: "赛博电子", value: "Cyberpunk Electronic" },
+      { label: "EDM / Future Bass", value: "EDM / Future Bass" },
+      { label: "House / Deep House", value: "Deep House" },
+      { label: "Techno / Trance", value: "Melodic Techno / Trance" },
+      { label: "Drum & Bass", value: "Liquid Drum and Bass" },
+      { label: "Lo-Fi / Chillhop", value: "Lo-Fi Chillhop" },
+      { label: "蒸汽波 Vaporwave", value: "Vaporwave" },
+    ],
+  },
+  {
+    id: "rnb", label: "R&B/嘻哈",
+    items: [
+      { label: "当代 R&B", value: "Contemporary R&B" },
+      { label: "灵魂乐 Neo-Soul", value: "Neo-Soul" },
+      { label: "Hip-Hop / Boom Bap", value: "Boom Bap Hip-Hop" },
+      { label: "Trap", value: "Melodic Trap" },
+      { label: "Funk / Disco", value: "Funk Disco Groove" },
+      { label: "Afrobeats / 雷鬼", value: "Afrobeats / Reggae Groove" },
+    ],
+  },
+  {
+    id: "acoustic", label: "民谣/爵士",
+    items: [
+      { label: "木吉他民谣", value: "Acoustic Folk" },
+      { label: "乡村 Country", value: "Modern Country" },
+      { label: "爵士 Jazz", value: "Smooth Jazz" },
+      { label: "波萨诺瓦 Bossa Nova", value: "Bossa Nova" },
+      { label: "蓝调 Blues", value: "Soulful Blues" },
+      { label: "不插电现场", value: "Acoustic Unplugged Live" },
+    ],
+  },
+  {
+    id: "guofeng", label: "国风/影视",
+    items: [
+      { label: "古风史诗", value: "Epic Chinese Traditional Orchestral" },
+      { label: "国风流行", value: "Guofeng Chinese Pop" },
+      { label: "国风说唱", value: "Guofeng Chinese Hip-Hop" },
+      { label: "戏曲融合", value: "Chinese Opera Pop Fusion" },
+      { label: "电影交响配乐", value: "Cinematic Orchestral Soundtrack" },
+      { label: "动漫燃曲", value: "J-Rock Anime Opening" },
+      { label: "凯尔特/民族", value: "Celtic World Folk" },
+    ],
+  },
+];
+
+const RESTYLE_SINGLE_GROUPS = [
+  {
+    key: "mood", title: "情绪氛围",
+    items: [
+      { label: "保持原样", value: "" },
+      { label: "温柔治愈", value: "warm healing tender mood" },
+      { label: "忧郁伤感", value: "melancholic bittersweet sad mood" },
+      { label: "深情克制", value: "intimate restrained emotional mood" },
+      { label: "热血燃向", value: "energetic uplifting passionate mood" },
+      { label: "欢快明朗", value: "bright cheerful upbeat mood" },
+      { label: "暗黑悬疑", value: "dark moody cinematic tension" },
+      { label: "史诗宏大", value: "grand epic dramatic atmosphere" },
+      { label: "浪漫微醺", value: "romantic late-night intimate vibe" },
+      { label: "迷幻梦幻", value: "hazy psychedelic atmospheric vibe" },
+    ],
+  },
+  {
+    key: "vocal_space", title: "人声空间与录音质感",
+    items: [
+      { label: "保持原样", value: "" },
+      { label: "干声贴耳(推荐)", value: "dry close-mic natural studio vocal, minimal reverb, smooth natural sibilance" },
+      { label: "录音室微混响", value: "clean studio vocal with subtle tight room ambience" },
+      { label: "Live 现场感", value: "live stage room acoustics and organic crowd-free venue feel" },
+      { label: "复古磁带/Lo-Fi", value: "warm analog tape saturation and subtle vintage lo-fi texture" },
+      { label: "空旷大厅混响", value: "spacious hall reverb and wide atmospheric tail" },
+    ],
+  },
+  {
+    key: "arrangement", title: "编曲配器倾向",
+    items: [
+      { label: "保持原样", value: "" },
+      { label: "极简原声(钢琴/吉他)", value: "minimal acoustic piano and guitar arrangement" },
+      { label: "乐队编制", value: "full live band with electric guitar, bass, and acoustic drums" },
+      { label: "电子合成器为主", value: "layered analog synths, arpeggios, and punchy electronic drums" },
+      { label: "弦乐/管弦乐", value: "lush cinematic strings and orchestral arrangement" },
+      { label: "国风民乐", value: "Chinese traditional instruments including guzheng, dizi flute, erhu, and pipa" },
+      { label: "放克铜管律动", value: "funky slap bass, rhythmic clean guitar, and brass horn section" },
+    ],
+  },
+  {
+    key: "tempo", title: "节奏律动感",
+    items: [
+      { label: "保持原样", value: "" },
+      { label: "慢板抒情 (60-80)", value: "slow lyrical ballad tempo feel (60-80 BPM)" },
+      { label: "中板摇摆 (85-110)", value: "mid-tempo laid-back groove (85-110 BPM)" },
+      { label: "中快律动 (115-135)", value: "upbeat driving mid-fast groove (115-135 BPM)" },
+      { label: "快节奏燃曲 (140+)", value: "fast high-energy driving tempo (140+ BPM)" },
+    ],
+  },
+  {
+    key: "era", title: "时代感 / 制作风格",
+    items: [
+      { label: "保持原样", value: "" },
+      { label: "现代精致混音", value: "clean modern polished studio production" },
+      { label: "80s 复古合成器", value: "1980s retro analog synth production" },
+      { label: "90s 经典港台", value: "1990s classic nostalgic pop production" },
+      { label: "2000s 千禧流行", value: "2000s Y2K pop-R&B production" },
+      { label: "怀旧黑胶磁带", value: "vintage warm vinyl and cassette analog production" },
+    ],
+  },
+];
+
+const restyleState = {
+  singer: "",
+  vocal_traits: [],
+  genre: "",
+  sub_genre: "",
+  genreCat: "all",
+  mood: "",
+  vocal_space: "",
+  arrangement: "",
+  tempo: "",
+  era: "",
+  custom_note: "",
+  sync_lyrics: true,
 };
+
+function resetRestyleState() {
+  restyleState.singer = "";
+  restyleState.vocal_traits = [];
+  restyleState.genre = "";
+  restyleState.sub_genre = "";
+  restyleState.mood = "";
+  restyleState.vocal_space = "";
+  restyleState.arrangement = "";
+  restyleState.tempo = "";
+  restyleState.era = "";
+  restyleState.custom_note = "";
+  restyleState.sync_lyrics = true;
+}
+
+function renderRestyleModal() {
+  const body = $("restyle-body");
+  if (!body) return;
+  const isInst = restyleState.singer.toLowerCase().includes("instrumental");
+  const visibleGenres = restyleState.genreCat === "all"
+    ? RESTYLE_GENRE_CATS.flatMap((c) => c.items)
+    : (RESTYLE_GENRE_CATS.find((c) => c.id === restyleState.genreCat)?.items || []);
+
+  body.innerHTML = `
+    <div class="restyle-group">
+      <div class="restyle-group-head"><span>演唱者 / 声部</span><span class="muted">单选</span></div>
+      <div class="restyle-chips" data-rgroup="singer">
+        ${RESTYLE_SINGERS.map((it) => `<button type="button" class="restyle-chip${restyleState.singer === it.value ? " active" : ""}" data-val="${it.value}">${it.label}</button>`).join("")}
+      </div>
+    </div>
+    <div class="restyle-group${isInst ? " disabled" : ""}">
+      <div class="restyle-group-head"><span>音色与唱法</span><span class="muted">最多选 2 项</span></div>
+      <div class="restyle-chips" data-rgroup="vocal_traits">
+        ${RESTYLE_TRAITS.map((it) => `<button type="button" class="restyle-chip${restyleState.vocal_traits.includes(it.value) ? " active" : ""}" data-val="${it.value}"${isInst ? " disabled" : ""}>${it.label}</button>`).join("")}
+      </div>
+    </div>
+    <div class="restyle-group">
+      <div class="restyle-group-head">
+        <span>音乐风格 / 曲风</span>
+        <span class="muted">${restyleState.genre ? `主：${RESTYLE_GENRE_CATS.flatMap((c) => c.items).find((x) => x.value === restyleState.genre)?.label || restyleState.genre}${restyleState.sub_genre ? ` + 融合：${RESTYLE_GENRE_CATS.flatMap((c) => c.items).find((x) => x.value === restyleState.sub_genre)?.label || restyleState.sub_genre}` : "（可再点 1 项融合）"}` : "保持原样（可点选主风格 + 融合副风格）"}</span>
+      </div>
+      <div class="restyle-genre-tabs">
+        <button type="button" class="restyle-tab${restyleState.genreCat === "all" ? " active" : ""}" data-gcat="all">全部</button>
+        ${RESTYLE_GENRE_CATS.map((c) => `<button type="button" class="restyle-tab${restyleState.genreCat === c.id ? " active" : ""}" data-gcat="${c.id}">${c.label}</button>`).join("")}
+      </div>
+      <div class="restyle-chips" data-rgroup="genre">
+        <button type="button" class="restyle-chip${!restyleState.genre && !restyleState.sub_genre ? " active" : ""}" data-val="">保持原样</button>
+        ${visibleGenres.map((it) => {
+          const cls = restyleState.genre === it.value ? " active" : (restyleState.sub_genre === it.value ? " sub-active" : "");
+          return `<button type="button" class="restyle-chip${cls}" data-val="${it.value}">${it.label}</button>`;
+        }).join("")}
+      </div>
+    </div>
+    ${RESTYLE_SINGLE_GROUPS.map((g) => `
+      <div class="restyle-group">
+        <div class="restyle-group-head"><span>${g.title}</span></div>
+        <div class="restyle-chips" data-rgroup="${g.key}">
+          ${g.items.map((it) => `<button type="button" class="restyle-chip${restyleState[g.key] === it.value ? " active" : ""}" data-val="${it.value}">${it.label}</button>`).join("")}
+        </div>
+      </div>
+    `).join("")}
+    <div class="restyle-group">
+      <div class="restyle-group-head"><span>额外补充要求</span><span class="muted">可选</span></div>
+      <input type="text" id="restyle-custom-note" value="${restyleState.custom_note.replace(/"/g, "&quot;")}" placeholder="${t("comp.restyleCustomPlaceholder")}" autocomplete="off">
+    </div>
+    <label class="restyle-sync-row">
+      <input type="checkbox" id="restyle-sync-lyrics"${restyleState.sync_lyrics ? " checked" : ""}${isInst ? " disabled" : ""}>
+      <span>${t("comp.restyleSyncLyrics")}</span>
+    </label>
+  `;
+}
+
+if ($("btn-restyle-prompt") && $("modal-restyle")) {
+  $("btn-restyle-prompt").onclick = () => {
+    const hint = $("restyle-cover-hint");
+    if (hint) hint.hidden = state.composerTab !== "cover";
+    renderRestyleModal();
+    openModal("modal-restyle");
+  };
+
+  $("restyle-body").onclick = (e) => {
+    const tab = e.target.closest(".restyle-tab[data-gcat]");
+    if (tab) {
+      restyleState.genreCat = tab.dataset.gcat || "all";
+      renderRestyleModal();
+      return;
+    }
+    const chip = e.target.closest(".restyle-chip");
+    if (!chip || chip.disabled) return;
+    const group = chip.closest("[data-rgroup]")?.dataset.rgroup;
+    const val = chip.dataset.val ?? "";
+    if (!group) return;
+    if (group === "vocal_traits") {
+      const idx = restyleState.vocal_traits.indexOf(val);
+      if (idx >= 0) restyleState.vocal_traits.splice(idx, 1);
+      else if (restyleState.vocal_traits.length < 2) restyleState.vocal_traits.push(val);
+      else { restyleState.vocal_traits.shift(); restyleState.vocal_traits.push(val); }
+    } else if (group === "genre") {
+      if (!val) {
+        restyleState.genre = "";
+        restyleState.sub_genre = "";
+      } else if (restyleState.genre === val) {
+        restyleState.genre = restyleState.sub_genre;
+        restyleState.sub_genre = "";
+      } else if (restyleState.sub_genre === val) {
+        restyleState.sub_genre = "";
+      } else if (!restyleState.genre) {
+        restyleState.genre = val;
+      } else {
+        restyleState.sub_genre = val;
+      }
+    } else {
+      restyleState[group] = val;
+      if (group === "singer" && val.toLowerCase().includes("instrumental")) {
+        restyleState.vocal_traits = [];
+      }
+    }
+    renderRestyleModal();
+  };
+
+  $("restyle-body").oninput = (e) => {
+    if (e.target.id === "restyle-custom-note") restyleState.custom_note = e.target.value;
+  };
+  $("restyle-body").onchange = (e) => {
+    if (e.target.id === "restyle-sync-lyrics") restyleState.sync_lyrics = !!e.target.checked;
+  };
+
+  $("btn-restyle-reset").onclick = () => {
+    resetRestyleState();
+    renderRestyleModal();
+  };
+  $("btn-restyle-cancel").onclick = () => closeModal("modal-restyle");
+
+  $("btn-restyle-apply").onclick = async () => {
+    const customInput = $("restyle-custom-note");
+    if (customInput) restyleState.custom_note = customInput.value;
+    const opts = {
+      singer: restyleState.singer,
+      vocal_traits: restyleState.vocal_traits,
+      genre: restyleState.genre,
+      sub_genre: restyleState.sub_genre,
+      mood: restyleState.mood,
+      vocal_space: restyleState.vocal_space,
+      arrangement: restyleState.arrangement,
+      tempo: restyleState.tempo,
+      era: restyleState.era,
+      custom_note: restyleState.custom_note.trim(),
+    };
+    const hasPick = Boolean(
+      opts.singer || opts.vocal_traits.length || opts.genre || opts.sub_genre ||
+      opts.mood || opts.vocal_space || opts.arrangement || opts.tempo || opts.era || opts.custom_note
+    );
+    if (!hasPick) {
+      toast(t("comp.restyleNeedPick"));
+      return;
+    }
+    const btn = $("btn-restyle-apply");
+    const skel = $("style-ai-skeleton");
+    const prevText = btn.textContent;
+    btn.disabled = true;
+    btn.textContent = t("comp.restyleLoading");
+    if (skel) skel.hidden = false;
+    showError("");
+    try {
+      const capEl = $("caption");
+      const lyrEl = $("lyrics");
+      const rawLyr = lyrEl ? lyrEl.value : "";
+      const res = await api("/api/studio/llm/rewrite-style", {
+        caption: capEl ? capEl.value.trim() : "",
+        lyrics: rawLyr,
+        options: opts,
+        syncLyrics: Boolean(restyleState.sync_lyrics && rawLyr.trim()),
+        targetModel: activeModel(),
+      });
+      if (res?.caption && capEl) {
+        capEl.value = String(res.caption).trim();
+        syncStyleChips();
+      }
+      if (restyleState.sync_lyrics && res?.lyrics && lyrEl && rawLyr.trim()) {
+        const nextLyr = String(res.lyrics).trim();
+        if (nextLyr && nextLyr !== rawLyr) {
+          pushLyricsUndo(rawLyr);
+          lyrEl.value = nextLyr;
+        }
+      }
+      closeModal("modal-restyle");
+      toast(res?.summary ? `${t("comp.restyleDone")}：${res.summary}` : t("comp.restyleDone"));
+    } catch (err) {
+      showError(err.message);
+    } finally {
+      if (skel) skel.hidden = true;
+      btn.disabled = false;
+      btn.textContent = prevText;
+    }
+  };
+}
+
+if ($("btn-lyrics-optimize")) {
+  $("btn-lyrics-optimize").onclick = async () => {
+    const ta = $("lyrics");
+    const btn = $("btn-lyrics-optimize");
+    const skel = $("lyrics-ai-skeleton");
+    if (!ta || !btn) return;
+    const raw = ta.value;
+    if (!raw.trim()) {
+      toast(t("comp.lyricsNeedInput"));
+      ta.focus();
+      return;
+    }
+    btn.disabled = true;
+    btn.classList.add("loading");
+    if (skel) skel.hidden = false;
+    showError("");
+    try {
+      const res = await api("/api/studio/llm/optimize-prompts", {
+        lyrics: raw,
+        target: "lyrics",
+        targetModel: activeModel(),
+      });
+      if (res?.lyrics && String(res.lyrics).trim()) {
+        const nextText = String(res.lyrics).trim();
+        if (nextText !== raw) {
+          pushLyricsUndo(raw);
+          ta.value = nextText;
+          ta.focus();
+        }
+        toast(res.summary ? `${t("comp.lyricsOptimizeTagsDone")}：${res.summary}` : t("comp.lyricsOptimizeTagsDone"));
+      }
+    } catch (err) {
+      showError(err.message);
+    } finally {
+      if (skel) skel.hidden = true;
+      btn.classList.remove("loading");
+      btn.disabled = false;
+    }
+  };
+}
 
 const LORA_TRIGGERS = [
   {
@@ -766,6 +1279,10 @@ export function clearReference() {
   $("cover-dropzone").hidden = false;
   $("ref-shift").value = "0";
   renderRefCardVisuals(null);
+  if ($("ref-analysis-summary")) {
+    $("ref-analysis-summary").hidden = true;
+    $("ref-analysis-summary").innerHTML = "";
+  }
   if (state.mode === "create") $("cover-section").hidden = true;
   syncCoverStyleUI();
   syncYue2CoverState();
@@ -779,12 +1296,17 @@ async function hydrateReferenceMetadata(ref) {
   if (state.reference !== ref || !detail) return;
   const opts = detail.options || {};
   const cache = detail.studio_style_cache || {};
-  ref.origLyrics = (opts.lyrics || "").trim();
-  ref.origPlanCaption = (opts.plan_caption || "").trim();
-  ref.origLanguage = (opts.language || "").trim();
+  ref.origLyrics = (opts.lyrics || cache.lyrics || "").trim();
+  ref.origPlanCaption = (opts.plan_caption || cache.plan_caption || "").trim();
+  ref.origLanguage = (opts.language || cache.language || "").trim();
   ref.origBpm = opts.bpm || cache.bpm || null;
   ref.origKeyscale = (opts.keyscale || cache.keyscale || "").trim();
-  ref.origTimesig = (opts.timesignature || "").trim();
+  ref.origTimesig = (opts.timesignature || cache.timesignature || "").trim();
+  if (cache.source) ref.analysisSource = cache.source;
+  if (cache.summary) ref.styleSummary = cache.summary;
+  if (cache.note) ref.styleNote = cache.note;
+  if (cache.hasVocal !== undefined && cache.hasVocal !== null) ref.hasVocal = cache.hasVocal;
+  if (Array.isArray(cache.sections) && cache.sections.length) ref.styleSections = cache.sections;
   if ((opts.caption || "").trim()) {
     ref.origCaption = opts.caption.trim();
     ref.styleSource = "library";
@@ -801,25 +1323,64 @@ async function hydrateReferenceMetadata(ref) {
     $("caption").value = ref.origCaption;
     syncStyleChips();
   }
+  if (ref.origPlanCaption && $("plan_caption") && !$("plan_caption").value.trim()) $("plan_caption").value = ref.origPlanCaption;
+  if (ref.origBpm && $("bpm") && !$("bpm").value) $("bpm").value = String(ref.origBpm);
+  if (ref.origKeyscale && $("keyscale") && !$("keyscale").value.trim()) $("keyscale").value = ref.origKeyscale;
+  if (ref.origTimesig && $("timesignature") && !$("timesignature").value.trim()) $("timesignature").value = ref.origTimesig;
+  if (ref.origLanguage && $("language") && !$("language").value) $("language").value = ref.origLanguage;
   if (ref.origLyrics && !$("lyrics").value.trim()) {
     $("lyrics").value = ref.origLyrics;
   }
   syncCoverStyleUI();
 }
 
+const SCORE_RATE_KEY = "acemusic_score_rate_v1";
+let _scoreWarm = false;
+
+function readScoreRate() {
+  try {
+    const v = Number(localStorage.getItem(SCORE_RATE_KEY));
+    return Number.isFinite(v) && v > 0.02 && v < 10 ? v : null;
+  } catch {
+    return null;
+  }
+}
+
+function recordScoreRate(transcribeSec, audioSec) {
+  if (!(transcribeSec > 0) || !(audioSec > 0)) return;
+  const sample = transcribeSec / audioSec;
+  if (!(sample > 0.02 && sample < 10)) return;
+  const prev = readScoreRate();
+  const next = prev ? prev * 0.65 + sample * 0.35 : sample;
+  try {
+    localStorage.setItem(SCORE_RATE_KEY, next.toFixed(4));
+  } catch {}
+}
+
 function scoreReference(ref) {
   if (ref.scorePromise && ref.status === "scoring") return ref.scorePromise;
   ref.status = "scoring";
   const startedAt = Date.now();
+  const rate = readScoreRate();
+  const estTotalSec = rate && ref.seconds > 0 ? Math.max(4, Math.ceil(ref.seconds * rate)) : null;
+  const firstRunHint = !_scoreWarm;
   const updateScoringText = () => {
     if (state.reference !== ref || ref.status !== "scoring") return;
     const elapsed = Math.floor((Date.now() - startedAt) / 1000);
     const secTxt = elapsed > 0 ? ` ${elapsed}s` : "";
-    const waking = isEngineSleeping();
-    $("ref-status").textContent = waking ? `${t("engine.waking")}${secTxt}` : `SheetSage2 扒谱中...${secTxt}`;
+    const estTxt = estTotalSec
+      ? (elapsed < estTotalSec ? ` / 预计约 ${fmtTaskDuration(estTotalSec)}` : " · 仍在处理...")
+      : (firstRunHint ? "（首次需加载模型）" : "");
+    $("ref-status").textContent = `SheetSage2 扒谱中...${secTxt}${estTxt}`;
     if (state.mode !== "inspire" || state.isRunning) {
-      $("progress-wrap").hidden = false;
-      setProgress(waking ? t("engine.waking") : "SheetSage2 正在扒谱...", null, null, secTxt.trim());
+      const label = firstRunHint && !estTotalSec
+        ? "SheetSage2 正在扒谱（首次需加载模型）..."
+        : "SheetSage2 正在扒谱...";
+      if (estTotalSec && elapsed < estTotalSec) {
+        setProgress(label, elapsed, estTotalSec, null, { stage: "score", elapsedSec: elapsed, etaSec: estTotalSec - elapsed });
+      } else {
+        setProgress(label, null, null, estTotalSec ? "收尾中..." : "", { stage: "score", elapsedSec: elapsed, indeterminate: true });
+      }
     }
   };
   updateScoringText();
@@ -827,15 +1388,16 @@ function scoreReference(ref) {
   const timer = setInterval(updateScoringText, 1000);
 
   ref.scorePromise = (async () => {
-    const wasSleeping = isEngineSleeping();
-    if (wasSleeping) startEngineBootPoll();
     try {
       const scored = await api(`/api/sessions/${ref.id}/score`, {});
-      if (wasSleeping) refreshStatus();
       if (state.reference !== ref) return null;
       ref.abc = scored.abc;
       ref.seconds = scored.seconds || ref.seconds;
       ref.status = "ready";
+      if (scored.source !== "song") {
+        _scoreWarm = true;
+        recordScoreRate(Number(scored.transcribe_seconds), Number(ref.seconds));
+      }
       const sec = Math.round(ref.seconds || 0);
       $("ref-status").textContent = scored.source === "song"
         ? `已有乐谱 · ${sec}s`
@@ -843,6 +1405,7 @@ function scoreReference(ref) {
       $("ref-shift-row").hidden = false;
       renderRefCardVisuals(ref);
       syncCoverStyleUI();
+      runLocalRefAnalysis(ref);
       return ref.abc;
     } catch (err) {
       if (state.reference !== ref) return null;
@@ -855,6 +1418,13 @@ function scoreReference(ref) {
     }
   })();
   return ref.scorePromise;
+}
+
+function resetReferenceTheoryFields() {
+  // Clear previous song's timing/key inputs so stale values never override the new cover score.
+  for (const id of ["bpm", "keyscale", "timesignature", "duration"]) {
+    if ($(id)) $(id).value = "";
+  }
 }
 
 export async function setReference(song, targetMode = "cover") {
@@ -882,7 +1452,7 @@ export async function setReference(song, targetMode = "cover") {
     styleSummary: "",
   };
   state.reference = ref;
-  state.coverLockStyle = false;
+  resetReferenceTheoryFields();
   setMode(targetMode);
   $("cover-section").hidden = false;
   $("cover-dropzone").hidden = true;
@@ -899,6 +1469,7 @@ export async function setReference(song, targetMode = "cover") {
     const sec = ref.seconds ? ` · ${Math.round(ref.seconds)}s` : "";
     $("ref-status").textContent = `源音频参考就绪${sec}`;
     syncIdleProgress();
+    runLocalRefAnalysis(ref);
     return;
   }
 
@@ -930,18 +1501,27 @@ function uploadWithProgress(file, onProgress) {
   });
 }
 
+function fmtUploadMB(bytes) {
+  return `${(bytes / (1024 * 1024)).toFixed(1)} MB`;
+}
+
 export async function uploadAudioFile(file, useAsCover = false, forcedMode = null) {
   if (!file) return;
   showError("");
 
   if (!useAsCover) {
     if (!state.isRunning) {
-      $("progress-wrap").hidden = false;
       setProgress("正在上传音频...", null, null, "");
     }
     try {
       const data = await uploadWithProgress(file, (loaded, total) => {
-        if (!state.isRunning) setProgress("正在上传音频...", loaded, total);
+        if (state.isRunning) return;
+        if (total > 0 && loaded >= total) {
+          setProgress("上传完成，正在处理音频...", null, null, fmtUploadMB(total), { stage: "upload", indeterminate: true });
+        } else {
+          const pct = total > 0 ? Math.min(99, Math.floor((100 * loaded) / total)) : 0;
+          setProgress(`正在上传音频 (${fmtUploadMB(loaded)} / ${fmtUploadMB(total)})...`, loaded, total, `${pct}%`, { stage: "upload" });
+        }
       });
       await loadLibrary();
       openDetail(data.id, false);
@@ -952,7 +1532,6 @@ export async function uploadAudioFile(file, useAsCover = false, forcedMode = nul
   }
 
   const targetMode = forcedMode || (state.mode === "create" ? "create" : "cover");
-  state.coverLockStyle = false;
   setMode(targetMode);
   const ref = {
     id: null,
@@ -973,6 +1552,7 @@ export async function uploadAudioFile(file, useAsCover = false, forcedMode = nul
     styleSummary: "",
   };
   state.reference = ref;
+  resetReferenceTheoryFields();
   $("cover-section").hidden = false;
   $("cover-dropzone").hidden = true;
   $("ref-active").hidden = false;
@@ -980,7 +1560,6 @@ export async function uploadAudioFile(file, useAsCover = false, forcedMode = nul
   $("ref-status").textContent = "正在上传音频...";
   $("ref-shift-row").hidden = true;
   renderRefCardVisuals(ref);
-  $("progress-wrap").hidden = false;
   setProgress("正在上传参考音频...", null, null, "");
   syncCoverStyleUI();
   syncGenerateButton();
@@ -989,11 +1568,15 @@ export async function uploadAudioFile(file, useAsCover = false, forcedMode = nul
     try {
       const data = await uploadWithProgress(file, (loaded, total) => {
         if (state.reference !== ref) return;
-        const pct = Math.min(100, Math.floor((100 * loaded) / total));
-        $("ref-status").textContent = t("comp.uploadingPct", { pct });
+        const done = total > 0 && loaded >= total;
+        const pct = total > 0 ? Math.min(done ? 100 : 99, Math.floor((100 * loaded) / total)) : 0;
+        $("ref-status").textContent = done ? "上传完成，正在解析音频..." : t("comp.uploadingPct", { pct });
         if (state.mode !== "inspire" || state.isRunning) {
-          $("progress-wrap").hidden = false;
-          setProgress("正在上传参考音频...", loaded, total);
+          if (done) {
+            setProgress("上传完成，正在解析参考音频...", null, null, fmtUploadMB(total), { stage: "upload", indeterminate: true });
+          } else {
+            setProgress(`正在上传参考音频 (${fmtUploadMB(loaded)} / ${fmtUploadMB(total)})...`, loaded, total, `${pct}%`, { stage: "upload" });
+          }
         }
       });
       if (state.reference !== ref) return null;
@@ -1012,6 +1595,7 @@ export async function uploadAudioFile(file, useAsCover = false, forcedMode = nul
         $("ref-status").textContent = `源音频参考就绪${sec}`;
         $("ref-shift-row").hidden = true;
         syncCoverStyleUI();
+        runLocalRefAnalysis(ref);
         return ref.id;
       }
       return await scoreReference(ref);
@@ -1179,17 +1763,254 @@ $("lib-upload-input").onchange = (e) => {
   if (f) uploadAudioFile(f, false).catch((err) => showError(err.message));
 };
 
-// --- Library Filters ---
-function setProgress(label, current = null, total = null, countText = null) {
-  if (label != null) $("progress-label").textContent = label;
-  if (total > 0) {
-    $("progress-bar").max = total;
-    $("progress-bar").value = current ?? 0;
-    $("progress-count").textContent = countText ?? `${Math.min(100, Math.floor((100 * (current ?? 0)) / total))}%`;
-  } else {
-    $("progress-bar").removeAttribute("value");
-    $("progress-count").textContent = countText ?? (current ? String(current) : "");
+// --- Top Unified Progress Bar & Persistent Per-Stage Timing ---
+const GEN_TIMING_KEY = "acemusic_gen_timing_v1";
+let _genTiming = null;
+let _genTickTimer = null;
+let _lastProgressState = { label: "", current: null, total: null, countText: null, stage: null, etaText: null, indeterminate: false, estimator: null };
+let _uploadTiming = null;
+
+function readTimingMap() {
+  try {
+    const raw = localStorage.getItem(GEN_TIMING_KEY);
+    return raw ? JSON.parse(raw) : {};
+  } catch {
+    return {};
   }
+}
+
+function writeTimingMap(map) {
+  try {
+    localStorage.setItem(GEN_TIMING_KEY, JSON.stringify(map));
+  } catch {
+    // Ignore storage quota/access errors.
+  }
+}
+
+function saveGenTiming(timing) {
+  if (!timing?.id) return;
+  const map = readTimingMap();
+  map[timing.id] = timing;
+  writeTimingMap(map);
+}
+
+function loadGenTiming(id) {
+  if (!id) return null;
+  const entry = readTimingMap()[id];
+  return entry && typeof entry === "object" ? entry : null;
+}
+
+function clearGenTiming(id) {
+  if (!id) return;
+  const map = readTimingMap();
+  if (id in map) {
+    delete map[id];
+    writeTimingMap(map);
+  }
+}
+
+function parseTimestampMs(val) {
+  if (val == null || val === "") return null;
+  let ms = NaN;
+  if (typeof val === "number" && Number.isFinite(val)) {
+    ms = val < 1e12 ? val * 1000 : val;
+  } else if (typeof val === "string") {
+    const num = Number(val);
+    ms = Number.isFinite(num) ? (num < 1e12 ? num * 1000 : num) : Date.parse(val);
+  }
+  if (!Number.isFinite(ms) || ms <= 0 || ms > Date.now() + 300000) return null;
+  return ms;
+}
+
+function fmtTaskDuration(sec) {
+  const s = Math.max(0, Math.floor(sec));
+  if (s >= 3600) {
+    const h = Math.floor(s / 3600);
+    const m = Math.floor((s % 3600) / 60);
+    return `${h}h${String(m).padStart(2, "0")}m${String(s % 60).padStart(2, "0")}s`;
+  }
+  if (s >= 60) {
+    return `${Math.floor(s / 60)}m${String(s % 60).padStart(2, "0")}s`;
+  }
+  return `${s}s`;
+}
+
+function getGenElapsedSec(timing, now = Date.now()) {
+  if (!timing) return 0;
+  const ms = (timing.accumulatedMs || 0) + (timing.resumedAt ? Math.max(0, now - timing.resumedAt) : 0);
+  return Math.max(0, Math.floor(ms / 1000));
+}
+
+function stageEtaPrefix(stage) {
+  if (stage === "loading") return "加载剩余";
+  if (stage === "dit") return "渲染剩余";
+  if (stage === "decoder") return "解码剩余";
+  if (stage === "music" || stage === "first_window") return "采样剩余";
+  if (stage === "abc") return "编谱剩余";
+  if (stage === "upload") return "上传剩余";
+  if (stage === "score") return "预计剩余";
+  if (stage === "separate") return "分轨剩余";
+  if (stage === "export") return "保存剩余";
+  if (stage === "infer" || stage === "align") return "对齐剩余";
+  if (stage === "plan") return "规划剩余";
+  return "本阶段剩余";
+}
+
+function formatStageEta(stage, timing, current, total, now = Date.now()) {
+  if (!(total > 0) || !stage) return "";
+  const prefix = stageEtaPrefix(stage);
+  const cur = Math.max(0, current ?? 0);
+  if (cur >= total) return "阶段收尾中...";
+  const done = Math.max(0, cur - (timing?.stageStartCurrent ?? 0));
+  const elapsedMs = timing?.stageStartedAt ? Math.max(0, now - timing.stageStartedAt) : 0;
+  if (elapsedMs < 2000 || done <= 0) return `${prefix}估算中...`;
+  const remSec = Math.ceil(((total - cur) * elapsedMs) / done / 1000);
+  return `${prefix}约 ${fmtTaskDuration(remSec)}`;
+}
+
+function ensureTaskTiming(id, backendStartMs = null) {
+  const now = Date.now();
+  if (_genTiming && _genTiming.id === id) {
+    if (backendStartMs && !(_genTiming.accumulatedMs > 0)) {
+      _genTiming.resumedAt = Math.min(_genTiming.resumedAt || now, backendStartMs);
+      saveGenTiming(_genTiming);
+    }
+    return _genTiming;
+  }
+  const saved = loadGenTiming(id);
+  if (saved) {
+    _genTiming = { ...saved, id, resumedAt: saved.resumedAt || now };
+    saveGenTiming(_genTiming);
+    return _genTiming;
+  }
+  if (_genTiming && !_genTiming.id) {
+    _genTiming = {
+      ..._genTiming,
+      id,
+      resumedAt: backendStartMs || _genTiming.resumedAt || now,
+    };
+    saveGenTiming(_genTiming);
+    return _genTiming;
+  }
+  _genTiming = {
+    id,
+    accumulatedMs: 0,
+    resumedAt: backendStartMs || now,
+    stage: null,
+    stageStartedAt: null,
+    stageStartCurrent: 0,
+  };
+  saveGenTiming(_genTiming);
+  return _genTiming;
+}
+
+function startGenTick() {
+  if (_genTickTimer) return;
+  _genTickTimer = setInterval(() => {
+    if (!state.isRunning) {
+      stopGenTick();
+      return;
+    }
+    renderTaskProgress();
+  }, 1000);
+}
+
+function stopGenTick() {
+  if (_genTickTimer) {
+    clearInterval(_genTickTimer);
+    _genTickTimer = null;
+  }
+}
+
+function renderTaskProgress(overrideElapsedSec = null) {
+  const bar = $("engine-boot-bar");
+  const textEl = $("engine-boot-text");
+  const elapsedEl = $("engine-boot-elapsed");
+  const etaEl = $("engine-boot-eta");
+  const pctEl = $("engine-boot-pct");
+  const fillEl = $("engine-boot-fill");
+  if (!bar || !textEl || !fillEl) return;
+
+  const now = Date.now();
+  const est = typeof _lastProgressState.estimator === "function" ? _lastProgressState.estimator(now) : null;
+  const label = est?.label ?? _lastProgressState.label;
+  const current = est ? est.current : _lastProgressState.current;
+  const total = est ? est.total : _lastProgressState.total;
+  const countText = est?.countText !== undefined ? est.countText : _lastProgressState.countText;
+  const stage = _lastProgressState.stage;
+  const etaText = est?.etaText !== undefined ? est.etaText : _lastProgressState.etaText;
+  const indeterminate = est ? Boolean(est.indeterminate) : _lastProgressState.indeterminate;
+  bar.dataset.source = "task";
+  bar.hidden = false;
+  bar.classList.remove("error");
+  bar.classList.add("is-task");
+  bar.title = label || "任务进行中";
+  if (label != null) textEl.textContent = label;
+
+  const elapsedSec = overrideElapsedSec != null
+    ? overrideElapsedSec
+    : (stage === "upload" && _uploadTiming ? Math.floor((now - _uploadTiming.startedAt) / 1000) : (_genTiming ? getGenElapsedSec(_genTiming, now) : null));
+  if (elapsedEl) elapsedEl.textContent = elapsedSec != null ? `已运行 ${fmtTaskDuration(elapsedSec)}` : "";
+
+  const etaTiming = stage === "upload" ? _uploadTiming : _genTiming;
+  if (etaEl) {
+    etaEl.textContent = etaText != null ? etaText : formatStageEta(stage, etaTiming, current, total, now);
+  }
+
+  if (!indeterminate && total > 0) {
+    const pct = Math.min(100, Math.floor((100 * (current ?? 0)) / total));
+    if (pctEl) pctEl.textContent = countText ?? `${pct}%`;
+    fillEl.classList.remove("is-indeterminate");
+    fillEl.style.width = `${Math.max(2, pct)}%`;
+  } else {
+    if (pctEl) pctEl.textContent = countText ?? (current ? String(current) : "");
+    fillEl.classList.add("is-indeterminate");
+  }
+}
+
+function hideTaskProgress() {
+  const bar = $("engine-boot-bar");
+  if (bar?.dataset.source === "task") {
+    bar.hidden = true;
+    bar.classList.remove("is-task", "error");
+    delete bar.dataset.source;
+    const elapsedEl = $("engine-boot-elapsed");
+    const etaEl = $("engine-boot-eta");
+    const pctEl = $("engine-boot-pct");
+    const fillEl = $("engine-boot-fill");
+    if (elapsedEl) elapsedEl.textContent = "";
+    if (etaEl) etaEl.textContent = "";
+    if (pctEl) pctEl.textContent = "";
+    if (fillEl) {
+      fillEl.classList.remove("is-indeterminate");
+      fillEl.style.width = "0%";
+    }
+  }
+}
+
+export function setProgress(label, current = null, total = null, countText = null, opts = null) {
+  const stage = opts?.stage ?? (state.isRunning ? _lastProgressState.stage : null);
+  if (stage === "upload") {
+    if (!_uploadTiming || !(current > 0)) {
+      _uploadTiming = { startedAt: Date.now(), stageStartedAt: Date.now(), stageStartCurrent: current ?? 0 };
+    }
+  } else {
+    _uploadTiming = null;
+  }
+  const etaText = opts?.etaText !== undefined
+    ? opts.etaText
+    : (opts?.etaSec != null ? `${stageEtaPrefix(stage)}约 ${fmtTaskDuration(opts.etaSec)}` : null);
+  _lastProgressState = {
+    label: label != null ? label : _lastProgressState.label,
+    current,
+    total,
+    countText,
+    stage,
+    etaText,
+    indeterminate: Boolean(opts?.indeterminate),
+    estimator: opts?.estimator ?? null,
+  };
+  renderTaskProgress(opts?.elapsedSec ?? null);
 }
 
 function syncGenerateButton() {
@@ -1217,15 +2038,15 @@ function syncIdleProgress() {
   if (state.isRunning) return;
   const activePrep = state.mode === "cover"
     && (state.reference?.status === "uploading" || state.reference?.status === "scoring");
-  if (!activePrep) $("progress-wrap").hidden = true;
+  if (!activePrep) hideTaskProgress();
 }
 
 export function setRunningUI(running, statusText = "") {
+  const prevId = state.runningId;
   state.isRunning = running;
   state.pendingAction = null;
   if (!running && statusText !== "paused") state.runningId = null;
   syncGenerateButton();
-  $("progress-wrap").hidden = !running;
   $("btn-pause").hidden = !running;
   $("btn-stop").hidden = !running;
   $("btn-resume").hidden = running || statusText !== "paused";
@@ -1239,31 +2060,456 @@ export function setRunningUI(running, statusText = "") {
   $("btn-resume").classList.remove("is-pending");
   $("btn-resume").textContent = "继续";
   if (running) {
-    setProgress("准备中...", null, null, "");
+    const now = Date.now();
+    if (prevId) {
+      ensureTaskTiming(prevId);
+    } else if (!_genTiming || _genTiming.id) {
+      _genTiming = { id: null, accumulatedMs: 0, resumedAt: now, stage: null, stageStartedAt: null, stageStartCurrent: 0 };
+    }
+    _lastProgressState = { label: "准备中...", current: null, total: null, countText: "", stage: null, etaText: null, indeterminate: true };
+    renderTaskProgress();
+    startGenTick();
   } else {
+    stopGenTick();
+    if (statusText === "paused" && _genTiming) {
+      const now = Date.now();
+      _genTiming = {
+        ..._genTiming,
+        accumulatedMs: (_genTiming.accumulatedMs || 0) + (_genTiming.resumedAt ? Math.max(0, now - _genTiming.resumedAt) : 0),
+        resumedAt: null,
+      };
+      saveGenTiming(_genTiming);
+    } else {
+      if (prevId) clearGenTiming(prevId);
+      _genTiming = null;
+    }
     syncIdleProgress();
   }
 }
 
+function createGenObserver() {
+  return {
+    planSummary: "",
+    plannedDurationSec: null,
+    abcBars: 0,
+    lmStage: null,
+    lmTokens: 0,
+    lmSeconds: 0,
+    endedStages: new Set(),
+    ditWindows: 0,
+    ditEndSec: 0,
+    decoderEndSec: 0,
+    audioEndSec: 0,
+    firstPcm: false,
+    shownWarnings: new Set(),
+  };
+}
+
+function formatPlanSummary(meta) {
+  if (!meta || typeof meta !== "object") return "";
+  const parts = [];
+  if (Number.isFinite(Number(meta.bpm)) && Number(meta.bpm) > 0) parts.push(`${Math.round(Number(meta.bpm))} BPM`);
+  if (meta.keyscale) parts.push(String(meta.keyscale));
+  const dur = Number(meta.duration_seconds ?? meta.duration);
+  if (Number.isFinite(dur) && dur > 0) parts.push(fmtTaskDuration(dur));
+  return parts.join(" · ");
+}
+
+function ingestGenEvent(obs, ev) {
+  if (!ev || typeof ev !== "object") return;
+  switch (ev.event) {
+    case "metadata_preview":
+    case "metadata": {
+      const meta = ev.metadata || {};
+      const summary = formatPlanSummary(meta);
+      if (summary) obs.planSummary = summary;
+      const dur = Number(meta.duration_seconds ?? meta.duration);
+      if (Number.isFinite(dur) && dur > 0) obs.plannedDurationSec = dur;
+      break;
+    }
+    case "abc":
+    case "abc_final": {
+      if (typeof ev.text === "string" && ev.text) {
+        const bars = (ev.text.match(/\|/g) || []).length;
+        if (bars > obs.abcBars) obs.abcBars = bars;
+      }
+      if (ev.event === "abc_final") obs.endedStages.add("abc");
+      break;
+    }
+    case "lm_progress": {
+      if (ev.stage) obs.lmStage = ev.stage;
+      if (Number.isFinite(Number(ev.tokens))) obs.lmTokens = Number(ev.tokens);
+      if (Number.isFinite(Number(ev.seconds))) obs.lmSeconds = Number(ev.seconds);
+      if (ev.stage) obs.endedStages.delete(ev.stage);
+      break;
+    }
+    case "stage_end": {
+      if (ev.stage) obs.endedStages.add(ev.stage);
+      if (ev.stage === obs.lmStage && Number.isFinite(Number(ev.tokens))) obs.lmTokens = Number(ev.tokens);
+      if (ev.stage === obs.lmStage && Number.isFinite(Number(ev.seconds))) obs.lmSeconds = Number(ev.seconds);
+      break;
+    }
+    case "dit": {
+      obs.ditWindows += 1;
+      if (Number.isFinite(Number(ev.end))) obs.ditEndSec = Math.max(obs.ditEndSec, Number(ev.end) / 25);
+      break;
+    }
+    case "decoder": {
+      if (Number.isFinite(Number(ev.end))) obs.decoderEndSec = Math.max(obs.decoderEndSec, Number(ev.end) / 25);
+      break;
+    }
+    case "audio": {
+      if (Number.isFinite(Number(ev.end))) obs.audioEndSec = Math.max(obs.audioEndSec, Number(ev.end) / 48000);
+      break;
+    }
+    case "first_pcm": {
+      obs.firstPcm = true;
+      break;
+    }
+    case "warning": {
+      const msg = ev.message || ev.warning;
+      if (msg && !obs.shownWarnings.has(msg)) {
+        obs.shownWarnings.add(msg);
+        toast(String(msg), "err");
+      }
+      break;
+    }
+    case "error": {
+      showError(ev.error || ev.message || "生成出错");
+      break;
+    }
+    default:
+      break;
+  }
+}
+
+function fmtTokRate(tokens, seconds) {
+  if (!(tokens > 0) || !(seconds >= 0.5)) return "";
+  return `${Math.round(tokens / seconds)} tok/s`;
+}
+
+function normalizePrecisionLabel(raw, artifact = "") {
+  const s = String(raw || "").trim();
+  if (s) {
+    if (/^8[- ]?bit$/i.test(s)) return "INT8";
+    if (/^4[- ]?bit$/i.test(s)) return "INT4";
+    return s.toUpperCase();
+  }
+  const m = String(artifact || "").match(/(int8|int4|bf16|fp8|mxfp8|fp16)/i);
+  return m ? m[1].toUpperCase() : "";
+}
+
+function normalizeBackendLabel(raw) {
+  const s = String(raw || "").trim().toLowerCase();
+  if (!s) return "";
+  if (s === "vllm") return "vLLM";
+  if (s === "pytorch") return "PyTorch";
+  if (s === "cuda") return "CUDA";
+  return raw;
+}
+
+export function formatModelBadge(info = state.modelInfo, eng = null) {
+  const modelKey = info?.model || "flash";
+  const modelName = MODEL_LABELS[modelKey] || modelKey || "ACE Music V1 Flash";
+  const prec = normalizePrecisionLabel(
+    (!info?.model || info.model === "flash") ? (info?.flash_precision || eng?.precision) : eng?.precision,
+    eng?.artifact,
+  );
+  const backend = normalizeBackendLabel(eng?.backend || (eng?.group === "audio" ? info?.audio_backend : info?.lm_backend));
+  const tags = [prec, backend].filter(Boolean);
+  return tags.length ? `${modelName} (${tags.join(" · ")})` : modelName;
+}
+
+export function resolveEngineLoadView(eng, info = state.modelInfo, fallbackStartedAt = null, now = Date.now()) {
+  const badge = formatModelBadge(info, eng);
+  const phase = eng?.phase && eng.phase !== "idle" ? eng.phase : null;
+  const dur = eng?.durations || {};
+  const lmSec = Number(dur.lm) > 1 ? Number(dur.lm) : 45;
+  const warmupLmSec = Number(dur.warmup_lm) > 0.5 ? Number(dur.warmup_lm) : 8;
+  const ditSec = Number(dur.dit) > 0.5 ? Number(dur.dit) : 5;
+  const decSec = Number(dur.decoder) > 0.5 ? Number(dur.decoder) : 2;
+  const warmupDitSec = Number(dur.warmup_dit) > 0.5 ? Number(dur.warmup_dit) : 6;
+
+  // Map each sub-stage to [startPct, endPct, expectedSec, totalGroupRemAfterSec]
+  const PHASE_TABLE = {
+    unloading_audio: [4, 10, 2.5, lmSec],
+    starting_lm: [10, 15, 2.5, lmSec],
+    loading_lm: [15, 92, lmSec, 0],
+    warmup_lm: [92, 97, warmupLmSec, 0],
+    lm_ready: [98, 98, 0, 0],
+    unloading_lm: [5, 14, 2.5, 6 + ditSec + decSec + warmupDitSec],
+    starting_audio: [14, 28, 6, ditSec + decSec + warmupDitSec],
+    loading_dit: [28, 58, ditSec, decSec + warmupDitSec],
+    loading_decoder: [58, 74, decSec, warmupDitSec],
+    warmup_dit: [74, 96, warmupDitSec, 0],
+    audio_ready: [98, 98, 0, 0],
+  };
+
+  const spec = phase ? PHASE_TABLE[phase] : null;
+  const elapsedInPhase = Number.isFinite(eng?.phase_elapsed_sec)
+    ? Math.max(0, eng.phase_elapsed_sec)
+    : (fallbackStartedAt ? Math.max(0, (now - fallbackStartedAt) / 1000) : 0);
+
+  let pct;
+  let remSec;
+  if (spec) {
+    const [p0, p1, expSec, afterSec] = spec;
+    if (expSec <= 0 || p1 <= p0) {
+      pct = p1;
+      remSec = 0;
+    } else {
+      const ratio = Math.min(0.96, elapsedInPhase / expSec);
+      pct = Math.round(p0 + (p1 - p0) * ratio);
+      remSec = Math.max(0, Math.ceil((expSec - elapsedInPhase) + afterSec));
+    }
+  } else {
+    const expSec = lmSec;
+    const ratio = Math.min(0.92, elapsedInPhase / expSec);
+    pct = Math.max(4, Math.round(4 + 88 * ratio));
+    remSec = Math.max(0, Math.ceil(expSec - elapsedInPhase));
+  }
+
+  const subText = eng?.detail ? ` · ${eng.detail}` : "";
+  const label = `正在加载 ${badge}${subText}`;
+  const etaText = remSec > 0 ? `加载剩余约 ${fmtTaskDuration(remSec)}` : "即将完成...";
+  return {
+    label,
+    stage: "loading",
+    current: pct,
+    total: 100,
+    countText: `${pct}%`,
+    etaText,
+    indeterminate: false,
+  };
+}
+
+function resolveGenProgressView(data, obs, pendingAction, eng = null, timing = null) {
+  if (pendingAction === "stop") {
+    return { label: "正在停止...", stage: _lastProgressState.stage, current: _lastProgressState.current, total: _lastProgressState.total, countText: null, etaText: "", indeterminate: !(_lastProgressState.total > 0) };
+  }
+  if (pendingAction === "pause") {
+    return { label: "正在暂停...", stage: _lastProgressState.stage, current: _lastProgressState.current, total: _lastProgressState.total, countText: null, etaText: "", indeterminate: !(_lastProgressState.total > 0) };
+  }
+  if (data.status === "queued") {
+    return { label: `任务排队中，等待引擎空闲 · ${formatModelBadge(state.modelInfo, eng)}`, stage: "queued", current: 2, total: 100, countText: "排队中", etaText: "", indeterminate: false };
+  }
+  if (data.status === "pausing") {
+    return { label: "正在暂停...", stage: _lastProgressState.stage, current: _lastProgressState.current, total: _lastProgressState.total, countText: null, etaText: "", indeterminate: !(_lastProgressState.total > 0) };
+  }
+
+  const prog = data.progress;
+  const rawStage = prog?.stage || obs.lmStage || (obs.audioEndSec > 0 || obs.decoderEndSec > 0 ? "decoder" : obs.ditEndSec > 0 ? "dit" : null);
+  const current = prog?.current ?? null;
+  const total = prog?.total ?? null;
+  const hasRatio = Number.isFinite(total) && total > 0 && Number.isFinite(current);
+  const rateTxt = fmtTokRate(obs.lmTokens, obs.lmSeconds);
+  const durHint = obs.plannedDurationSec ? ` / ${fmtTaskDuration(obs.plannedDurationSec)}` : "";
+
+  if (rawStage === "loading") {
+    const snapAt = Date.now();
+    const baseElapsed = Number.isFinite(eng?.phase_elapsed_sec) ? eng.phase_elapsed_sec : null;
+    const baseStartedAt = timing?.stageStartedAt || snapAt;
+    const calc = (now) => {
+      const liveEng = eng && baseElapsed != null
+        ? { ...eng, phase_elapsed_sec: baseElapsed + Math.max(0, (now - snapAt) / 1000) }
+        : eng;
+      return resolveEngineLoadView(liveEng, state.modelInfo, baseStartedAt, now);
+    };
+    return { ...calc(snapAt), estimator: calc };
+  }
+
+  if (rawStage === "dit") {
+    const renderedTxt = obs.ditEndSec > 0 ? ` · 已渲染 ${fmtTaskDuration(obs.ditEndSec)}${durHint}` : "";
+    const stepTxt = hasRatio ? ` (${current}/${total} 步)` : "";
+    const pcmTxt = obs.firstPcm ? " · 可试听" : "";
+    if (hasRatio && current >= total) {
+      return {
+        label: `声学渲染窗口完成，正在解码音频${renderedTxt}${pcmTxt}...`,
+        stage: "dit",
+        current: 96,
+        total: 100,
+        countText: "96%",
+        etaText: "窗口解码中...",
+        indeterminate: false,
+      };
+    }
+    return {
+      label: `音频声学渲染 (DiT)${stepTxt}${renderedTxt}${pcmTxt}`,
+      stage: "dit",
+      current: hasRatio ? current : null,
+      total: hasRatio ? total : null,
+      countText: null,
+      etaText: null,
+      indeterminate: !hasRatio,
+    };
+  }
+
+  // Non-DiT stages: plan / abc / first_window / music / decoder
+  const stageEnded = rawStage && obs.endedStages.has(rawStage);
+  const saturated = hasRatio && current >= total;
+
+  if (rawStage === "music" || rawStage === "first_window") {
+    const isFirst = rawStage === "first_window";
+    const metaSuffix = obs.planSummary ? ` · ${obs.planSummary}` : "";
+    const rateSuffix = rateTxt ? ` · ${rateTxt}` : "";
+    if (stageEnded || saturated) {
+      if (eng?.group === "audio" && eng.phase && eng.phase !== "idle") {
+        const snapAt = Date.now();
+        const baseElapsed = Number.isFinite(eng.phase_elapsed_sec) ? eng.phase_elapsed_sec : 0;
+        const calc = (now) => resolveEngineLoadView(
+          { ...eng, phase_elapsed_sec: baseElapsed + Math.max(0, (now - snapAt) / 1000) },
+          state.modelInfo,
+          snapAt,
+          now,
+        );
+        return { ...calc(snapAt), estimator: calc };
+      }
+      return {
+        label: isFirst
+          ? `首段音乐采样完成，正在准备声学渲染${metaSuffix}...`
+          : `音乐采样完成，正在切换至音频渲染${metaSuffix}...`,
+        stage: rawStage,
+        current: 95,
+        total: 100,
+        countText: "95%",
+        etaText: "阶段切换中...",
+        indeterminate: false,
+      };
+    }
+    return {
+      label: `${isFirst ? "首段音乐采样 (LM)" : "音乐语义采样 (LM)"}${metaSuffix}${rateSuffix}`,
+      stage: rawStage,
+      current: hasRatio ? current : (obs.lmTokens || current),
+      total: hasRatio ? total : null,
+      countText: hasRatio ? null : (obs.lmTokens > 0 ? `${obs.lmTokens} tok` : (current ? `${current} tok` : "")),
+      etaText: null,
+      indeterminate: !hasRatio,
+    };
+  }
+
+  if (rawStage === "abc") {
+    const barSuffix = obs.abcBars > 0 ? ` · ${obs.abcBars} 小节` : "";
+    const tokSuffix = obs.lmTokens > 0 ? ` · ${obs.lmTokens} tok${rateTxt ? ` (${rateTxt})` : ""}` : "";
+    if (stageEnded || saturated) {
+      return {
+        label: `乐谱编排完成${barSuffix}，正在进入音乐采样...`,
+        stage: "abc",
+        current: 95,
+        total: 100,
+        countText: "95%",
+        etaText: "阶段切换中...",
+        indeterminate: false,
+      };
+    }
+    return {
+      label: `旋律与乐谱编排 (ABC)${barSuffix}${tokSuffix}`,
+      stage: "abc",
+      current: hasRatio ? current : (obs.lmTokens || null),
+      total: hasRatio ? total : null,
+      countText: hasRatio ? null : (obs.lmTokens > 0 ? `${obs.lmTokens} tok` : ""),
+      etaText: null,
+      indeterminate: !hasRatio,
+    };
+  }
+
+  if (rawStage === "plan") {
+    const tokSuffix = obs.lmTokens > 0 ? ` · ${obs.lmTokens} tok${rateTxt ? ` (${rateTxt})` : ""}` : "";
+    if (stageEnded || saturated) {
+      const doneMeta = obs.planSummary ? `（${obs.planSummary}）` : "";
+      return {
+        label: `结构规划完成${doneMeta}，正在进入下一步...`,
+        stage: "plan",
+        current: 95,
+        total: 100,
+        countText: "95%",
+        etaText: "阶段切换中...",
+        indeterminate: false,
+      };
+    }
+    return {
+      label: `结构与参数规划${tokSuffix}...`,
+      stage: "plan",
+      current: hasRatio ? current : null,
+      total: hasRatio ? total : null,
+      countText: hasRatio ? null : (obs.lmTokens > 0 ? `${obs.lmTokens} tok` : ""),
+      etaText: null,
+      indeterminate: !hasRatio,
+    };
+  }
+
+  if (rawStage === "decoder") {
+    const sec = Math.max(obs.decoderEndSec, obs.audioEndSec);
+    const secTxt = sec > 0 ? ` · 已输出 ${fmtTaskDuration(sec)}${durHint}` : "";
+    return {
+      label: `音频波形解码与封装${secTxt}...`,
+      stage: "decoder",
+      current: obs.plannedDurationSec && sec > 0 ? Math.min(sec, obs.plannedDurationSec) : null,
+      total: obs.plannedDurationSec || null,
+      countText: sec > 0 && !obs.plannedDurationSec ? fmtTaskDuration(sec) : null,
+      etaText: null,
+      indeterminate: !(obs.plannedDurationSec && sec > 0),
+    };
+  }
+
+  if (eng?.phase && eng.phase !== "idle") {
+    return resolveEngineLoadView(eng, state.modelInfo, timing?.stageStartedAt || Date.now());
+  }
+  const fallbackMeta = obs.planSummary ? ` · ${obs.planSummary}` : "";
+  return {
+    label: `正在准备 ${formatModelBadge(state.modelInfo, eng)}${fallbackMeta}...`,
+    stage: "init",
+    current: 5,
+    total: 100,
+    countText: "5%",
+    etaText: "",
+    indeterminate: false,
+  };
+}
+
 export async function pollEvents(id, token) {
   let cursor = 0;
+  let lastEngStage = null;
+  const obs = createGenObserver();
+  const sessionItem = state.sessions?.find((s) => s.id === id);
+  const sessionStartMs = parseTimestampMs(sessionItem?.started_at ?? sessionItem?.created_at);
+  ensureTaskTiming(id, sessionStartMs);
+  startGenTick();
+
   while (token === state.pollToken) {
     try {
       const data = await api(`/api/sessions/${id}/events?since=${cursor}&progress=1`);
       if (token !== state.pollToken) return;
+      const evStartMs = parseTimestampMs(data.started_at ?? data.created_at);
+      const timing = ensureTaskTiming(id, evStartMs);
       for (const ev of data.events || []) {
         cursor = Math.max(cursor, (ev.seq ?? cursor) + 1);
-        if (ev.event === "error") showError(ev.error || ev.message || "生成出错");
+        ingestGenEvent(obs, ev);
       }
-      if (data.progress) {
-        const { stage, current, total } = data.progress;
-        const label = state.pendingAction === "stop"
-          ? "正在停止..."
-          : state.pendingAction === "pause"
-            ? "正在暂停..."
-            : (stage === "dit" ? "音频渲染 (DiT)..." : "旋律与结构规划...");
-        setProgress(label, current, total);
+      const pStage = data.progress?.stage;
+      const needEngStage = !pStage || pStage === "loading"
+        || ((pStage === "music" || pStage === "first_window")
+          && (obs.endedStages.has(pStage) || (data.progress?.total > 0 && data.progress?.current >= data.progress?.total)));
+      if (needEngStage) {
+        lastEngStage = await api("/api/studio/engine/stage").catch(() => lastEngStage);
+        if (token !== state.pollToken) return;
       }
+      const view = resolveGenProgressView(data, obs, state.pendingAction, lastEngStage, timing);
+      if (view.stage && timing.stage !== view.stage) {
+        timing.stage = view.stage;
+        timing.stageStartedAt = Date.now();
+        timing.stageStartCurrent = view.current ?? 0;
+        saveGenTiming(timing);
+      } else if (view.stage && timing.stageStartedAt == null) {
+        timing.stageStartedAt = Date.now();
+        timing.stageStartCurrent = view.current ?? 0;
+        saveGenTiming(timing);
+      }
+      setProgress(view.label, view.current, view.total, view.countText, {
+        stage: view.stage,
+        etaText: view.etaText,
+        indeterminate: view.indeterminate,
+        estimator: view.estimator ?? null,
+      });
       if (["complete", "stopped", "failed", "paused"].includes(data.status)) {
         setRunningUI(false, data.status);
         await loadLibrary();
@@ -1279,6 +2525,52 @@ export async function pollEvents(id, token) {
   }
 }
 
+export async function runStudioTask(endpoint, body, opts = {}) {
+  const { fallbackLabel = "任务处理中...", onUpdate = null } = opts;
+  const startedAt = Date.now();
+  let stageTiming = { stage: null, stageStartedAt: null, stageStartCurrent: 0 };
+  const pushProgress = (task) => {
+    const label = task?.label || fallbackLabel;
+    const stage = task?.stage || "task";
+    const current = Number.isFinite(task?.current) ? task.current : null;
+    const total = Number.isFinite(task?.total) && task.total > 0 ? task.total : null;
+    const elapsedSec = Math.max(0, Math.floor((Date.now() - startedAt) / 1000));
+    if (stageTiming.stage !== stage) {
+      stageTiming = { stage, stageStartedAt: Date.now(), stageStartCurrent: current ?? 0 };
+    }
+    const saturated = total != null && current != null && current >= total;
+    const etaText = total != null
+      ? (saturated ? "阶段收尾中..." : formatStageEta(stage, stageTiming, current, total))
+      : "";
+    if (onUpdate) onUpdate({ ...task, label, stage, current, total, elapsedSec, etaText });
+    if (!state.isRunning) {
+      setProgress(label, saturated ? null : current, saturated ? null : total, null, {
+        stage,
+        elapsedSec,
+        etaText,
+        indeterminate: total == null || saturated,
+      });
+    }
+  };
+
+  pushProgress({ status: "running", stage: "init", label: fallbackLabel, current: null, total: null });
+  try {
+    const initial = await api(endpoint, { ...(body || {}), async: true });
+    if (!initial?.task_id) return initial;
+    pushProgress(initial);
+    const tid = initial.task_id;
+    while (true) {
+      await new Promise((r) => setTimeout(r, 450));
+      const snap = await api(`/api/studio/tasks/${encodeURIComponent(tid)}`);
+      if (snap.status === "done") return snap.result || {};
+      if (snap.status === "error") throw new Error(snap.error || "任务执行失败");
+      pushProgress(snap);
+    }
+  } finally {
+    if (!state.isRunning) syncIdleProgress();
+  }
+}
+
 // --- Batch Stepper, Plan Clear & Sampling Reset ---
 $("batch-dec").onclick = () => { $("batch").value = String(Math.max(1, (Number($("batch").value) || 1) - 1)); };
 $("batch-inc").onclick = () => { $("batch").value = String(Math.min(8, (Number($("batch").value) || 1) + 1)); };
@@ -1286,6 +2578,7 @@ $("btn-plan-clear").onclick = () => {
   $("plan_caption").value = "";
   $("plan_caption_prompt").checked = false;
   $("language").value = "";
+  syncInspireLangUI();
   $("timesignature").value = "";
   $("duration").value = "";
   $("max_duration").value = "";
@@ -1326,7 +2619,6 @@ function buildGeneratePayload(info, mode, ref, override = null) {
   const hideTheory = isYue2 || isStep10 || model === "audiocpp";
   const outMode = document.querySelector('input[name="output_mode"]:checked')?.value || "both";
   const useRef = mode !== "inspire" && Boolean(ref);
-  const lockCover = useRef && state.coverLockStyle;
 
   let captionVal = override?.caption ?? $("caption").value;
   if (useRef && !captionVal.trim()) {
@@ -1347,7 +2639,8 @@ function buildGeneratePayload(info, mode, ref, override = null) {
     batch: Math.max(1, Math.min(8, Number($("batch").value) || 1)),
   };
 
-  const langVal = override?.language ?? ($("language").value || (lockCover ? ref.origLanguage : ""));
+  const isInspireInst = mode === "inspire" && Boolean(state.inspireInst);
+  const langVal = isInspireInst ? "" : ($("language").value || override?.language || "");
   if (langVal) payload.language = langVal;
   if ($("duration").value) payload.duration = Number($("duration").value);
   if ($("max_duration").value) payload.max_duration = Number($("max_duration").value);
@@ -1355,9 +2648,9 @@ function buildGeneratePayload(info, mode, ref, override = null) {
   if ($("seed").value !== "" && Number.isFinite(seedVal) && seedVal >= 0) payload.seed = seedVal;
 
   if (!hideTheory) {
-    const bpmVal = override?.bpm ?? ($("bpm").value ? Number($("bpm").value) : (lockCover && ref.origBpm ? Number(ref.origBpm) : null));
-    const keyVal = override?.keyscale ?? ($("keyscale").value.trim() || (lockCover ? ref.origKeyscale : ""));
-    const tsVal = $("timesignature").value.trim() || (lockCover ? ref.origTimesig : "");
+    const bpmVal = override?.bpm ?? ($("bpm").value ? Number($("bpm").value) : null);
+    const keyVal = override?.keyscale ?? $("keyscale").value.trim();
+    const tsVal = $("timesignature").value.trim();
     if (bpmVal) payload.bpm = bpmVal;
     if (keyVal) payload.keyscale = keyVal;
     if (tsVal) payload.timesignature = tsVal;
@@ -1376,7 +2669,7 @@ function buildGeneratePayload(info, mode, ref, override = null) {
     payload.cfg_scale = Number($("cfg_scale").value) || 1;
     payload.redo = Number($("redo").value) || 16;
     payload.score_batch = Number($("score_batch").value) || 4;
-    const planCap = $("plan_caption").value.trim() || (lockCover ? ref.origPlanCaption : "");
+    const planCap = $("plan_caption").value.trim();
     if (planCap) payload.plan_caption = planCap;
     if ($("plan_caption_prompt").checked) payload.plan_caption_prompt = true;
 
@@ -1432,7 +2725,7 @@ $("btn-generate").onclick = async () => {
     }
     const hasLlm = Boolean(state.llmConfig?.activeProfileId);
     if (!hasLlm && !state.inspireInst) {
-      showError("未配置 AI 写词模型：请点输入框右下角「未配置 AI 写词」添加本地 Ollama / API，或点左下角钢琴图标直接生成纯音乐");
+      showError("未配置 AI 写词模型：请点输入框右下角「未配置 AI 写词」添加本地 Ollama / API，或在左下角下拉选择「纯音乐」直接生成伴奏");
       return;
     }
     setRunningUI(true);
@@ -1512,7 +2805,7 @@ $("btn-generate").onclick = async () => {
   const wasSleeping = isEngineSleeping();
   if (wasSleeping) startEngineBootPoll();
   try {
-    setProgress(wasSleeping ? t("engine.waking") : "正在提交任务...", null, null, "");
+    setProgress(wasSleeping ? t("boot.loading") : "正在提交任务...", null, null, "");
     const version = await api("/api/sessions", payload);
     if (wasSleeping) refreshStatus();
     if (genToken !== state.pendingGenToken) return;
@@ -1533,7 +2826,7 @@ for (const [btnId, action] of [["btn-pause", "pause"], ["btn-resume", "resume"],
         state.pendingGenToken++;
         setRunningUI(false);
       } else if (action === "pause" && state.isRunning) {
-        $("progress-label").textContent = "准备阶段暂不支持暂停，可点击停止";
+        setProgress("准备阶段暂不支持暂停，可点击停止", null, null, "");
       }
       return;
     }
@@ -1543,7 +2836,7 @@ for (const [btnId, action] of [["btn-pause", "pause"], ["btn-resume", "resume"],
       $("btn-stop").disabled = true;
       $(btnId).classList.add("is-pending");
       $(btnId).textContent = action === "pause" ? "暂停中..." : "停止中...";
-      $("progress-label").textContent = action === "pause" ? "正在暂停..." : "正在停止...";
+      setProgress(action === "pause" ? "正在暂停..." : "正在停止...", _lastProgressState.current, _lastProgressState.total);
     } else if (action === "resume") {
       $("btn-resume").disabled = true;
       $("btn-resume").classList.add("is-pending");
@@ -1716,7 +3009,10 @@ async function importGenerationInputs(f) {
     const data = JSON.parse(await f.text());
     if (data.caption !== undefined) $("caption").value = data.caption;
     if (data.lyrics !== undefined) $("lyrics").value = data.lyrics;
-    if (data.language !== undefined) $("language").value = data.language || "";
+    if (data.language !== undefined) {
+      $("language").value = data.language || "";
+      syncInspireLangUI();
+    }
     if (data.duration !== undefined) $("duration").value = data.duration || "";
     if (data.bpm !== undefined) $("bpm").value = data.bpm || "";
     if (data.keyscale !== undefined) $("keyscale").value = data.keyscale || "";
@@ -1738,7 +3034,7 @@ $("btn-plan-preview").onclick = async () => {
   showError("");
   try {
     setRunningUI(true);
-    $("progress-label").textContent = "正在生成结构规划预览...";
+    setProgress("正在生成结构规划预览...", null, null, "");
     const version = await api("/api/sessions", {
       caption: $("caption").value,
       lyrics: $("lyrics").value,
@@ -1796,15 +3092,38 @@ if ($("inspire-prompt")) {
   }, 3200);
 }
 
-export function syncInspireInstUI() {
-  if ($("btn-inspire-inst")) $("btn-inspire-inst").classList.toggle("active", state.inspireInst);
+export function syncInspireLangUI() {
+  const src = $("language");
+  const dst = $("inspire-language");
+  if (!dst) return;
+  const val = state.inspireInst ? "instrumental" : (src?.value || "");
+  if (dst.value !== val) dst.value = val;
+  dst.classList.toggle("active", Boolean(val));
 }
-if ($("btn-inspire-inst")) {
-  $("btn-inspire-inst").onclick = () => {
-    state.inspireInst = !state.inspireInst;
-    syncInspireInstUI();
+export function syncInspireInstUI() {
+  syncInspireLangUI();
+}
+if ($("inspire-language")) {
+  $("inspire-language").onchange = (e) => {
+    const val = e.target.value;
+    if (val === "instrumental") {
+      state.inspireInst = true;
+    } else {
+      state.inspireInst = false;
+      if ($("language")) $("language").value = val;
+    }
+    state.inspireExpanded = null;
+    syncInspireLangUI();
   };
 }
+if ($("language")) {
+  $("language").addEventListener("change", () => {
+    if ($("language").value) state.inspireInst = false;
+    state.inspireExpanded = null;
+    syncInspireLangUI();
+  });
+}
+syncInspireLangUI();
 if ($("btn-inspire-upload")) {
   $("btn-inspire-upload").onclick = (e) => {
     e.stopPropagation();

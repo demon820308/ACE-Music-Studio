@@ -585,10 +585,19 @@ pub fn setup_runtime_and_models(
             .unwrap_or_else(|| "auto".to_string()),
     };
 
-    for (stage, subcmd, label) in [
-        ("runtime_setup", "setup", "准备独立 Python 运行环境"),
-        ("model_download", "download", "下载核心音乐生成模型"),
-    ] {
+    let explicit_precision = precision
+        .map(str::trim)
+        .filter(|s| !s.is_empty() && *s != "auto");
+    let python_ready =
+        platform::paths::find_studio_python(&data_dir, platform::current_os()).is_some();
+
+    let mut stages = Vec::new();
+    if !python_ready || explicit_precision.is_none() {
+        stages.push(("runtime_setup", "setup", "准备独立 Python 运行环境"));
+    }
+    stages.push(("model_download", "download", "下载核心音乐生成模型"));
+
+    for (stage, subcmd, label) in stages {
         emit_progress(
             app,
             InstallerProgress {
@@ -611,7 +620,7 @@ pub fn setup_runtime_and_models(
             .arg("--source")
             .arg(&effective_source);
 
-        if let Some(prec) = precision.map(str::trim).filter(|s| !s.is_empty() && *s != "auto") {
+        if let Some(prec) = explicit_precision {
             cmd.arg("--precision").arg(prec);
         }
 
@@ -620,11 +629,18 @@ pub fn setup_runtime_and_models(
             .env("HF_HOME", out_dir.join(".hf-cache"))
             .env("ACEMUSIC_MODEL_SOURCE", &effective_source);
 
+        // Clear inherited HF_ENDPOINT when user explicitly selected a source so a stale mirror env var does not break download.
+        if matches!(cfg.model_source.as_str(), "huggingface" | "modelscope") {
+            cmd.env_remove("HF_ENDPOINT");
+        }
+
         if let Some(proxy) = cfg.http_proxy.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
             cmd.env("HTTP_PROXY", proxy).env("HTTPS_PROXY", proxy);
         } else if let Some(n) = &net {
-            if let Some(hf) = &n.recommended_hf_endpoint {
-                cmd.env("HF_ENDPOINT", hf);
+            if !matches!(cfg.model_source.as_str(), "huggingface" | "modelscope") {
+                if let Some(hf) = &n.recommended_hf_endpoint {
+                    cmd.env("HF_ENDPOINT", hf);
+                }
             }
             if let Some(pypi) = &n.recommended_pypi_index {
                 cmd.env("UV_DEFAULT_INDEX", pypi)

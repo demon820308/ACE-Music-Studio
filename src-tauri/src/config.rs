@@ -21,6 +21,15 @@ pub struct StudioConfig {
     pub http_proxy: Option<String>,
     pub model_source: String,
     pub audio_vram_gib: Option<String>,
+    pub model_load_mode: String,
+    pub launch_mode: String,
+    pub lm_precision: Option<String>,
+    pub staged: bool,
+    pub low_vram: bool,
+    pub split_vocab: bool,
+    pub decoder_half: bool,
+    pub gpu_memory_utilization: Option<String>,
+    pub kv_cache_memory_mib: Option<u64>,
     pub audiocpp_server_path: Option<PathBuf>,
     pub last_startup_secs: Option<u64>,
 }
@@ -38,6 +47,15 @@ impl Default for StudioConfig {
             http_proxy: None,
             model_source: "auto".to_string(),
             audio_vram_gib: None,
+            model_load_mode: "on_demand".to_string(),
+            launch_mode: "auto".to_string(),
+            lm_precision: None,
+            staged: true,
+            low_vram: false,
+            split_vocab: false,
+            decoder_half: false,
+            gpu_memory_utilization: None,
+            kv_cache_memory_mib: None,
             audiocpp_server_path: None,
             last_startup_secs: None,
         }
@@ -194,5 +212,19 @@ ACEMUSIC_AUDIO_VRAM_GIB=4.5
         assert_eq!(loaded, cfg);
         assert!(!file.with_extension("json.tmp").exists());
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn defaults_new_launch_fields_for_legacy_json() {
+        let legacy = r#"{"schema_version":1,"backend_port":23765,"ui_port":23766}"#;
+        let cfg: StudioConfig = serde_json::from_str(legacy).unwrap();
+        assert_eq!(cfg.launch_mode, "auto");
+        assert!(cfg.staged);
+        assert_eq!(cfg.lm_precision, None);
+        assert!(!cfg.low_vram);
+        assert!(!cfg.split_vocab);
+        assert!(!cfg.decoder_half);
+        assert_eq!(cfg.gpu_memory_utilization, None);
+        assert_eq!(cfg.kv_cache_memory_mib, None);
     }
 }

@@ -2,7 +2,7 @@ import { Score } from "/score.js";
 import { t, tr } from "/i18n.js";
 import { MelodyEditor } from "/melody-editor.js";
 import { parseMidiToAbc, parseMusicXmlToAbc } from "/score-import.js";
-import { triggerDownload, activeModel, isEngineSleeping, startEngineBootPoll } from "/core.js";
+import { triggerDownload, activeModel } from "/core.js";
 import { refreshStatus } from "/settings.js";
 import { applyLlmExpansion } from "/llm.js";
 // --- Score / Piano Roll / Sheet Modal (reusing /score.js + /abcjs.js) ---
@@ -25,7 +25,7 @@ function getScoreEngine() {
   return scoreEngine;
 }
 import { $, fmtTime, showError, state, fmtMeter, closeAllModals, onModalClose, openModal, api, SVG_PAUSE, SVG_PLAY } from "/core.js";
-import { renderRefCardVisuals, syncInspireHint, syncStyleChips, openPickSongModal, setMode, setRunningUI, pollEvents } from "/composer.js";
+import { renderRefCardVisuals, syncInspireHint, syncStyleChips, openPickSongModal, setMode, setRunningUI, setProgress, pollEvents } from "/composer.js";
 import { ensureKbAudio, kbMidiToAbc } from "/audio-tools.js";
 
 function drawSheetView() {
@@ -441,9 +441,7 @@ export async function applyMashupSelection(picked) {
   $("cover-dropzone").hidden = true;
   $("ref-active").hidden = false;
   $("ref-title").textContent = title;
-  const wasSleeping = isEngineSleeping();
-  if (wasSleeping) startEngineBootPoll();
-  $("ref-status").textContent = wasSleeping ? t("engine.waking") : "正在为两首歌曲扒谱并合并混搭乐谱...";
+  $("ref-status").textContent = "正在为两首歌曲扒谱并合并混搭乐谱...";
   $("ref-shift-row").hidden = true;
   renderMashupChips();
   showError("");
@@ -455,7 +453,6 @@ export async function applyMashupSelection(picked) {
       api(`/api/sessions/${sA.id}`).catch(() => null),
       api(`/api/sessions/${sB.id}`).catch(() => null),
     ]);
-    if (wasSleeping) refreshStatus();
     const mergedAbc = mergeAbcMashup(scoreA.abc, scoreB.abc, title);
     state.reference.abc = mergedAbc;
     state.reference.status = "ready";
@@ -1024,7 +1021,7 @@ $("btn-score-retake").onclick = async () => {
     const prefix = getScoreEngine().retakePrefix();
     closeAllModals();
     setRunningUI(true);
-    $("progress-label").textContent = "正在按乐谱重绘...";
+    setProgress("正在按乐谱重绘...", null, null, "");
     const version = await api(`/api/sessions/${state.activeId}/retake`, { abc_prefix: prefix });
     state.runningId = version.id;
     state.pollToken++;

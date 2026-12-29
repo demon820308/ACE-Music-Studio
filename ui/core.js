@@ -4,7 +4,6 @@ export const $ = (id) => document.getElementById(id);
 export const state = {
   mode: "inspire",
   inspireInst: false,
-  coverLockStyle: false,
   llmConfig: { activeProfileId: "", profiles: [] },
   search: "",
   workspace: "default",
@@ -81,10 +80,19 @@ export function friendlyError(msg) {
   return tr(msg);
 }
 
+let _errorTimer = null;
 export function showError(msg) {
   const el = $("error-banner");
+  if (!el) return;
+  clearTimeout(_errorTimer);
   el.textContent = friendlyError(msg);
   el.hidden = !msg;
+  if (msg) {
+    _errorTimer = setTimeout(() => {
+      el.hidden = true;
+      el.textContent = "";
+    }, 5000);
+  }
 }
 
 let _toastTimer = null;

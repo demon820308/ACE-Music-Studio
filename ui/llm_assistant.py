@@ -46,7 +46,7 @@ def _atomic_write_json(path: Path, data: dict):
 def load_raw_config(out_dir: Path) -> dict:
     p = _config_path(out_dir)
     if not p.is_file():
-        return {"activeProfileId": "", "profiles": []}
+        return {"activeProfileId": "", "audioProfileId": "", "profiles": []}
     try:
         raw = json.loads(p.read_text(encoding="utf-8"))
         profiles = [
@@ -56,9 +56,12 @@ def load_raw_config(out_dir: Path) -> dict:
         active = raw.get("activeProfileId") if isinstance(raw.get("activeProfileId"), str) else ""
         if active and not any(x["id"] == active for x in profiles):
             active = profiles[0]["id"] if profiles else ""
-        return {"activeProfileId": active, "profiles": profiles}
+        audio_pid = raw.get("audioProfileId") if isinstance(raw.get("audioProfileId"), str) else ""
+        if audio_pid and not any(x["id"] == audio_pid for x in profiles):
+            audio_pid = ""
+        return {"activeProfileId": active, "audioProfileId": audio_pid, "profiles": profiles}
     except Exception:
-        return {"activeProfileId": "", "profiles": []}
+        return {"activeProfileId": "", "audioProfileId": "", "profiles": []}
 
 
 def get_masked_config(out_dir: Path) -> dict:
@@ -75,7 +78,11 @@ def get_masked_config(out_dir: Path) -> dict:
             "apiKeyMasked": mask_key(key),
             "hasApiKey": bool(key.strip()),
         })
-    return {"activeProfileId": cfg["activeProfileId"], "profiles": masked}
+    return {
+        "activeProfileId": cfg["activeProfileId"],
+        "audioProfileId": cfg["audioProfileId"],
+        "profiles": masked,
+    }
 
 
 def _find_profile(cfg: dict, profile_id: str):
@@ -90,6 +97,28 @@ def get_active_profile(out_dir: Path):
     if not cfg["activeProfileId"]:
         return None
     return _find_profile(cfg, cfg["activeProfileId"])
+
+
+def get_audio_profile(out_dir: Path):
+    """Return dedicated audio analysis profile if configured, else active profile."""
+    cfg = load_raw_config(out_dir)
+    if cfg.get("audioProfileId"):
+        prof = _find_profile(cfg, cfg["audioProfileId"])
+        if prof:
+            return prof
+    if cfg["activeProfileId"]:
+        return _find_profile(cfg, cfg["activeProfileId"])
+    return None
+
+
+def set_audio_profile(out_dir: Path, profile_id: str) -> dict:
+    cfg = load_raw_config(out_dir)
+    pid = (profile_id or "").strip()
+    if pid and not _find_profile(cfg, pid):
+        raise ValueError("找不到对应的音频分析模型配置")
+    cfg["audioProfileId"] = pid
+    _atomic_write_json(_config_path(out_dir), cfg)
+    return get_masked_config(out_dir)
 
 
 def save_profile(out_dir: Path, payload: dict) -> dict:
@@ -153,6 +182,8 @@ def delete_profile(out_dir: Path, profile_id: str) -> dict:
     cfg["profiles"] = [p for p in cfg["profiles"] if p["id"] != pid]
     if cfg["activeProfileId"] == pid:
         cfg["activeProfileId"] = cfg["profiles"][0]["id"] if cfg["profiles"] else ""
+    if cfg.get("audioProfileId") == pid:
+        cfg["audioProfileId"] = ""
     _atomic_write_json(_config_path(out_dir), cfg)
     return get_masked_config(out_dir)
 
@@ -272,7 +303,97 @@ def fetch_models(out_dir: Path, payload: dict) -> list:
     return _extract_model_ids(data)
 
 
-def _chat_completion(prof: dict, system_prompt: str, user_content, max_tokens: int = 1600, timeout: int = 60) -> str:
+def _http_sse_text(url: str, headers: dict, body: dict, timeout: int = 90) -> str:
+    """POST an OpenAI-compatible SSE streaming request and assemble delta text."""
+    data = json.dumps(body, ensure_ascii=False).encode("utf-8")
+    req_headers = {"Accept": "text/event-stream", "Content-Type": "application/json"}
+    if headers:
+        req_headers.update(headers)
+    req = urllib.request.Request(url, data=data, headers=req_headers, method="POST")
+    chunks = []
+    try:
+        with urllib.request.urlopen(req, timeout=timeout) as resp:
+            for raw_line in resp:
+                line = raw_line.decode("utf-8", errors="replace").strip()
+                if not line or not line.startswith("data:"):
+                    continue
+                payload = line[5:].strip()
+                if payload == "[DONE]":
+                    break
+                obj = json.loads(payload)
+                if isinstance(obj.get("error"), dict):
+                    raise RuntimeError(str(obj["error"].get("message") or obj["error"]))
+                choices = obj.get("choices") or []
+                if not choices:
+                    continue
+                delta = choices[0].get("delta") or {}
+                content = delta.get("content")
+                if isinstance(content, str):
+                    chunks.append(content)
+                elif isinstance(content, list):
+                    chunks.extend(str(p.get("text", "")) for p in content if isinstance(p, dict))
+    except urllib.error.HTTPError as e:
+        detail = e.read().decode("utf-8", errors="replace")[:400]
+        try:
+            err_json = json.loads(detail)
+            msg = err_json.get("error", {}).get("message") if isinstance(err_json.get("error"), dict) else err_json.get("error")
+            if msg:
+                detail = str(msg)
+        except Exception:
+            pass
+        raise RuntimeError(f"HTTP {e.code}: {detail or e.reason}") from e
+    except urllib.error.URLError as e:
+        raise RuntimeError(f"无法连接服务 ({e.reason})") from e
+    text = "".join(chunks).strip()
+    if not text:
+        raise RuntimeError("模型流式返回内容为空")
+    return text
+
+
+def _is_bailian_omni(prof: dict) -> bool:
+    base = str(prof.get("baseUrl") or "").lower()
+    model = str(prof.get("model") or "").lower()
+    return ("omni" in model and "qwen" in model) or (
+        ("dashscope" in base or "aliyuncs.com" in base) and ("omni" in model or "audio" in model)
+    )
+
+
+def _supports_direct_audio(prof: dict) -> bool:
+    """Best-effort capability check before sending input_audio payloads."""
+    provider = str(prof.get("provider") or "").lower()
+    model = str(prof.get("model") or "").lower()
+    if provider == "gemini":
+        return True
+    if provider == "anthropic":
+        return False
+    # Known audio-capable OpenAI-compatible model families.
+    if any(k in model for k in ("omni", "audio", "gemini", "gpt-4o-audio", "gpt-audio", "vox")):
+        return True
+    # Known text/vision-only families (e.g. MiniMax M3, DeepSeek).
+    if any(k in model for k in ("minimax", "deepseek", "glm-", "claude", "llama", "mistral", "yi-")):
+        return False
+    # Unknown custom proxy/ollama endpoint: allow trying once, then fallback on error.
+    return True
+
+
+def _is_audio_unsupported_error(err: Exception) -> bool:
+    msg = str(err).lower()
+    keys = (
+        "input_audio",
+        "audio",
+        "modality",
+        "unsupported",
+        "not support",
+        "invalid content",
+        "unknown type",
+        "does not accept",
+        "multimodal",
+        "stream",
+    )
+    return any(k in msg for k in keys)
+
+
+def _chat_completion(prof: dict, system_prompt: str, user_content, max_tokens: int = 1600, timeout: int = 60, stream: bool = False) -> str:
     provider = prof["provider"]
     base = prof["baseUrl"].rstrip("/")
     key = prof["apiKey"]
@@ -359,7 +480,7 @@ def _chat_completion(prof: dict, system_prompt: str, user_content, max_tokens: i
             raise RuntimeError("模型返回为空")
         return text
 
-    # OpenAI / Ollama (OpenAI-compatible /v1/chat/completions)
+    # OpenAI / Ollama / Bailian Qwen-Omni (OpenAI-compatible /v1/chat/completions)
     if provider == "ollama" and not base.lower().endswith("/v1"):
         base = f"{base}/v1"
     url = f"{base}/chat/completions"
@@ -373,6 +494,9 @@ def _chat_completion(prof: dict, system_prompt: str, user_content, max_tokens: i
             {"role": "user", "content": user_content},
         ],
     }
+    if stream or _is_bailian_omni(prof):
+        body["stream"] = True
+        return _http_sse_text(url, headers=headers, body=body, timeout=timeout)
     data = _http_json(url, method="POST", headers=headers, body=body, timeout=timeout)
     choices = data.get("choices") or []
     if not choices:
@@ -537,7 +661,8 @@ def expand_inspiration(
         '- "caption": string.\n'
         '- "lyrics": string.\n'
         '- "language": ISO 2-letter code like "zh", "en", "ja", "ko", or "" if instrumental. '
-        "Default to the language implied by the user's idea.\n"
+        "If Target language is specified, you MUST write lyrics strictly in that language and return that exact code (caption stays English). "
+        "Otherwise, if the user's idea explicitly requests a language (e.g. 中文/Chinese, 日语/Japanese), you MUST write lyrics in that requested language even if the style description is in English; only fall back to the idea's dominant language when unspecified.\n"
         '- "bpm": integer BPM (30-300), or null.\n'
         '- "keyscale": prefer stable common keys like "C major", "G major", "D major", "F major", "A minor", "E minor", "D minor", or "".\n\n'
         f"{_SONGWRITING_RULES}\n{inst_rule}\nOutput raw JSON only."
@@ -561,7 +686,7 @@ def expand_inspiration(
     return {
         "caption": caption,
         "lyrics": lyrics,
-        "language": "" if instrumental else str(parsed.get("language") or language or "").strip(),
+        "language": "" if instrumental else str(language or parsed.get("language") or "").strip(),
         "bpm": _sanitize_bpm(parsed.get("bpm")),
         "keyscale": str(parsed.get("keyscale") or "").strip(),
         "model": prof["model"],
@@ -689,6 +814,195 @@ def format_lyrics_for_model(out_dir: Path, lyrics: str, target_model: str = "fla
     return {"ok": True, "lyrics": out, "model": prof["model"]}
 
 
+def optimize_prompts(
+    out_dir: Path,
+    caption: str = "",
+    lyrics: str = "",
+    target: str = "caption",
+    target_model: str = "flash",
+) -> dict:
+    """Optimize style caption and/or lyrics section tags for cleaner, drier vocals."""
+    cap = (caption or "").strip()
+    lyr = (lyrics or "").strip()
+    mode = (target or "caption").strip().lower()
+    if mode not in ("caption", "lyrics", "both"):
+        raise ValueError(f"不支持的优化目标: {mode}")
+    if mode in ("caption", "both") and not cap:
+        raise ValueError("请先输入风格描述")
+    if mode in ("lyrics", "both") and not lyr:
+        raise ValueError("请先输入或上传歌词")
+    if len(cap) > 4000 or len(lyr) > 8000:
+        raise ValueError("输入内容过长，请适当精简后再试")
+
+    prof = get_active_profile(out_dir)
+    if not prof:
+        raise RuntimeError("尚未配置 AI 辅助模型")
+
+    if mode == "caption":
+        sys_prompt = (
+            f"You are a prompt engineer for ACE Music ({target_model or 'flash'}). "
+            "Optimize the user's style caption to produce cleaner, more natural, less metallic/plastic vocals.\n"
+            "Rules:\n"
+            "1. Fix typos, duplicated words, and malformed tags (e.g. 'ThisVerse', 'has has').\n"
+            "2. Keep the original genre, language, mood, tempo feel, instruments, vocal gender, and any LoRA trigger words (like 'hoppouai').\n"
+            "3. Replace vague/wet/over-airy cues (such as 'dreamy texture', 'airy feel', 'heavy reverb', 'reverberant', 'breathy') "
+            "with dry, close-mic, focused chest/mixed-voice cues, tight low-mid clarity, and smooth natural sibilance.\n"
+            "4. Keep the result concise, cohesive, and in the same language style as the input (prefer English for ACE Music).\n"
+            '5. Return ONLY a valid JSON object: {"caption": "...", "summary": "简短中文说明改了什么"}.'
+        )
+        user_msg = cap
+    elif mode == "lyrics":
+        sys_prompt = (
+            f"You are a vocal-tag optimizer for ACE Music ({target_model or 'flash'}). "
+            "Optimize ONLY the bracketed section/arrangement/vocal cue lines (e.g. [Verse 1 - ...], [Chorus - ...]) inside the lyrics.\n"
+            "STRICT RULES:\n"
+            "1. Do NOT change, translate, add, delete, or reorder ANY sung lyric line or word.\n"
+            "2. Remove or replace cues that trigger wet reverb tails, white-noise breathiness, or outro artifacts "
+            "(e.g. 'Reverberant', 'Breathy', 'Airy', 'Wordless Vocal Ad-libs') with dry, close-mic, focused, supported vocal cues "
+            "(e.g. 'Dry Close-Mic Clear Vocal', 'Supported Chest-Mixed Belt', 'Soft Hum').\n"
+            "3. If a section tag has no dash cues, add brief, natural dry/vocal-support cues appropriate to its section.\n"
+            '4. Return ONLY a valid JSON object: {"lyrics": "...", "summary": "简短中文说明改了什么"}.'
+        )
+        user_msg = lyr
+    else:
+        sys_prompt = (
+            f"You are a prompt engineer for ACE Music ({target_model or 'flash'}). "
+            "Optimize the style caption AND ONLY the bracketed section tags in lyrics for cleaner, drier, more natural vocals.\n"
+            "STRICT RULES:\n"
+            "1. Fix typos/duplicates in caption; keep genre, instruments, mood, vocal gender, and LoRA triggers.\n"
+            "2. Replace wet/airy/breathy cues ('dreamy', 'airy', 'reverberant', 'breathy', 'Wordless Vocal Ad-libs') "
+            "with dry, close-mic, focused, supported vocal cues and smooth natural sibilance.\n"
+            "3. Do NOT change, translate, add, or delete ANY sung lyric line or word.\n"
+            '4. Return ONLY a valid JSON object: {"caption": "...", "lyrics": "...", "summary": "简短中文说明改了什么"}.'
+        )
+        user_msg = json.dumps({"caption": cap, "lyrics": lyr}, ensure_ascii=False)
+
+    raw = _chat_completion(prof, sys_prompt, user_msg, max_tokens=2048, timeout=60)
+    parsed = extract_json_object(raw)
+    out_cap = str(parsed.get("caption") or "").strip() if mode in ("caption", "both") else cap
+    out_lyr = (
+        _clean_lyrics(str(parsed.get("lyrics") or ""), instrumental=False, target_model=target_model)
+        if mode in ("lyrics", "both")
+        else lyr
+    )
+    if mode in ("caption", "both") and not out_cap:
+        raise ValueError("模型未返回有效风格描述")
+    if mode in ("lyrics", "both") and not out_lyr:
+        raise ValueError("模型未返回有效歌词标签")
+    summary = str(parsed.get("summary") or "").strip()[:120]
+    return {"ok": True, "caption": out_cap, "lyrics": out_lyr, "summary": summary, "model": prof["model"]}
+
+
+def rewrite_style_prompt(
+    out_dir: Path,
+    caption: str = "",
+    lyrics: str = "",
+    options=None,
+    sync_lyrics: bool = False,
+    target_model: str = "flash",
+) -> dict:
+    """Rewrite or generate style caption (and optional lyrics vocal tags) per user-selected style dimensions."""
+    cap = (caption or "").strip()
+    lyr = (lyrics or "").strip()
+    opts = options if isinstance(options, dict) else {}
+
+    def _clean_val(key: str, max_len: int = 120) -> str:
+        return str(opts.get(key) or "").strip()[:max_len]
+
+    singer = _clean_val("singer")
+    traits_raw = opts.get("vocal_traits")
+    vocal_traits = [str(x).strip()[:60] for x in traits_raw if str(x).strip()][:3] if isinstance(traits_raw, list) else []
+    genre = _clean_val("genre")
+    sub_genre = _clean_val("sub_genre")
+    mood = _clean_val("mood")
+    vocal_space = _clean_val("vocal_space")
+    arrangement = _clean_val("arrangement")
+    tempo = _clean_val("tempo")
+    era = _clean_val("era")
+    custom_note = _clean_val("custom_note", 300)
+
+    if not any([singer, vocal_traits, genre, sub_genre, mood, vocal_space, arrangement, tempo, era, custom_note]):
+        raise ValueError("请至少选择一项风格或演唱者调整，或填写补充要求")
+    if len(cap) > 4000 or len(lyr) > 8000:
+        raise ValueError("输入内容过长，请适当精简后再试")
+
+    prof = get_active_profile(out_dir)
+    if not prof:
+        raise RuntimeError("尚未配置 AI 辅助模型")
+
+    is_instrumental = "instrumental" in singer.lower()
+    do_sync_lyrics = bool(sync_lyrics and lyr and not is_instrumental)
+
+    directives = []
+    if singer:
+        directives.append(f"- Singer / Vocalist: {singer}")
+    if vocal_traits and not is_instrumental:
+        directives.append(f"- Vocal Timbre & Technique: {', '.join(vocal_traits)}")
+    if genre and sub_genre and sub_genre != genre:
+        directives.append(f"- Primary Genre: {genre}; Fusion Sub-Genre: {sub_genre}")
+    elif genre:
+        directives.append(f"- Genre / Style: {genre}")
+    elif sub_genre:
+        directives.append(f"- Genre / Style: {sub_genre}")
+    if mood:
+        directives.append(f"- Mood / Atmosphere: {mood}")
+    if vocal_space:
+        directives.append(f"- Vocal Space / Mix Texture: {vocal_space}")
+    if arrangement:
+        directives.append(f"- Arrangement / Instrumentation: {arrangement}")
+    if tempo:
+        directives.append(f"- Tempo / Groove Feel: {tempo}")
+    if era:
+        directives.append(f"- Era / Production Style: {era}")
+    if custom_note:
+        directives.append(f"- Additional User Note: {custom_note}")
+
+    base_rules = (
+        f"You are an expert music prompt engineer for ACE Music ({target_model or 'flash'}).\n"
+        "Task: Rewrite the existing style caption (or create a fresh one if empty) to accurately reflect the requested style/vocal changes.\n"
+        "STRICT RULES:\n"
+        "1. Preserve any existing LoRA trigger words (such as 'hoppouai') at the beginning of the caption.\n"
+        "2. Keep unspecified dimensions from the existing caption intact; ONLY replace or add what the requested changes specify.\n"
+        "3. Do NOT add choir, group chorus, or backing-vocal ensemble cues unless explicitly asked in Additional User Note.\n"
+        "4. Write concise, cohesive, natural English music production terms that ACE Music follows reliably (avoid typos, duplicated words, or muddy contradictions).\n"
+    )
+    if do_sync_lyrics:
+        sys_prompt = (
+            base_rules
+            + "5. Also update ONLY the bracketed section/vocal cue lines (e.g. [Verse 1 - ...], [Chorus - ...]) inside lyrics to match the new singer, style, and vocal space.\n"
+            + "6. NEVER change, translate, add, delete, or reorder ANY sung lyric line or word.\n"
+            + '7. Return ONLY a valid JSON object: {"caption": "...", "lyrics": "...", "summary": "简短中文说明改成了什么风格/唱法"}.'
+        )
+        user_msg = json.dumps(
+            {"existing_caption": cap, "requested_changes": directives, "lyrics": lyr},
+            ensure_ascii=False,
+        )
+    else:
+        sys_prompt = (
+            base_rules
+            + '5. Return ONLY a valid JSON object: {"caption": "...", "summary": "简短中文说明改成了什么风格/唱法"}.'
+        )
+        user_msg = json.dumps(
+            {"existing_caption": cap, "requested_changes": directives},
+            ensure_ascii=False,
+        )
+
+    raw = _chat_completion(prof, sys_prompt, user_msg, max_tokens=2048, timeout=60)
+    parsed = extract_json_object(raw)
+    out_cap = str(parsed.get("caption") or "").strip()
+    if not out_cap:
+        raise ValueError("模型未返回有效风格描述")
+    out_lyr = (
+        _clean_lyrics(str(parsed.get("lyrics") or ""), instrumental=False, target_model=target_model)
+        if do_sync_lyrics
+        else lyr
+    )
+    if do_sync_lyrics and not out_lyr:
+        out_lyr = lyr
+    summary = str(parsed.get("summary") or "").strip()[:120]
+    return {"ok": True, "caption": out_cap, "lyrics": out_lyr, "summary": summary, "model": prof["model"]}
+
+
 def read_style_cache(vdir: Path) -> dict:
     p = vdir / "style-cache.json"
     if not p.is_file():
@@ -700,19 +1014,343 @@ def read_style_cache(vdir: Path) -> dict:
         return {}
 
 
-def _prepare_audio_snippet_b64(audio_path: Path) -> tuple[str, str]:
+_ABC_KEY_MODE_MAP = {
+    "maj": "major", "major": "major",
+    "m": "minor", "min": "minor", "minor": "minor",
+    "dor": "dorian", "phr": "phrygian", "lyd": "lydian", "mix": "mixolydian",
+    "aeo": "minor", "loc": "locrian",
+}
+
+
+def _normalize_abc_key(raw: str) -> str:
+    s = (raw or "").strip().split()[0] if (raw or "").strip() else ""
+    m = re.match(r"^([A-G][#b]?)(major|minor|maj|min|dor|phr|lyd|mix|aeo|loc|m)?$", s, re.I)
+    if not m:
+        return (raw or "").strip()
+    tonic = m.group(1)[0].upper() + (m.group(1)[1:] if len(m.group(1)) > 1 else "")
+    mode = _ABC_KEY_MODE_MAP.get((m.group(2) or "major").lower(), "major")
+    return f"{tonic} {mode}"
+
+
+def parse_abc_metadata(abc: str) -> dict:
+    """Extract deterministic BPM, key, meter, sections, and vocal range hint from SheetSage2 ABC."""
+    text = (abc or "").strip()
+    if not text:
+        return {}
+    bpm = None
+    keyscale = ""
+    timesig = ""
+    sections = []
+    vocal_notes = 0
+    vocal_rests = 0
+    vocal_midis = []
+    cur_voice = ""
+    letter_semi = {"C": 0, "D": 2, "E": 4, "F": 5, "G": 7, "A": 9, "B": 11}
+
+    for raw_line in text.splitlines():
+        line = raw_line.strip()
+        if not line:
+            continue
+        if line.startswith("%") and not line.startswith("%%"):
+            sec = line.lstrip("%").strip()
+            if sec and (not sections or sections[-1].lower() != sec.lower()):
+                sections.append(sec)
+            continue
+        if line.startswith("Q:") and bpm is None:
+            m = re.search(r"=\s*(\d+(?:\.\d+)?)", line)
+            if not m:
+                m = re.search(r"Q:\s*(\d+(?:\.\d+)?)", line)
+            if m:
+                bpm = _sanitize_bpm(float(m.group(1)))
+            continue
+        if line.startswith("M:") and not timesig:
+            val = line[2:].strip().split()[0]
+            if val:
+                timesig = "4/4" if val == "C" else ("2/2" if val == "C|" else val)
+            continue
+        if line.startswith("K:") and not keyscale:
+            keyscale = _normalize_abc_key(line[2:].strip())
+            continue
+        if line.startswith("V:"):
+            cur_voice = line[2:].strip().split()[0].lower()
+            continue
+        if line.startswith(("X:", "T:", "L:", "W:", "w:", "%%")):
+            continue
+        if cur_voice == "vocal":
+            # Strip quoted chord symbols and inline [K:]/[M:] tags.
+            cleaned = re.sub(r'"[^"]*"', "", line)
+            cleaned = re.sub(r"\[[A-Za-z]:[^\]]*\]", "", cleaned)
+            for tok in re.finditer(r"([_^=]?[A-Ga-gz])([,']*)", cleaned):
+                pitch, octs = tok.group(1), tok.group(2)
+                ch = pitch[-1]
+                if ch == "z":
+                    vocal_rests += 1
+                    continue
+                vocal_notes += 1
+                base = 60 if ch.isupper() else 72
+                midi = base + letter_semi[ch.upper()]
+                if pitch[0] == "^":
+                    midi += 1
+                elif pitch[0] == "_":
+                    midi -= 1
+                midi += octs.count("'") * 12 - octs.count(",") * 12
+                if 36 <= midi <= 96:
+                    vocal_midis.append(midi)
+
+    total_v = vocal_notes + vocal_rests
+    has_vocal = vocal_notes >= 4 if total_v else None
+    vocal_range = ""
+    if has_vocal and vocal_midis:
+        median = sorted(vocal_midis)[len(vocal_midis) // 2]
+        if median >= 66:
+            vocal_range = "high / female-leaning register"
+        elif median <= 57:
+            vocal_range = "low / male-leaning register"
+        else:
+            vocal_range = "mid / tenor-alto register"
+
+    return {
+        "bpm": bpm,
+        "keyscale": keyscale,
+        "timesignature": timesig,
+        "sections": sections[:20],
+        "hasVocal": has_vocal,
+        "vocalRange": vocal_range,
+    }
+
+
+def _probe_audio_tags(audio_path: Path) -> dict:
+    ffprobe = shutil.which("ffprobe")
+    if not ffprobe or not audio_path or not audio_path.is_file():
+        return {}
+    try:
+        proc = subprocess.run(
+            [ffprobe, "-v", "quiet", "-print_format", "json", "-show_format", str(audio_path)],
+            capture_output=True,
+            timeout=10,
+        )
+        if proc.returncode != 0:
+            return {}
+        data = json.loads(proc.stdout.decode("utf-8", errors="replace") or "{}")
+        fmt = data.get("format") or {}
+        tags = {str(k).lower(): str(v).strip() for k, v in (fmt.get("tags") or {}).items() if str(v).strip()}
+        dur = float(fmt["duration"]) if fmt.get("duration") else None
+        out = {"durationSec": round(dur, 2) if dur else None}
+        if tags.get("genre"):
+            out["tagGenre"] = tags["genre"]
+        bpm_raw = tags.get("bpm") or tags.get("tbpm")
+        if bpm_raw:
+            try:
+                out["tagBpm"] = _sanitize_bpm(float(re.findall(r"\d+(?:\.\d+)?", bpm_raw)[0]))
+            except Exception:
+                pass
+        if tags.get("lyrics") or tags.get("unsyncedlyrics"):
+            out["embeddedLyrics"] = (tags.get("lyrics") or tags.get("unsyncedlyrics"))[:4000]
+        return out
+    except Exception:
+        return {}
+
+
+def _extract_acoustic_features(audio_path: Path) -> dict:
+    """Compute lightweight energy arc, smart chorus segments, low-end ratio, and brightness via ffmpeg + numpy."""
+    ffmpeg = shutil.which("ffmpeg")
+    if not ffmpeg or not audio_path or not audio_path.is_file():
+        return {}
+    try:
+        import numpy as np
+    except Exception:
+        return {}
+    sr = 16000
+    try:
+        proc = subprocess.run(
+            [ffmpeg, "-v", "error", "-i", str(audio_path), "-t", "420", "-ac", "1", "-ar", str(sr), "-f", "f32le", "-"],
+            capture_output=True,
+            timeout=25,
+        )
+        if proc.returncode != 0 or not proc.stdout:
+            return {}
+        samples = np.frombuffer(proc.stdout, dtype=np.float32)
+        if samples.size < sr * 2:
+            return {}
+        dur = samples.size / sr
+        sec_count = max(1, int(dur))
+        trimmed = samples[: sec_count * sr].reshape(sec_count, sr)
+        rms = np.sqrt(np.mean(trimmed ** 2, axis=1) + 1e-12)
+        db = 20.0 * np.log10(np.maximum(rms, 1e-6))
+        p95 = float(np.percentile(db, 95))
+        p20 = float(np.percentile(db, 20))
+        dyn_db = round(max(0.0, p95 - p20), 1)
+
+        # Pick 3 representative windows for long songs: opening/verse, peak chorus, bridge/outro.
+        peak_win = min(35, max(10, int(dur * 0.2)))
+        if sec_count > peak_win + 10:
+            kernel = np.ones(peak_win) / peak_win
+            mov = np.convolve(rms, kernel, mode="valid")
+            # Avoid picking the very first 10 seconds if song is long enough.
+            search_start = min(12, len(mov) - 1)
+            peak_start = int(np.argmax(mov[search_start:])) + search_start
+        else:
+            peak_start = 0
+        open_start = min(5, max(0, sec_count - 20))
+        late_start = max(0, min(sec_count - 20, int(dur * 0.72)))
+        raw_segs = [
+            (float(open_start), float(min(dur, open_start + 20))),
+            (float(peak_start), float(min(dur, peak_start + peak_win))),
+            (float(late_start), float(min(dur, late_start + 20))),
+        ]
+        # Merge overlapping segments cleanly.
+        merged = []
+        for s, e in sorted(raw_segs):
+            if merged and s <= merged[-1][1] + 2:
+                merged[-1] = (merged[-1][0], max(merged[-1][1], e))
+            else:
+                merged.append((round(s, 1), round(e, 1)))
+
+        # Spectrum snapshot from the peak window (up to 30s).
+        spec_seg = samples[int(peak_start * sr) : int(min(dur, peak_start + 30) * sr)]
+        if spec_seg.size >= 4096:
+            mag = np.abs(np.fft.rfft(spec_seg[: min(spec_seg.size, sr * 12)]))
+            freqs = np.fft.rfftfreq(min(spec_seg.size, sr * 12), d=1.0 / sr)
+            power = mag ** 2
+            total_p = float(np.sum(power) + 1e-12)
+            low_ratio = round(float(np.sum(power[freqs < 200.0]) / total_p), 3)
+            centroid = round(float(np.sum(freqs * mag) / (np.sum(mag) + 1e-12)), 0)
+        else:
+            low_ratio = None
+            centroid = None
+
+        # Energy arc description.
+        first_q = float(np.mean(rms[: max(1, sec_count // 4)]))
+        mid_q = float(np.mean(rms[max(0, sec_count // 4) : max(1, (sec_count * 3) // 4)]))
+        last_q = float(np.mean(rms[max(0, (sec_count * 3) // 4) :]))
+        if first_q < mid_q * 0.72 and dyn_db >= 6.0:
+            arc = "gentle intro building into fuller chorus"
+        elif last_q > mid_q * 1.15:
+            arc = "rising climax toward the outro"
+        elif dyn_db < 4.5:
+            arc = "consistent dense loudness throughout"
+        else:
+            arc = "balanced verse-chorus dynamic contrast"
+
+        return {
+            "durationSec": round(dur, 2),
+            "peakRange": [round(float(peak_start), 1), round(float(min(dur, peak_start + peak_win)), 1)],
+            "smartSegments": merged,
+            "dynamicRangeDb": dyn_db,
+            "lowEndRatio": low_ratio,
+            "brightnessHz": centroid,
+            "energyArc": arc,
+        }
+    except Exception:
+        return {}
+
+
+def analyze_local_features(audio_path: Path = None, abc: str = "") -> dict:
+    """Zero-model L1 analysis combining SheetSage2 ABC, embedded tags, and acoustic features."""
+    abc_meta = parse_abc_metadata(abc)
+    tags = _probe_audio_tags(audio_path) if audio_path else {}
+    acoustics = _extract_acoustic_features(audio_path) if audio_path else {}
+    bpm = abc_meta.get("bpm") or tags.get("tagBpm")
+    keyscale = abc_meta.get("keyscale") or ""
+    timesig = abc_meta.get("timesignature") or ""
+    sections = abc_meta.get("sections") or []
+    parts = []
+    if tags.get("tagGenre"):
+        parts.append(tags["tagGenre"])
+    if abc_meta.get("hasVocal") is False:
+        parts.append("纯音乐")
+    elif abc_meta.get("hasVocal") is True:
+        vr = abc_meta.get("vocalRange") or ""
+        parts.append("高音区人声" if "high" in vr else ("低音区人声" if "low" in vr else "人声"))
+    if bpm:
+        parts.append(f"{bpm} BPM")
+    if keyscale:
+        parts.append(keyscale)
+    if timesig:
+        parts.append(timesig)
+    return {
+        "bpm": bpm,
+        "keyscale": keyscale,
+        "timesignature": timesig,
+        "sections": sections,
+        "hasVocal": abc_meta.get("hasVocal"),
+        "vocalRange": abc_meta.get("vocalRange") or "",
+        "durationSec": acoustics.get("durationSec") or tags.get("durationSec"),
+        "tagGenre": tags.get("tagGenre") or "",
+        "embeddedLyrics": tags.get("embeddedLyrics") or "",
+        "peakRange": acoustics.get("peakRange"),
+        "smartSegments": acoustics.get("smartSegments") or [],
+        "dynamicRangeDb": acoustics.get("dynamicRangeDb"),
+        "lowEndRatio": acoustics.get("lowEndRatio"),
+        "brightnessHz": acoustics.get("brightnessHz"),
+        "energyArc": acoustics.get("energyArc") or "",
+        "summary": " · ".join(parts),
+    }
+
+
+def _format_local_report(local: dict) -> str:
+    lines = []
+    if local.get("durationSec"):
+        lines.append(f"- Duration: {local['durationSec']}s")
+    if local.get("bpm"):
+        lines.append(f"- BPM (ground truth): {local['bpm']}")
+    if local.get("keyscale"):
+        lines.append(f"- Key (ground truth): {local['keyscale']}")
+    if local.get("timesignature"):
+        lines.append(f"- Time signature: {local['timesignature']}")
+    if local.get("hasVocal") is False:
+        lines.append("- Vocals: instrumental (no vocal melody detected in score)")
+    elif local.get("hasVocal") is True:
+        lines.append(f"- Vocals: present ({local.get('vocalRange') or 'unknown register'})")
+    if local.get("sections"):
+        lines.append(f"- Detected sections: {' -> '.join(local['sections'])}")
+    if local.get("tagGenre"):
+        lines.append(f"- Embedded file genre tag: {local['tagGenre']}")
+    if local.get("dynamicRangeDb") is not None:
+        lines.append(f"- Dynamic range (p95-p20): {local['dynamicRangeDb']} dB")
+    if local.get("lowEndRatio") is not None:
+        lines.append(f"- Sub/bass energy ratio (<200Hz): {local['lowEndRatio']}")
+    if local.get("brightnessHz") is not None:
+        lines.append(f"- Spectral brightness centroid: {int(local['brightnessHz'])} Hz")
+    if local.get("energyArc"):
+        lines.append(f"- Energy arc: {local['energyArc']}")
+    if local.get("peakRange"):
+        lines.append(f"- Peak chorus region: {local['peakRange'][0]}s - {local['peakRange'][1]}s")
+    return "\n".join(lines) or "- No deterministic features available."
+
+
+def _prepare_audio_snippet_b64(audio_path: Path, duration_sec: float = None, smart_segments: list = None) -> tuple[str, str, str]:
+    """Encode full stereo song (<=210s) or stitched smart multi-segments (>210s) for audio LLMs."""
     ffmpeg = shutil.which("ffmpeg")
     if ffmpeg:
         with tempfile.NamedTemporaryFile(suffix=".mp3", delete=False) as tf:
             tmp_mp3 = Path(tf.name)
         try:
-            proc = subprocess.run(
-                [ffmpeg, "-y", "-hide_banner", "-loglevel", "error", "-i", str(audio_path), "-t", "45", "-ac", "1", "-b:a", "64k", str(tmp_mp3)],
-                capture_output=True,
-                timeout=30,
-            )
+            use_segments = (duration_sec and duration_sec > 210 and smart_segments)
+            if use_segments:
+                # Stitch opening/verse + peak chorus + bridge/outro in stereo.
+                parts = []
+                labels = []
+                for idx, (s, e) in enumerate(smart_segments[:3]):
+                    parts.append(f"[0:a]atrim=start={s}:end={e},asetpts=PTS-STARTPTS[a{idx}]")
+                    labels.append(f"[a{idx}]")
+                fc = ";".join(parts) + f";{''.join(labels)}concat=n={len(labels)}:v=0:a=1[out]"
+                cmd = [ffmpeg, "-y", "-hide_banner", "-loglevel", "error", "-i", str(audio_path), "-filter_complex", fc, "-map", "[out]", "-ac", "2", "-b:a", "48k", str(tmp_mp3)]
+                coverage = f"smart_segments:{len(labels)}"
+            else:
+                cmd = [ffmpeg, "-y", "-hide_banner", "-loglevel", "error", "-i", str(audio_path), "-ac", "2", "-b:a", "48k", str(tmp_mp3)]
+                coverage = "full_stereo"
+            proc = subprocess.run(cmd, capture_output=True, timeout=45)
+            # If full stereo file is too large (>3.2MB), re-encode at 32k mono/stereo fallback.
+            if proc.returncode == 0 and tmp_mp3.is_file() and tmp_mp3.stat().st_size > 3.2 * 1024 * 1024:
+                proc = subprocess.run(
+                    [ffmpeg, "-y", "-hide_banner", "-loglevel", "error", "-i", str(audio_path), "-ac", "2", "-b:a", "32k", str(tmp_mp3)],
+                    capture_output=True,
+                    timeout=45,
+                )
+                coverage = "full_stereo_32k"
             if proc.returncode == 0 and tmp_mp3.is_file() and tmp_mp3.stat().st_size > 0:
-                return base64.b64encode(tmp_mp3.read_bytes()).decode("ascii"), "mp3"
+                return base64.b64encode(tmp_mp3.read_bytes()).decode("ascii"), "mp3", coverage
         finally:
             try:
                 tmp_mp3.unlink(missing_ok=True)
@@ -723,44 +1361,210 @@ def _prepare_audio_snippet_b64(audio_path: Path) -> tuple[str, str]:
         raise RuntimeError("音频文件过大且系统未安装 ffmpeg，无法压缩切片进行风格反推")
     ext = audio_path.suffix.lstrip(".").lower()
     fmt = ext if ext in ("mp3", "wav") else "mp3"
-    return base64.b64encode(raw).decode("ascii"), fmt
+    return base64.b64encode(raw).decode("ascii"), fmt, "raw"
 
 
-def analyze_audio_style(out_dir: Path, session_id: str, audio_path: Path) -> dict:
-    prof = get_active_profile(out_dir)
-    if not prof:
-        raise RuntimeError("尚未配置 AI 辅助模型，请在「设置 → AI 辅助模型」中添加支持音频理解的端点（如 Gemini / GPT-4o-audio / Qwen-Audio）")
-    b64, fmt = _prepare_audio_snippet_b64(audio_path)
-    sys_prompt = (
-        "You are an expert musicologist writing prompts for ACE Music V1 Flash. "
-        "Listen to the audio clip and output ONLY a JSON object with keys:\n"
-        '- "caption": English sonic description (150-450 chars, concrete what-a-listener-hears style, no markdown) '
-        "covering specific genre/style, vocal gender/register/delivery (or 'instrumental'), main instruments, "
-        "mood/energy arc, and production/mix texture (e.g. warm, punchy, wide spacious mix). "
-        "NEVER name reference artists, NEVER include contradictions, and do NOT put BPM or key in caption (put them in bpm/keyscale fields).\n"
-        '- "summary": short 1-line Chinese summary <= 24 chars, e.g. "抒情流行 · 女声 · 钢琴弦乐".\n'
-        '- "bpm": estimated integer BPM or null.\n'
-        '- "keyscale": estimated key like "G major", "F# minor", or "".\n'
-        "Output raw JSON only."
-    )
-    user_content = [
-        {"type": "text", "text": "Analyze the musical style, vocal timbre, instrumentation, mood, and production of this reference song."},
-        {"type": "input_audio", "input_audio": {"data": b64, "format": fmt}},
-    ]
-    raw = _chat_completion(prof, sys_prompt, user_content, max_tokens=800, timeout=90)
-    parsed = extract_json_object(raw)
+def _merge_analysis_result(parsed: dict, local: dict, prof_model: str, source: str, note: str = "", coverage: str = "") -> dict:
     caption = str(parsed.get("caption") or "").strip()
     if not caption:
         raise RuntimeError("未能从模型返回中解析出风格描述")
-    result = {
+    raw_sections = parsed.get("sections")
+    sections = []
+    if isinstance(raw_sections, list):
+        sections = [str(s).strip() for s in raw_sections if str(s).strip()][:24]
+    if not sections and local.get("sections"):
+        sections = [f"[{s}]" for s in local["sections"]]
+    tags = parsed.get("tags") if isinstance(parsed.get("tags"), dict) else {}
+    # Single source of truth: deterministic SheetSage2 values override LLM guesses.
+    bpm = local.get("bpm") or _sanitize_bpm(parsed.get("bpm"))
+    keyscale = local.get("keyscale") or str(parsed.get("keyscale") or "").strip()
+    timesig = local.get("timesignature") or str(parsed.get("timesignature") or "").strip()
+    return {
+        "ok": True,
+        "source": source,
+        "coverage": coverage,
+        "note": note,
         "caption": caption,
-        "summary": str(parsed.get("summary") or "").strip(),
-        "bpm": parsed.get("bpm") if isinstance(parsed.get("bpm"), (int, float)) else None,
-        "keyscale": str(parsed.get("keyscale") or "").strip(),
-        "model": prof["model"],
+        "plan_caption": str(parsed.get("plan_caption") or "").strip(),
+        "summary": str(parsed.get("summary") or "").strip() or local.get("summary") or "",
+        "language": str(parsed.get("language") or "").strip(),
+        "bpm": bpm,
+        "keyscale": keyscale,
+        "timesignature": timesig,
+        "hasVocal": local.get("hasVocal") if local.get("hasVocal") is not None else parsed.get("hasVocal"),
+        "vocalRange": local.get("vocalRange") or "",
+        "energyArc": local.get("energyArc") or "",
+        "sections": sections,
+        "tags": {
+            "genre": str(tags.get("genre") or "").strip(),
+            "vocal": str(tags.get("vocal") or "").strip(),
+            "instruments": str(tags.get("instruments") or "").strip(),
+            "mood": str(tags.get("mood") or "").strip(),
+        },
+        "lyrics": str(parsed.get("lyrics") or "").strip() or local.get("embeddedLyrics") or "",
+        "model": prof_model,
         "updated": int(time.time()),
     }
+
+
+def _run_text_fallback_analysis(prof: dict, local: dict, note: str = "") -> dict:
+    report = _format_local_report(local)
+    sys_prompt = (
+        "You are an expert musicologist writing cover-style prompts for ACE Music V1 Flash. "
+        "You cannot hear the raw audio directly; infer the most plausible, faithful arrangement and style caption "
+        "strictly from the provided deterministic music theory and acoustic feature measurements. "
+        "Output ONLY a JSON object with keys:\n"
+        '- "caption": English sonic description (150-420 chars, concrete style, vocal/instrumental direction, mood/energy arc, mix texture; NO BPM or key inside caption; NO artist names).\n'
+        '- "plan_caption": concise 1-sentence English arrangement evolution plan.\n'
+        '- "summary": short 1-line Chinese summary <= 24 chars, e.g. "流行抒情 · 中音区 · 动态起伏".\n'
+        '- "language": ISO 639-1 guess or "".\n'
+        '- "tags": {"genre":"", "vocal":"", "instruments":"", "mood":""} (short Chinese words).\n'
+        '- "sections": array of bracketed section tags with concise cues matching the detected sections.\n'
+        "Output raw JSON only."
+    )
+    user_text = f"Deterministic music theory & acoustic measurements of the reference song:\n{report}"
+    raw = _chat_completion(prof, sys_prompt, user_text, max_tokens=900, timeout=60)
+    parsed = extract_json_object(raw)
+    return _merge_analysis_result(
+        parsed,
+        local,
+        prof["model"],
+        source="llm_text",
+        note=note or f"当前模型 {prof['model']} 不支持直接听音频，已基于乐理与声学特征推断（建议配置 Gemini 2.5 Flash / Qwen3.5-Omni 获得最高还原度）",
+        coverage="local_features",
+    )
+
+
+def analyze_audio_style(
+    out_dir: Path,
+    session_id: str,
+    audio_path: Path,
+    abc: str = "",
+    mode: str = "auto",
+    extract_lyrics: bool = False,
+) -> dict:
+    """Analyze reference song using L1 deterministic features + optional L2 native audio LLM (with text fallback)."""
+    local = analyze_local_features(audio_path, abc=abc)
     vdir = out_dir / "versions" / session_id
+    req_mode = (mode or "auto").strip().lower()
+
+    if req_mode == "local":
+        result = {
+            "ok": True,
+            "source": "local",
+            "coverage": "local_only",
+            "note": "",
+            "caption": "",
+            "plan_caption": "",
+            "summary": local.get("summary") or "",
+            "language": "",
+            "bpm": local.get("bpm"),
+            "keyscale": local.get("keyscale") or "",
+            "timesignature": local.get("timesignature") or "",
+            "hasVocal": local.get("hasVocal"),
+            "vocalRange": local.get("vocalRange") or "",
+            "energyArc": local.get("energyArc") or "",
+            "sections": [f"[{s}]" for s in (local.get("sections") or [])],
+            "tags": {"genre": local.get("tagGenre") or "", "vocal": "", "instruments": "", "mood": ""},
+            "lyrics": local.get("embeddedLyrics") or "",
+            "model": "",
+            "updated": int(time.time()),
+        }
+        # Merge into existing style-cache without clobbering a prior AI caption.
+        existing = read_style_cache(vdir) if vdir.is_dir() else {}
+        if existing.get("caption"):
+            merged = dict(existing)
+            for k in ("bpm", "keyscale", "timesignature", "hasVocal", "vocalRange", "energyArc"):
+                if result.get(k) not in (None, ""):
+                    merged[k] = result[k]
+            if not merged.get("sections") and result.get("sections"):
+                merged["sections"] = result["sections"]
+            if vdir.is_dir():
+                _atomic_write_json(vdir / "style-cache.json", merged)
+            return merged
+        if vdir.is_dir():
+            _atomic_write_json(vdir / "style-cache.json", result)
+        return result
+
+    prof = get_audio_profile(out_dir)
+    if not prof:
+        return {
+            "ok": True,
+            "source": "local",
+            "coverage": "local_only",
+            "note": "尚未配置 AI 辅助模型，仅完成本地乐理与声学分析。可在「设置 → AI 辅助模型」中添加 Gemini / Qwen-Omni 获取完整听感风格。",
+            "caption": "",
+            "plan_caption": "",
+            "summary": local.get("summary") or "",
+            "language": "",
+            "bpm": local.get("bpm"),
+            "keyscale": local.get("keyscale") or "",
+            "timesignature": local.get("timesignature") or "",
+            "hasVocal": local.get("hasVocal"),
+            "vocalRange": local.get("vocalRange") or "",
+            "energyArc": local.get("energyArc") or "",
+            "sections": [f"[{s}]" for s in (local.get("sections") or [])],
+            "tags": {"genre": local.get("tagGenre") or "", "vocal": "", "instruments": "", "mood": ""},
+            "lyrics": local.get("embeddedLyrics") or "",
+            "model": "",
+            "updated": int(time.time()),
+        }
+
+    # Explicit text mode or known text-only model (e.g., MiniMax M3, Anthropic).
+    if req_mode == "text" or not _supports_direct_audio(prof):
+        result = _run_text_fallback_analysis(prof, local)
+        if vdir.is_dir():
+            _atomic_write_json(vdir / "style-cache.json", result)
+        return result
+
+    b64, fmt, coverage = _prepare_audio_snippet_b64(
+        audio_path,
+        duration_sec=local.get("durationSec"),
+        smart_segments=local.get("smartSegments"),
+    )
+    report = _format_local_report(local)
+    lyrics_instr = (
+        '- "lyrics": transcribed original lyrics grouped with bracketed section tags (e.g. [Verse 1], [Chorus]), or "" if instrumental.\n'
+        if extract_lyrics
+        else ""
+    )
+    sys_prompt = (
+        "You are an expert musicologist and producer writing cover-style prompts for ACE Music. "
+        "Listen carefully to the FULL provided audio (including chorus/drop/outro) and combine what you hear with the deterministic prior measurements. "
+        "Output ONLY a raw JSON object with keys:\n"
+        '- "caption": English sonic description (180-450 chars, concrete what-a-listener-hears style, no markdown) '
+        "covering (1) specific genre/sub-genre, (2) vocal gender/register/timbre/delivery (or 'instrumental'), "
+        "(3) main instruments & groove, (4) mood and verse-to-chorus energy arc, (5) mix/production texture (warm, punchy, wide stereo, reverb, etc.). "
+        "NEVER name reference artists; NEVER put BPM or key inside caption.\n"
+        '- "plan_caption": concise 1-sentence English arrangement & section progression plan.\n'
+        '- "summary": short 1-line Chinese summary <= 24 chars, e.g. "抒情流行 · 女声 · 钢琴弦乐".\n'
+        '- "language": ISO 639-1 code of sung lyrics (e.g. "zh", "en", "ja", "ko") or "" if instrumental.\n'
+        '- "bpm": integer BPM (30-300) or null (trust the ground-truth prior if provided).\n'
+        '- "keyscale": key like "G major", "F# minor" or "" (trust the ground-truth prior if provided).\n'
+        '- "timesignature": like "4/4", "3/4", "6/8" or "".\n'
+        '- "tags": {"genre":"", "vocal":"", "instruments":"", "mood":""} (concise Chinese tags).\n'
+        '- "sections": array of bracketed section tags with concise arrangement cues, e.g. ["[Intro - Soft Piano]", "[Verse 1 - Intimate Vocal]", "[Chorus - Full Band, Stacked Harmonies]"].\n'
+        f"{lyrics_instr}"
+        "Output raw JSON only."
+    )
+    audio_data_val = f"data:audio/{fmt};base64,{b64}" if _is_bailian_omni(prof) else b64
+    user_content = [
+        {"type": "text", "text": f"Analyze this reference song for a faithful cover.\nPrior deterministic measurements:\n{report}"},
+        {"type": "input_audio", "input_audio": {"data": audio_data_val, "format": fmt}},
+    ]
+    try:
+        raw = _chat_completion(prof, sys_prompt, user_content, max_tokens=1600 if extract_lyrics else 1000, timeout=110)
+        parsed = extract_json_object(raw)
+        result = _merge_analysis_result(parsed, local, prof["model"], source="audio_llm", coverage=coverage)
+    except Exception as exc:
+        if _is_audio_unsupported_error(exc):
+            result = _run_text_fallback_analysis(
+                prof,
+                local,
+                note=f"模型 {prof['model']} 不支持音频直传（{str(exc)[:80]}），已自动降级为乐理+声学特征推断",
+            )
+        else:
+            raise
     if vdir.is_dir():
         _atomic_write_json(vdir / "style-cache.json", result)
     return result
@@ -822,3 +1626,10 @@ assert _clean_lyrics("**[Verse 1]**\n1. Hello world\n[Chorus]\nSing it", instrum
 _c, _l = _trim_to_budget("a" * 100, "[Verse]\n" + ("x" * 2000 + "\n") * 3, max_total=4096)
 assert len(_c) + len(_l) <= 4096
 assert set(_REWRITE_MODES.keys()) == {"polish", "retheme", "cover_fit", "restyle", "translate"}
+_abc_sample = "X:1\nM:6/8\nQ:1/4=96\nK:F#m\n% Intro\nV: Vocal\nz4\n% Chorus\nV: Vocal\nA B c d e f g\n"
+_abc_meta = parse_abc_metadata(_abc_sample)
+assert _abc_meta["bpm"] == 96 and _abc_meta["keyscale"] == "F# minor" and _abc_meta["timesignature"] == "6/8"
+assert _abc_meta["sections"] == ["Intro", "Chorus"] and _abc_meta["hasVocal"] is True
+assert _supports_direct_audio({"provider": "openai", "model": "MiniMax-M3"}) is False
+assert _supports_direct_audio({"provider": "openai", "model": "qwen3.5-omni-flash"}) is True
+assert _supports_direct_audio({"provider": "gemini", "model": "gemini-2.5-flash"}) is True

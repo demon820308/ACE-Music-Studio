@@ -39,9 +39,30 @@
     progressStats: $("progressStats"),
     progressFill: $("progressFill"),
     progressLog: $("progressLog"),
+    modelsDirInput: $("modelsDirInput"),
+    browseModelsDirBtn: $("browseModelsDirBtn"),
+    moveModelsDirBtn: $("moveModelsDirBtn"),
+    openModelsDirBtn: $("openModelsDirBtn"),
+    modelsMoveProgressWrap: $("modelsMoveProgressWrap"),
+    modelsMoveTitle: $("modelsMoveTitle"),
+    modelsMoveStats: $("modelsMoveStats"),
+    modelsMoveFill: $("modelsMoveFill"),
+    modelsMoveDetail: $("modelsMoveDetail"),
     modelSourceSelect: $("modelSourceSelect"),
     proxyInput: $("proxyInput"),
     vramInput: $("vramInput"),
+    modelLoadModeSelect: $("modelLoadModeSelect"),
+    launchManualFieldset: $("launchManualFieldset"),
+    lmPrecisionSelect: $("lmPrecisionSelect"),
+    lmPrecisionHintRow: $("lmPrecisionHintRow"),
+    lmPrecisionHint: $("lmPrecisionHint"),
+    downloadSelectedLmBtn: $("downloadSelectedLmBtn"),
+    stagedSelect: $("stagedSelect"),
+    lowVramInput: $("lowVramInput"),
+    splitVocabInput: $("splitVocabInput"),
+    decoderHalfInput: $("decoderHalfInput"),
+    gpuUtilInput: $("gpuUtilInput"),
+    kvCacheMibInput: $("kvCacheMibInput"),
     backendPortInput: $("backendPortInput"),
     uiPortInput: $("uiPortInput"),
     closeToTrayInput: $("closeToTrayInput"),
@@ -58,6 +79,7 @@
 
   let currentState = null;
   let pendingAppUpdate = null;
+  let deferredSeq = 0;
 
   function renderAppUpdateInfo(info, showNotice) {
     pendingAppUpdate = info && info.update_available ? info : null;
@@ -233,12 +255,19 @@
       ui.probeNetBtn,
       ui.installEngineBtn,
       ui.installModelsBtn,
+      ui.downloadSelectedLmBtn,
+      ui.modelsDirInput,
+      ui.browseModelsDirBtn,
+      ui.moveModelsDirBtn,
+      ui.openModelsDirBtn,
       ui.saveSettingsBtn,
       ui.checkAppUpdateBtn,
       ui.installAppUpdateBtn,
       ui.cleanCacheBtn,
       ui.exportDiagBtn,
-    ].forEach((b) => (b.disabled = flag));
+    ].forEach((b) => {
+      if (b) b.disabled = flag;
+    });
   }
 
   function appendLog(line) {
@@ -249,9 +278,65 @@
     ui.progressLog.scrollTop = ui.progressLog.scrollHeight;
   }
 
+  function renderEngineAndCache(st) {
+    const chk = st.check || {};
+    ui.platformMeta.textContent = `v${st.app_version} · ${st.os} (${st.arch})${st.engine_version ? " · " + st.engine_version : ""}`;
+    ui.dotEngine.className = "dot " + (chk.engine_exists ? (st.engine_outdated ? "warn" : "ok") : "err");
+    ui.descEngine.textContent = chk.engine_exists
+      ? st.engine_outdated
+        ? t("components.engine.outdated", {
+            current: st.engine_version || "?",
+            target: st.target_engine_version || "",
+          })
+        : (st.engine_version || t("components.engine.installed"))
+      : t("components.engine.missing");
+
+    if (st.cache_stats == null) {
+      ui.cacheDesc.textContent = t("tools.cache.loading");
+    } else {
+      const cache = st.cache_stats;
+      ui.cacheDesc.textContent = t("tools.cache.desc", {
+        total: fmtBytes(cache.total_bytes),
+        uv: fmtBytes(cache.uv_cache_bytes),
+        tmp: fmtBytes(cache.tmp_bytes),
+      });
+    }
+  }
+
+  function refreshDeferredState() {
+    if (!invoke) return;
+    const seq = ++deferredSeq;
+    invoke("get_deferred_state")
+      .then((def) => {
+        if (seq !== deferredSeq || !currentState || !def) return;
+        const curDir = currentState.config?.data_dir || null;
+        if (curDir !== (def.data_dir || null)) return;
+        currentState.engine_version = def.engine_version;
+        currentState.engine_outdated = Boolean(def.engine_outdated);
+        currentState.cache_stats = def.cache_stats;
+        renderEngineAndCache(currentState);
+        const missing = currentState.check?.missing_items || [];
+        if (
+          currentState.engine_outdated &&
+          !currentState.is_ui_running &&
+          missing.length === 0 &&
+          !ui.globalNotice.classList.contains("loading") &&
+          !ui.globalNotice.classList.contains("err")
+        ) {
+          setNotice(
+            t("state.engineOutdated", {
+              current: currentState.engine_version || "?",
+              target: currentState.target_engine_version || "",
+            }),
+            "warn"
+          );
+        }
+      })
+      .catch(() => {});
+  }
+
   function renderState(st) {
     currentState = st;
-    ui.platformMeta.textContent = `v${st.app_version} · ${st.os} (${st.arch})${st.engine_version ? " · " + st.engine_version : ""}`;
     if (ui.appVersionBadge) {
       ui.appVersionBadge.textContent = `v${st.app_version}`;
       ui.appVersionBadge.classList.remove("hidden");
@@ -280,16 +365,6 @@
     }
 
     const chk = st.check || {};
-    ui.dotEngine.className = "dot " + (chk.engine_exists ? (st.engine_outdated ? "warn" : "ok") : "err");
-    ui.descEngine.textContent = chk.engine_exists
-      ? st.engine_outdated
-        ? t("components.engine.outdated", {
-            current: st.engine_version || "?",
-            target: st.target_engine_version || "",
-          })
-        : (st.engine_version || t("components.engine.installed"))
-      : t("components.engine.missing");
-
     ui.dotPython.className = "dot " + (chk.python_path ? "ok" : "warn");
     ui.descPython.textContent = chk.python_path
       ? t("components.python.ready")
@@ -305,19 +380,31 @@
       ? t("components.ui.ready")
       : t("components.ui.missing");
 
+    if (ui.modelsDirInput) {
+      ui.modelsDirInput.value = st.resolved_models_dir || "";
+    }
+
     ui.modelSourceSelect.value = st.config?.model_source || "auto";
     ui.proxyInput.value = st.config?.http_proxy || "";
     ui.vramInput.value = st.config?.audio_vram_gib || "";
+    ui.modelLoadModeSelect.value = st.config?.model_load_mode || "on_demand";
+    const launchMode = st.config?.launch_mode === "manual" ? "manual" : "auto";
+    const modeRadio = document.querySelector(`input[name="launchMode"][value="${launchMode}"]`);
+    if (modeRadio) modeRadio.checked = true;
+    ui.lmPrecisionSelect.value = st.config?.lm_precision || "";
+    ui.stagedSelect.value = String(st.config?.staged ?? true);
+    ui.lowVramInput.checked = Boolean(st.config?.low_vram);
+    ui.splitVocabInput.checked = Boolean(st.config?.split_vocab);
+    ui.decoderHalfInput.checked = Boolean(st.config?.decoder_half);
+    ui.gpuUtilInput.value = st.config?.gpu_memory_utilization || "";
+    ui.kvCacheMibInput.value = st.config?.kv_cache_memory_mib ?? "";
+    renderPrecisionUI(st);
+    syncLaunchManualUI();
     ui.backendPortInput.value = st.config?.backend_port ?? 23765;
     ui.uiPortInput.value = st.config?.ui_port ?? 23766;
     ui.closeToTrayInput.checked = Boolean(st.config?.close_to_tray);
 
-    const cache = st.cache_stats || { uv_cache_bytes: 0, tmp_bytes: 0, total_bytes: 0 };
-    ui.cacheDesc.textContent = t("tools.cache.desc", {
-      total: fmtBytes(cache.total_bytes),
-      uv: fmtBytes(cache.uv_cache_bytes),
-      tmp: fmtBytes(cache.tmp_bytes),
-    });
+    renderEngineAndCache(st);
 
     const missing = chk.missing_items || [];
     if (missing.length === 0) {
@@ -385,6 +472,7 @@
     try {
       const st = await invoke("set_data_dir", { path: path.trim() });
       renderState(st);
+      refreshDeferredState();
     } catch (err) {
       setNotice(t("dir.saveFailed", { err: String(err) }), "err");
     } finally {
@@ -443,6 +531,7 @@
     try {
       const st = await invoke("install_engine");
       renderState(st);
+      refreshDeferredState();
       setNotice(t("engine.installed"), "ok");
     } catch (err) {
       setNotice(t("engine.failed", { err: String(err) }), "err");
@@ -462,6 +551,7 @@
     try {
       const st = await invoke("install_models", { precision: ui.precisionSelect.value });
       renderState(st);
+      refreshDeferredState();
       setNotice(t("models.installed"), "ok");
     } catch (err) {
       setNotice(t("models.failed", { err: String(err) }), "err");
@@ -469,6 +559,154 @@
       setBusy(false);
     }
   });
+
+  async function moveModelsDir(rawPath) {
+    const trimmed = (rawPath || "").trim();
+    if (!invoke || !trimmed) return;
+    ui.modelsMoveProgressWrap.classList.add("visible");
+    ui.modelsMoveTitle.textContent = t("modelsDir.preparing");
+    ui.modelsMoveStats.textContent = "--";
+    ui.modelsMoveFill.style.width = "0%";
+    ui.modelsMoveDetail.textContent = "";
+    setBusy(true);
+    setNotice(t("modelsDir.moving"), "loading");
+    try {
+      const res = await invoke("set_models_dir", { path: trimmed });
+      renderState(res.state);
+      refreshDeferredState();
+      const finalPath = res.state?.resolved_models_dir || trimmed;
+      if (res.unchanged) {
+        ui.modelsMoveProgressWrap.classList.remove("visible");
+        setNotice(t("modelsDir.unchanged"), "ok");
+      } else if (res.warning) {
+        setNotice(res.warning, "warn");
+      } else if (res.moved_files > 0) {
+        setNotice(
+          t("modelsDir.moved", {
+            files: res.moved_files,
+            size: fmtBytes(res.moved_bytes),
+            path: finalPath,
+          }),
+          "ok"
+        );
+      } else {
+        setNotice(t("modelsDir.updated", { path: finalPath }), "ok");
+      }
+    } catch (err) {
+      ui.modelsMoveTitle.textContent = String(err);
+      setNotice(t("modelsDir.failed", { err: String(err) }), "err");
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  ui.browseModelsDirBtn?.addEventListener("click", async () => {
+    if (!dialogOpen) return;
+    const selected = await dialogOpen({
+      directory: true,
+      multiple: false,
+      title: t("modelsDir.dialogTitle"),
+    });
+    if (typeof selected === "string" && selected) {
+      ui.modelsDirInput.value = selected;
+    }
+  });
+
+  ui.moveModelsDirBtn?.addEventListener("click", () => moveModelsDir(ui.modelsDirInput.value));
+  ui.openModelsDirBtn?.addEventListener("click", () =>
+    invoke?.("open_models_dir").catch((e) => setNotice(String(e), "err"))
+  );
+
+  function getLmPrecisionMap(chk) {
+    const map = {};
+    for (const item of chk?.lm_precisions || []) {
+      map[item.id] = Boolean(item.installed);
+    }
+    return map;
+  }
+
+  function syncInstallModelsBtn() {
+    const chk = currentState?.check || {};
+    const prec = ui.precisionSelect?.value || "auto";
+    if (!chk.python_path || !chk.models_ready || prec === "auto") {
+      ui.installModelsBtn.textContent = t("btn.installModels");
+      ui.installModelsBtn.classList.add("primary");
+      return;
+    }
+    const map = getLmPrecisionMap(chk);
+    const installed = Boolean(map[prec]);
+    ui.installModelsBtn.textContent = installed
+      ? t("btn.verifyPrecision", { prec: prec.toUpperCase() })
+      : t("btn.downloadPrecision", { prec: prec.toUpperCase() });
+    ui.installModelsBtn.classList.toggle("primary", !installed);
+  }
+
+  function syncLmPrecisionHint() {
+    if (!ui.lmPrecisionHintRow || !ui.lmPrecisionHint || !ui.downloadSelectedLmBtn) return;
+    const isManual = selectedLaunchMode() === "manual";
+    const prec = ui.lmPrecisionSelect?.value || "";
+    if (!isManual || !prec) {
+      ui.lmPrecisionHintRow.classList.add("hidden");
+      return;
+    }
+    const map = getLmPrecisionMap(currentState?.check);
+    const installed = Boolean(map[prec]);
+    ui.lmPrecisionHintRow.classList.remove("hidden");
+    ui.lmPrecisionHint.textContent = installed
+      ? t("settings.lmPrecisionInstalled")
+      : t("settings.lmPrecisionMissing");
+    ui.lmPrecisionHint.style.color = installed ? "var(--ok, #22c55e)" : "var(--warn, #f59e0b)";
+    ui.downloadSelectedLmBtn.classList.toggle("hidden", installed);
+  }
+
+  function renderPrecisionUI(st) {
+    const map = getLmPrecisionMap(st?.check);
+    const installedLabel = t("precision.status.installed");
+    const missingLabel = t("precision.status.missing");
+    if (ui.precisionSelect) {
+      for (const opt of ui.precisionSelect.options) {
+        if (!opt.value || opt.value === "auto") continue;
+        const base = t(`precision.${opt.value}`);
+        const badge = map[opt.value] ? installedLabel : missingLabel;
+        opt.textContent = `${base} · ${badge}`;
+      }
+    }
+    if (ui.lmPrecisionSelect) {
+      for (const opt of ui.lmPrecisionSelect.options) {
+        if (!opt.value) continue;
+        const badge = map[opt.value] ? installedLabel : missingLabel;
+        opt.textContent = `${opt.value.toUpperCase()}（${badge}）`;
+      }
+    }
+    syncInstallModelsBtn();
+    syncLmPrecisionHint();
+  }
+
+  ui.precisionSelect?.addEventListener("change", syncInstallModelsBtn);
+  ui.lmPrecisionSelect?.addEventListener("change", syncLmPrecisionHint);
+  ui.downloadSelectedLmBtn?.addEventListener("click", () => {
+    const prec = ui.lmPrecisionSelect?.value;
+    if (!prec || !ui.precisionSelect) return;
+    ui.precisionSelect.value = prec;
+    syncInstallModelsBtn();
+    ui.installModelsBtn.click();
+  });
+
+  function selectedLaunchMode() {
+    return document.querySelector('input[name="launchMode"]:checked')?.value || "auto";
+  }
+
+  function syncLaunchManualUI() {
+    const isManual = selectedLaunchMode() === "manual";
+    if (ui.launchManualFieldset) ui.launchManualFieldset.disabled = !isManual;
+    if (ui.vramInput) ui.vramInput.disabled = !isManual || !ui.lowVramInput.checked;
+    syncLmPrecisionHint();
+  }
+
+  for (const radio of document.querySelectorAll('input[name="launchMode"]')) {
+    radio.addEventListener("change", syncLaunchManualUI);
+  }
+  ui.lowVramInput?.addEventListener("change", syncLaunchManualUI);
 
   ui.saveSettingsBtn.addEventListener("click", async () => {
     if (!invoke) return;
@@ -479,12 +717,32 @@
           model_source: ui.modelSourceSelect.value,
           http_proxy: ui.proxyInput.value,
           audio_vram_gib: ui.vramInput.value,
+          model_load_mode: ui.modelLoadModeSelect.value,
+          launch_mode: selectedLaunchMode(),
+          lm_precision: ui.lmPrecisionSelect.value,
+          staged: ui.stagedSelect.value === "true",
+          low_vram: ui.lowVramInput.checked,
+          split_vocab: ui.splitVocabInput.checked,
+          decoder_half: ui.decoderHalfInput.checked,
+          gpu_memory_utilization: ui.gpuUtilInput.value,
+          kv_cache_memory_mib: ui.kvCacheMibInput.value,
           backend_port: Number(ui.backendPortInput.value),
           ui_port: Number(ui.uiPortInput.value),
           close_to_tray: ui.closeToTrayInput.checked,
         },
       });
-      renderState(st);
+      const sameDir =
+        currentState &&
+        (currentState.config?.data_dir || null) === (st.config?.data_dir || null);
+      if (sameDir && currentState.cache_stats != null) {
+        st.cache_stats = currentState.cache_stats;
+        st.engine_version = currentState.engine_version;
+        st.engine_outdated = currentState.engine_outdated;
+        renderState(st);
+      } else {
+        renderState(st);
+        refreshDeferredState();
+      }
       setNotice(t("settings.saved"), "ok");
     } catch (err) {
       setNotice(t("settings.saveFailed", { err: String(err) }), "err");
@@ -526,6 +784,7 @@
       const res = await invoke("clean_cache");
       const st = await invoke("get_bootstrap_state");
       renderState(st);
+      refreshDeferredState();
       setNotice(t("tools.cache.done", { freed: fmtBytes(res.freed_bytes) }), "ok");
     } catch (err) {
       setNotice(t("tools.cache.failed", { err: String(err) }), "err");
@@ -586,6 +845,27 @@
         ui.progressStats.textContent = parts.join(" · ") || p.stage || "";
         if (p.message) appendLog(p.message);
       });
+      await listen("models-move-progress", (ev) => {
+        const p = ev.payload || {};
+        ui.modelsMoveProgressWrap.classList.add("visible");
+        ui.modelsMoveTitle.textContent = p.message || p.stage || t("progress.processing");
+        if (typeof p.percent === "number") {
+          ui.modelsMoveFill.style.width = `${Math.max(0, Math.min(100, p.percent)).toFixed(1)}%`;
+        }
+        const parts = [];
+        if (typeof p.percent === "number") parts.push(`${p.percent.toFixed(1)}%`);
+        if (p.total_bytes > 0) {
+          parts.push(`${fmtBytes(p.bytes_done)} / ${fmtBytes(p.total_bytes)}`);
+        }
+        if (typeof p.speed_mb_s === "number" && p.speed_mb_s > 0) {
+          parts.push(`${p.speed_mb_s.toFixed(1)} MB/s`);
+        }
+        if (p.eta_sec != null && p.stage === "moving" && p.eta_sec > 0) {
+          parts.push(t("progress.eta", { eta: fmtEta(p.eta_sec) }));
+        }
+        ui.modelsMoveStats.textContent = parts.join(" · ") || p.stage || "";
+        ui.modelsMoveDetail.textContent = p.current_file || "";
+      });
     }
 
     try {
@@ -595,6 +875,7 @@
       }
       const st = await invoke("get_bootstrap_state");
       const ready = renderState(st);
+      refreshDeferredState();
       const launchSt = await invoke("get_launch_status").catch(() => null);
       if (launchSt && launchSt.phase && launchSt.phase !== "idle") {
         applyLaunchProgress(launchSt);

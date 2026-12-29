@@ -2,7 +2,7 @@ import { state, api, $, fmtShortDate, fmtTime, audio, toast, showError, SVG_PLAY
 import { t } from "/i18n.js";
 import { renderLibrary, loadLibrary, filteredSessions, openSongContextMenu } from "/library.js";
 import { syncRetakeVisibility } from "/settings.js";
-import { setReference, setMode, syncStyleChips, setRunningUI, pollEvents } from "/composer.js";
+import { setReference, setMode, syncStyleChips, setRunningUI, pollEvents, runStudioTask } from "/composer.js";
 import { openStemsModal } from "/audio-tools.js";
 import { openRetakeWorkspace } from "/retake-studio.js";
 
@@ -546,9 +546,16 @@ function renderDetailLyrics(id, rawLyrics, durationSec, title, sub) {
     const prevText = alignBtn.textContent;
     let ok = false;
     alignBtn.disabled = true;
+    alignBtn.classList.add("ai-btn-loading");
     alignBtn.textContent = "对齐中...";
     try {
-      const res = await api("/api/studio/align-lyrics", { id, lyrics: rawLyrics });
+      const res = await runStudioTask("/api/studio/align-lyrics", { id, lyrics: rawLyrics }, {
+        fallbackLabel: "正在准备歌词对齐...",
+        onUpdate: (tk) => {
+          const pct = tk.total > 0 && tk.current != null ? ` ${Math.min(100, Math.floor((100 * tk.current) / tk.total))}%` : "";
+          alignBtn.textContent = `对齐中${pct}...`;
+        },
+      });
       if (res?.lrc) {
         ok = true;
         saveLyricCal(id, { offset: 0, anchors: [] });
@@ -559,6 +566,7 @@ function renderDetailLyrics(id, rawLyrics, durationSec, title, sub) {
     } catch (err) {
       toast(t("detail.alignFailed", { err: err.message || err }), "err");
     } finally {
+      alignBtn.classList.remove("ai-btn-loading");
       alignBtn.disabled = false;
       if (!ok) alignBtn.textContent = prevText;
     }

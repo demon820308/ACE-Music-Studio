@@ -21,7 +21,7 @@ import {
   onModalClose,
   triggerDownload,
 } from "/core.js";
-import { setMode, openPickSongModal, uploadAudioFile, setRunningUI, pollEvents, registerRetakeDropHandler } from "/composer.js";
+import { setMode, openPickSongModal, uploadAudioFile, setRunningUI, setProgress, pollEvents, registerRetakeDropHandler, runStudioTask } from "/composer.js";
 import { loadLibrary } from "/library.js";
 import { openDetail } from "/player-detail.js";
 import { refreshStatus } from "/settings.js";
@@ -1343,7 +1343,13 @@ function bindRetakeStudioEvents() {
       btn.disabled = true;
       btn.textContent = "分轨中...";
       try {
-        const res = await api("/api/studio/stems", { id: rs.song.id });
+        const res = await runStudioTask("/api/studio/stems", { id: rs.song.id }, {
+          fallbackLabel: "正在准备音轨分离...",
+          onUpdate: (tk) => {
+            const pct = tk.total > 0 && tk.current != null ? ` ${Math.min(100, Math.floor((100 * tk.current) / tk.total))}%` : "";
+            btn.textContent = `分轨中${pct}...`;
+          },
+        });
         rs.stems.clear();
         for (const st of res.stems || []) rs.stems.add(st.id);
         syncTrackPills();
@@ -1367,9 +1373,16 @@ function bindRetakeStudioEvents() {
       rs.busy = true;
       const btn = $("btn-retake-align-lyrics");
       btn.disabled = true;
+      btn.classList.add("ai-btn-loading");
       btn.textContent = "对齐中...";
       try {
-        const res = await api("/api/studio/align-lyrics", { id: rs.song.id, lyrics: rawLyrics });
+        const res = await runStudioTask("/api/studio/align-lyrics", { id: rs.song.id, lyrics: rawLyrics }, {
+          fallbackLabel: "正在准备歌词对齐...",
+          onUpdate: (tk) => {
+            const pct = tk.total > 0 && tk.current != null ? ` ${Math.min(100, Math.floor((100 * tk.current) / tk.total))}%` : "";
+            btn.textContent = `对齐中${pct}...`;
+          },
+        });
         if (rs.detail) rs.detail.aligned_lyrics = res.lines || res.aligned_lyrics || [];
         rs.lyrics = parseAlignedLyrics(rs.detail);
         renderLyricsLocator();
@@ -1378,6 +1391,7 @@ function bindRetakeStudioEvents() {
         toast(err.message || "歌词对齐失败", "err");
       } finally {
         rs.busy = false;
+        btn.classList.remove("ai-btn-loading");
         btn.disabled = false;
         btn.textContent = "AI 对齐歌词";
       }
@@ -1661,13 +1675,11 @@ function bindRetakeStudioEvents() {
         setRunningUI(true);
         const wasSleeping = isEngineSleeping();
         if (wasSleeping) startEngineBootPoll();
-        if ($("progress-label")) {
-          $("progress-label").textContent = wasSleeping
-            ? t("engine.waking")
-            : (scope === "range"
-              ? `正在 AI 重绘 ${fmtPrecise(startSec)} - ${fmtPrecise(endSec)}...`
-              : `正在从 ${fmtPrecise(startSec)} 续写重绘...`);
-        }
+        setProgress(wasSleeping
+          ? t("boot.loading")
+          : (scope === "range"
+            ? `正在 AI 重绘 ${fmtPrecise(startSec)} - ${fmtPrecise(endSec)}...`
+            : `正在从 ${fmtPrecise(startSec)} 续写重绘...`), null, null, "");
         const version = await api(`/api/sessions/${rs.song.id}/retake`, payload);
         if (wasSleeping) refreshStatus();
         state.runningId = version.id;

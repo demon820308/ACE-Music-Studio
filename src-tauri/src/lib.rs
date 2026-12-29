@@ -3,6 +3,7 @@ pub mod config;
 pub mod diagnostics;
 pub mod installer;
 pub mod menu_text;
+pub mod models_mover;
 pub mod platform;
 pub mod supervisor;
 pub mod tray;
@@ -10,6 +11,7 @@ pub mod updater;
 
 use serde::{Deserialize, Serialize};
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Mutex;
 use std::time::Duration;
 use tauri::{AppHandle, Emitter, Manager, State, WindowEvent};
@@ -17,6 +19,7 @@ use tauri::{AppHandle, Emitter, Manager, State, WindowEvent};
 use config::{config_file_path, load_or_bootstrap_config, save_config_atomic, StudioConfig};
 use diagnostics::{CacheStats, CleanCacheResult};
 use installer::NetworkProbeResult;
+use models_mover::ModelsMoveProgress;
 use platform::system::PathHealth;
 use supervisor::{EnvironmentCheck, LaunchStatus, ServiceSupervisor};
 use updater::AppUpdateInfo;
@@ -28,6 +31,7 @@ pub struct AppState {
     pub pending_app_update: Mutex<Option<AppUpdateInfo>>,
     pub audiocpp: audiocpp::AudioCppManager,
     pub launch_status: Mutex<LaunchStatus>,
+    pub models_moving: AtomicBool,
 }
 
 fn set_launch_status(
@@ -129,6 +133,11 @@ fn spawn_engine_prewarm(app: AppHandle) {
             return;
         }
 
+        if cfg.model_load_mode != "resident" {
+            set_launch_status(&app, "ready", 100, "按需加载已就绪", "", Some(url), None);
+            return;
+        }
+
         set_launch_status(
             &app,
             "booting",
@@ -186,9 +195,27 @@ pub struct BootstrapState {
     pub engine_outdated: bool,
     pub target_engine_version: String,
     pub path_health: Option<PathHealth>,
-    pub cache_stats: CacheStats,
+    pub cache_stats: Option<CacheStats>,
+    pub resolved_models_dir: Option<PathBuf>,
     pub config: StudioConfig,
     pub check: EnvironmentCheck,
+}
+
+#[derive(Debug, Serialize)]
+pub struct MoveModelsResult {
+    pub state: BootstrapState,
+    pub moved_files: usize,
+    pub moved_bytes: u64,
+    pub unchanged: bool,
+    pub warning: Option<String>,
+}
+
+#[derive(Debug, Serialize)]
+pub struct DeferredState {
+    pub data_dir: Option<String>,
+    pub engine_version: Option<String>,
+    pub engine_outdated: bool,
+    pub cache_stats: CacheStats,
 }
 
 #[derive(Debug, Deserialize)]
@@ -196,6 +223,15 @@ pub struct SettingsPatch {
     pub model_source: Option<String>,
     pub http_proxy: Option<String>,
     pub audio_vram_gib: Option<String>,
+    pub model_load_mode: Option<String>,
+    pub launch_mode: Option<String>,
+    pub lm_precision: Option<String>,
+    pub staged: Option<bool>,
+    pub low_vram: Option<bool>,
+    pub split_vocab: Option<bool>,
+    pub decoder_half: Option<bool>,
+    pub gpu_memory_utilization: Option<String>,
+    pub kv_cache_memory_mib: Option<String>,
     pub backend_port: Option<u16>,
     pub ui_port: Option<u16>,
     pub close_to_tray: Option<bool>,
@@ -211,24 +247,20 @@ fn build_bootstrap_state(
         .data_dir
         .as_deref()
         .map(platform::system::inspect_path_health);
-    let cache_stats = diagnostics::inspect_cache(&cfg);
-    let engine_version = diagnostics::read_local_engine_version(&cfg);
     let target_engine_version = platform::upstream::SUPPORTED_ENGINE_VERSION.to_string();
-    let engine_outdated = engine_version.as_deref().is_some_and(|local| {
-        platform::upstream::compare_engine_versions(local, &target_engine_version)
-            == Some(std::cmp::Ordering::Less)
-    });
+    let resolved_models_dir = cfg.resolved_models_dir();
     BootstrapState {
         app_version: env!("CARGO_PKG_VERSION").to_string(),
         os: platform::current_os(),
         arch: platform::current_arch(),
         needs_onboarding,
         is_ui_running,
-        engine_version,
-        engine_outdated,
+        engine_version: None,
+        engine_outdated: false,
         target_engine_version,
         path_health,
-        cache_stats,
+        cache_stats: None,
+        resolved_models_dir,
         config: cfg,
         check,
     }
@@ -238,13 +270,45 @@ fn build_bootstrap_state(
 async fn get_bootstrap_state(app: AppHandle) -> Result<BootstrapState, String> {
     tauri::async_runtime::spawn_blocking(move || {
         let state = app.state::<AppState>();
-        let cfg = state.config.lock().unwrap().clone();
+        let cfg = {
+            let mut guard = state.config.lock().unwrap();
+            if let Some(settings_path) = acemusic_settings_path() {
+                if import_acemusic_launch_settings(&settings_path, &mut guard) {
+                    let _ = save_config_atomic(&config_file_path(), &guard);
+                }
+            }
+            guard.clone()
+        };
         let needs_onboarding = *state.needs_onboarding.lock().unwrap();
         let is_ui_running = state.supervisor.lock().unwrap().is_ui_alive();
         build_bootstrap_state(cfg, needs_onboarding, is_ui_running)
     })
     .await
     .map_err(|e| format!("读取状态任务异常：{e}"))
+}
+
+#[tauri::command]
+async fn get_deferred_state(app: AppHandle) -> Result<DeferredState, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        let state = app.state::<AppState>();
+        let cfg = state.config.lock().unwrap().clone();
+        let data_dir = cfg.data_dir.as_ref().map(|p| p.to_string_lossy().to_string());
+        let cache_stats = diagnostics::inspect_cache(&cfg);
+        let engine_version = diagnostics::read_local_engine_version(&cfg);
+        let target = platform::upstream::SUPPORTED_ENGINE_VERSION;
+        let engine_outdated = engine_version.as_deref().is_some_and(|local| {
+            platform::upstream::compare_engine_versions(local, target)
+                == Some(std::cmp::Ordering::Less)
+        });
+        DeferredState {
+            data_dir,
+            engine_version,
+            engine_outdated,
+            cache_stats,
+        }
+    })
+    .await
+    .map_err(|e| format!("后台检测任务异常：{e}"))
 }
 
 #[tauri::command]
@@ -276,6 +340,340 @@ fn set_data_dir(path: String, state: State<'_, AppState>) -> Result<BootstrapSta
     drop(cfg);
     let is_ui_running = state.supervisor.lock().unwrap().is_ui_alive();
     Ok(build_bootstrap_state(snapshot, false, is_ui_running))
+}
+
+struct MoveBusyGuard<'a>(&'a AtomicBool);
+impl Drop for MoveBusyGuard<'_> {
+    fn drop(&mut self) {
+        self.0.store(false, Ordering::SeqCst);
+    }
+}
+
+fn write_json_atomic(path: &std::path::Path, doc: &serde_json::Value) -> Result<(), String> {
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent)
+            .map_err(|e| format!("创建配置目录失败：{e}"))?;
+    }
+    let text = serde_json::to_string_pretty(doc)
+        .map_err(|e| format!("序列化 acemusic settings.json 失败：{e}"))?;
+    let tmp = path.with_extension("json.tmp");
+    std::fs::write(&tmp, text)
+        .map_err(|e| format!("写入 acemusic settings.json.tmp 失败：{e}"))?;
+    #[cfg(windows)]
+    if path.exists() {
+        let _ = std::fs::remove_file(path);
+    }
+    std::fs::rename(&tmp, path)
+        .map_err(|e| format!("替换 acemusic settings.json 失败：{e}"))?;
+    Ok(())
+}
+
+fn sync_acemusic_settings_file(settings_path: &std::path::Path, new_dir: &std::path::Path) -> Result<(), String> {
+    if !settings_path.is_file() {
+        return Ok(());
+    }
+    let raw = std::fs::read_to_string(settings_path)
+        .map_err(|e| format!("读取 acemusic settings.json 失败：{e}"))?;
+    let mut doc: serde_json::Value = serde_json::from_str(&raw)
+        .map_err(|e| format!("解析 acemusic settings.json 失败：{e}"))?;
+    let Some(obj) = doc.as_object_mut() else {
+        return Ok(());
+    };
+    obj.insert(
+        "models".to_string(),
+        serde_json::Value::String(new_dir.display().to_string()),
+    );
+    let sheetsage_dir = new_dir.join("sheetsage2");
+    if sheetsage_dir.join("ready").is_file() {
+        obj.insert(
+            "sheetsage2".to_string(),
+            serde_json::Value::String(sheetsage_dir.display().to_string()),
+        );
+    }
+    write_json_atomic(settings_path, &doc)
+}
+
+fn sync_acemusic_launch_settings(settings_path: &std::path::Path, cfg: &StudioConfig) -> Result<(), String> {
+    let mut doc: serde_json::Value = if settings_path.is_file() {
+        let raw = std::fs::read_to_string(settings_path)
+            .map_err(|e| format!("读取 acemusic settings.json 失败：{e}"))?;
+        serde_json::from_str(&raw)
+            .map_err(|e| format!("解析 acemusic settings.json 失败：{e}"))?
+    } else {
+        serde_json::json!({})
+    };
+    let Some(root) = doc.as_object_mut() else {
+        return Ok(());
+    };
+
+    let mut launch = root
+        .get("launch")
+        .and_then(|v| v.as_object())
+        .cloned()
+        .unwrap_or_default();
+
+    const MANUAL_KEYS: &[&str] = &[
+        "precision",
+        "staged",
+        "low_vram",
+        "split_vocab",
+        "decoder_half",
+        "audio_vram_gib",
+        "gpu_memory_utilization",
+        "kv_cache_memory_bytes",
+    ];
+    for key in MANUAL_KEYS {
+        launch.remove(*key);
+    }
+
+    if cfg.launch_mode == "manual" {
+        launch.insert("mode".to_string(), serde_json::json!("manual"));
+        launch.insert("staged".to_string(), serde_json::json!(cfg.staged));
+        launch.insert("low_vram".to_string(), serde_json::json!(cfg.low_vram));
+        launch.insert("split_vocab".to_string(), serde_json::json!(cfg.split_vocab));
+        launch.insert("decoder_half".to_string(), serde_json::json!(cfg.decoder_half));
+        if let Some(prec) = &cfg.lm_precision {
+            if !prec.is_empty() {
+                launch.insert("precision".to_string(), serde_json::json!(prec));
+            }
+        }
+        if cfg.low_vram {
+            if let Some(vram) = cfg
+                .audio_vram_gib
+                .as_deref()
+                .and_then(|s| s.parse::<f64>().ok())
+                .filter(|v| *v > 0.0)
+            {
+                launch.insert("audio_vram_gib".to_string(), serde_json::json!(vram));
+            }
+        }
+        if let Some(util) = cfg
+            .gpu_memory_utilization
+            .as_deref()
+            .and_then(|s| s.parse::<f64>().ok())
+            .filter(|v| *v > 0.0)
+        {
+            launch.insert("gpu_memory_utilization".to_string(), serde_json::json!(util));
+        }
+        if let Some(kv_mib) = cfg.kv_cache_memory_mib {
+            launch.insert(
+                "kv_cache_memory_bytes".to_string(),
+                serde_json::json!(kv_mib * 1024 * 1024),
+            );
+        }
+    } else {
+        launch.insert("mode".to_string(), serde_json::json!("auto"));
+    }
+
+    root.insert("launch".to_string(), serde_json::Value::Object(launch));
+    write_json_atomic(settings_path, &doc)
+}
+
+fn import_acemusic_launch_settings(settings_path: &std::path::Path, cfg: &mut StudioConfig) -> bool {
+    let Ok(raw) = std::fs::read_to_string(settings_path) else {
+        return false;
+    };
+    let Ok(doc) = serde_json::from_str::<serde_json::Value>(&raw) else {
+        return false;
+    };
+    let Some(launch) = doc.get("launch").and_then(|v| v.as_object()) else {
+        return false;
+    };
+    let Some(mode) = launch.get("mode").and_then(|v| v.as_str()) else {
+        return false;
+    };
+    if mode != "auto" && mode != "manual" {
+        return false;
+    }
+
+    let before = cfg.clone();
+    cfg.launch_mode = mode.to_string();
+    if mode == "manual" {
+        cfg.lm_precision = launch
+            .get("precision")
+            .and_then(|v| v.as_str())
+            .map(|s| s.trim().to_ascii_lowercase())
+            .filter(|s| matches!(s.as_str(), "bf16" | "mxfp8" | "fp8" | "int8" | "int4"));
+        cfg.staged = launch.get("staged").and_then(|v| v.as_bool()).unwrap_or(true);
+        cfg.low_vram = launch.get("low_vram").and_then(|v| v.as_bool()).unwrap_or(false);
+        cfg.split_vocab = launch.get("split_vocab").and_then(|v| v.as_bool()).unwrap_or(false);
+        cfg.decoder_half = launch.get("decoder_half").and_then(|v| v.as_bool()).unwrap_or(false);
+        cfg.audio_vram_gib = launch
+            .get("audio_vram_gib")
+            .and_then(|v| v.as_f64())
+            .filter(|v| *v > 0.0 && *v <= 128.0)
+            .map(|v| v.to_string());
+        cfg.gpu_memory_utilization = launch
+            .get("gpu_memory_utilization")
+            .and_then(|v| v.as_f64())
+            .filter(|v| (0.05..=0.98).contains(v))
+            .map(|v| v.to_string());
+        cfg.kv_cache_memory_mib = launch
+            .get("kv_cache_memory_bytes")
+            .and_then(|v| v.as_u64())
+            .map(|b| b / (1024 * 1024))
+            .filter(|mib| (64..=65536).contains(mib));
+    }
+    *cfg != before
+}
+
+fn acemusic_settings_path() -> Option<PathBuf> {
+    let home = std::env::var_os("USERPROFILE").or_else(|| std::env::var_os("HOME"))?;
+    Some(PathBuf::from(home).join(".config").join("acemusic").join("settings.json"))
+}
+
+#[tauri::command]
+async fn set_models_dir(path: String, app: AppHandle) -> Result<MoveModelsResult, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        let state = app.state::<AppState>();
+        if state
+            .models_moving
+            .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
+            .is_err()
+        {
+            return Err("正在移动模型目录，请等待当前任务完成".to_string());
+        }
+        let _guard = MoveBusyGuard(&state.models_moving);
+
+        if state.launch_status.lock().unwrap().phase == "booting" {
+            return Err("正在加载推理引擎，请等待完成后再更改模型存放位置".to_string());
+        }
+
+        let cfg_snapshot = state.config.lock().unwrap().clone();
+        if state.audiocpp.status(&cfg_snapshot).job.active {
+            return Err("正在下载 Studio 模型，请等待下载完成后再移动模型目录".to_string());
+        }
+
+        let old_dir = cfg_snapshot.resolved_models_dir();
+        let plan = models_mover::validate_move(old_dir.as_deref(), &path)?;
+
+        let emit = |p: ModelsMoveProgress| {
+            let _ = app.emit("models-move-progress", &p);
+        };
+
+        if plan.unchanged {
+            let needs_onboarding = *state.needs_onboarding.lock().unwrap();
+            let is_ui_running = state.supervisor.lock().unwrap().is_ui_alive();
+            return Ok(MoveModelsResult {
+                state: build_bootstrap_state(cfg_snapshot, needs_onboarding, is_ui_running),
+                moved_files: 0,
+                moved_bytes: 0,
+                unchanged: true,
+                warning: None,
+            });
+        }
+
+        if plan.has_entries {
+            emit(ModelsMoveProgress {
+                stage: "stopping".to_string(),
+                message: "正在停止后台服务以释放模型文件占用...".to_string(),
+                current_file: None,
+                files_done: 0,
+                total_files: 0,
+                bytes_done: 0,
+                total_bytes: 0,
+                percent: 2.0,
+                speed_mb_s: None,
+                eta_sec: None,
+            });
+            let report = state
+                .supervisor
+                .lock()
+                .unwrap()
+                .stop_all_and_wait(&cfg_snapshot, Duration::from_secs(10));
+            if !report.all_stopped() {
+                return Err("后台服务未能及时释放模型占用，请先点击「彻底退出」或稍后重试".to_string());
+            }
+            set_launch_status(&app, "idle", 0, "", "", None, None);
+        }
+
+        let outcome = match models_mover::execute_move(&plan, |p| emit(p)) {
+            Ok(o) => o,
+            Err(err) => {
+                emit(ModelsMoveProgress {
+                    stage: "error".to_string(),
+                    message: err.clone(),
+                    current_file: None,
+                    files_done: 0,
+                    total_files: 0,
+                    bytes_done: 0,
+                    total_bytes: 0,
+                    percent: 0.0,
+                    speed_mb_s: None,
+                    eta_sec: None,
+                });
+                return Err(err);
+            }
+        };
+
+        // Atomically persist new models_dir BEFORE deleting old_dir so a crash never loses models.
+        let mut cfg = state.config.lock().unwrap();
+        let default_models_dir = cfg.data_dir.as_ref().map(|d| d.join("models"));
+        cfg.models_dir = match default_models_dir {
+            Some(ref def) if models_mover::paths_equal(def, &plan.new_dir) => None,
+            _ => Some(plan.new_dir.clone()),
+        };
+        save_config_atomic(&config_file_path(), &cfg)?;
+        let snapshot = cfg.clone();
+        drop(cfg);
+
+        let mut warning = None;
+        if let Some(settings_path) = acemusic_settings_path() {
+            if let Err(sync_err) = sync_acemusic_settings_file(&settings_path, &plan.new_dir) {
+                warning = Some(format!(
+                    "模型已移动到新目录，但未能同步更新 acemusic 配置（{sync_err}）"
+                ));
+            }
+        }
+        if let Some(old_to_clean) = outcome.cleanup_old_dir {
+            emit(ModelsMoveProgress {
+                stage: "cleaning".to_string(),
+                message: "配置已更新，正在清理原目录中的旧模型文件...".to_string(),
+                current_file: None,
+                files_done: outcome.moved_files,
+                total_files: outcome.moved_files,
+                bytes_done: outcome.moved_bytes,
+                total_bytes: outcome.moved_bytes,
+                percent: 95.0,
+                speed_mb_s: None,
+                eta_sec: Some(0),
+            });
+            if let Err(clean_err) = models_mover::cleanup_old_models_dir(&old_to_clean) {
+                warning = Some(format!(
+                    "模型已成功移动到新目录，但原目录部分文件未能自动删除（可手动清理）：{clean_err}"
+                ));
+            }
+        }
+
+        emit(ModelsMoveProgress {
+            stage: "done".to_string(),
+            message: if outcome.moved_files > 0 {
+                format!("模型移动完成（共 {} 个文件）", outcome.moved_files)
+            } else {
+                "模型存放位置已更新".to_string()
+            },
+            current_file: None,
+            files_done: outcome.moved_files,
+            total_files: outcome.moved_files,
+            bytes_done: outcome.moved_bytes,
+            total_bytes: outcome.moved_bytes,
+            percent: 100.0,
+            speed_mb_s: None,
+            eta_sec: Some(0),
+        });
+
+        let needs_onboarding = *state.needs_onboarding.lock().unwrap();
+        let is_ui_running = state.supervisor.lock().unwrap().is_ui_alive();
+        Ok(MoveModelsResult {
+            state: build_bootstrap_state(snapshot, needs_onboarding, is_ui_running),
+            moved_files: outcome.moved_files,
+            moved_bytes: outcome.moved_bytes,
+            unchanged: false,
+            warning,
+        })
+    })
+    .await
+    .map_err(|e| format!("移动模型任务异常：{e}"))?
 }
 
 #[tauri::command]
@@ -319,6 +717,66 @@ fn update_settings(
             Some(trimmed.to_string())
         };
     }
+    if let Some(mode) = patch.model_load_mode {
+        match mode.as_str() {
+            "on_demand" | "resident" => cfg.model_load_mode = mode,
+            other => return Err(format!("不支持的模型加载模式：{other}")),
+        }
+    }
+    if let Some(launch_mode) = patch.launch_mode {
+        match launch_mode.as_str() {
+            "auto" | "manual" => cfg.launch_mode = launch_mode,
+            other => return Err(format!("不支持的推理配置模式：{other}")),
+        }
+    }
+    if let Some(prec) = patch.lm_precision {
+        let trimmed = prec.trim().to_ascii_lowercase();
+        cfg.lm_precision = match trimmed.as_str() {
+            "" => None,
+            "bf16" | "mxfp8" | "fp8" | "int8" | "int4" => Some(trimmed),
+            other => return Err(format!("不支持的语言模型精度：{other}")),
+        };
+    }
+    if let Some(staged) = patch.staged {
+        cfg.staged = staged;
+    }
+    if let Some(low_vram) = patch.low_vram {
+        cfg.low_vram = low_vram;
+    }
+    if let Some(split_vocab) = patch.split_vocab {
+        cfg.split_vocab = split_vocab;
+    }
+    if let Some(decoder_half) = patch.decoder_half {
+        cfg.decoder_half = decoder_half;
+    }
+    if let Some(gpu_util) = patch.gpu_memory_utilization {
+        let trimmed = gpu_util.trim();
+        cfg.gpu_memory_utilization = if trimmed.is_empty() {
+            None
+        } else {
+            let parsed: f64 = trimmed
+                .parse()
+                .map_err(|_| "vLLM GPU 利用率必须是数字（例如 0.3）".to_string())?;
+            if !(0.05..=0.98).contains(&parsed) {
+                return Err("vLLM GPU 利用率需在 0.05 ~ 0.98 之间".to_string());
+            }
+            Some(trimmed.to_string())
+        };
+    }
+    if let Some(kv_mib) = patch.kv_cache_memory_mib {
+        let trimmed = kv_mib.trim();
+        cfg.kv_cache_memory_mib = if trimmed.is_empty() {
+            None
+        } else {
+            let parsed: u64 = trimmed
+                .parse()
+                .map_err(|_| "KV Cache (MiB) 必须是整数（例如 512）".to_string())?;
+            if !(64..=65536).contains(&parsed) {
+                return Err("KV Cache (MiB) 需在 64 ~ 65536 之间".to_string());
+            }
+            Some(parsed)
+        };
+    }
 
     let next_backend = patch.backend_port.unwrap_or(cfg.backend_port);
     let next_ui = patch.ui_port.unwrap_or(cfg.ui_port);
@@ -341,6 +799,9 @@ fn update_settings(
     }
 
     save_config_atomic(&config_file_path(), &cfg)?;
+    if let Some(settings_path) = acemusic_settings_path() {
+        sync_acemusic_launch_settings(&settings_path, &cfg)?;
+    }
     let snapshot = cfg.clone();
     drop(cfg);
 
@@ -486,6 +947,16 @@ fn open_output_dir(state: State<'_, AppState>) -> Result<(), String> {
         .resolved_out_dir()
         .ok_or_else(|| "尚未配置作品输出目录".to_string())?;
     std::fs::create_dir_all(&dir).map_err(|e| format!("无法创建输出目录：{e}"))?;
+    platform::process::open_in_file_manager(&dir)
+}
+
+#[tauri::command]
+fn open_models_dir(state: State<'_, AppState>) -> Result<(), String> {
+    let cfg = state.config.lock().unwrap().clone();
+    let dir = cfg
+        .resolved_models_dir()
+        .ok_or_else(|| "尚未配置模型存放目录".to_string())?;
+    std::fs::create_dir_all(&dir).map_err(|e| format!("无法创建模型目录：{e}"))?;
     platform::process::open_in_file_manager(&dir)
 }
 
@@ -720,29 +1191,19 @@ fn start_update_bridge(app: AppHandle) -> Option<String> {
                         let eng = state.supervisor.lock().unwrap().engine_state(&cfg);
                         ("200 OK", serde_json::json!({ "state": eng }).to_string())
                     }
-                    ("POST", "/engine/sleep") => {
+                    ("GET", "/models/precisions") => {
                         let state = app.state::<AppState>();
-                        if state.launch_status.lock().unwrap().phase == "booting" {
-                            (
-                                "409 Conflict",
-                                serde_json::json!({ "error": "推理引擎正在加载中，请稍候再休眠。" }).to_string(),
-                            )
-                        } else {
-                            let cfg = state.config.lock().unwrap().clone();
-                            let res = state.supervisor.lock().unwrap().sleep_engine(&cfg);
-                            match res {
-                                Ok(()) => ("200 OK", serde_json::json!({ "ok": true, "state": "sleeping" }).to_string()),
-                                Err(err) => (
-                                    "500 Internal Server Error",
-                                    serde_json::json!({ "error": err }).to_string(),
-                                ),
-                            }
-                        }
+                        let cfg = state.config.lock().unwrap().clone();
+                        let check = supervisor::ServiceSupervisor::inspect(&cfg);
+                        (
+                            "200 OK",
+                            serde_json::json!({ "precisions": check.lm_precisions }).to_string(),
+                        )
                     }
                     ("POST", "/engine/wake") => {
                         let state = app.state::<AppState>();
                         if state.launch_status.lock().unwrap().phase == "booting" {
-                            // Wait for the in-flight background prewarm instead of double-waking.
+                            // Wait for in-flight wake/prewarm instead of double-waking.
                             let start = std::time::Instant::now();
                             loop {
                                 let st = state.launch_status.lock().unwrap().clone();
@@ -758,51 +1219,76 @@ fn start_update_bridge(app: AppHandle) -> Option<String> {
                                 if start.elapsed() >= supervisor::MODEL_WAKE_TIMEOUT {
                                     break (
                                         "504 Gateway Timeout",
-                                        serde_json::json!({ "error": "等待推理引擎加载超时" }).to_string(),
+                                        serde_json::json!({ "error": "等待模型加载超时" }).to_string(),
                                     );
                                 }
-                                std::thread::sleep(Duration::from_millis(300));
+                                std::thread::sleep(Duration::from_millis(250));
                             }
                         } else {
                             let cfg = state.config.lock().unwrap().clone();
-                            let url = cfg.ui_url();
-                            set_launch_status(
-                                &app,
-                                "booting",
-                                15,
-                                "正在唤醒推理引擎",
-                                "正在将模型加载回显存...",
-                                Some(url.clone()),
-                                Some(supervisor::normal_eta_secs(cfg.last_startup_secs)),
-                            );
-                            let app_for_cb = app.clone();
-                            let url_for_cb = url.clone();
-                            let res = supervisor::wake_engine_unlocked(
-                                &state.supervisor,
-                                &cfg,
-                                |pct, title, detail, eta| {
-                                    set_launch_status(
-                                        &app_for_cb,
-                                        "booting",
-                                        pct,
-                                        title,
-                                        detail,
-                                        Some(url_for_cb.clone()),
-                                        eta,
-                                    );
-                                },
-                            );
-                            match res {
-                                Ok(_) => {
-                                    set_launch_status(&app, "ready", 100, "推理引擎已就绪", "", Some(url), None);
-                                    ("200 OK", serde_json::json!({ "ok": true, "state": "running" }).to_string())
-                                }
-                                Err(err) => {
-                                    set_launch_status(&app, "error", 0, "推理引擎唤醒失败", err.clone(), Some(url), None);
-                                    (
-                                        "500 Internal Server Error",
-                                        serde_json::json!({ "error": err }).to_string(),
-                                    )
+                            let ui_url = state
+                                .launch_status
+                                .lock()
+                                .unwrap()
+                                .ui_url
+                                .clone()
+                                .or_else(|| Some(cfg.ui_url()));
+                            if state.supervisor.lock().unwrap().engine_state(&cfg) == "running" {
+                                ("200 OK", serde_json::json!({ "ok": true, "state": "running" }).to_string())
+                            } else {
+                                set_launch_status(
+                                    &app,
+                                    "booting",
+                                    35,
+                                    "正在加载推理模型到显存",
+                                    "按需加载中，完成后自动开始生成...",
+                                    ui_url.clone(),
+                                    Some(supervisor::normal_eta_secs(cfg.last_startup_secs)),
+                                );
+                                let app_cb = app.clone();
+                                let url_cb = ui_url.clone();
+                                match supervisor::wake_engine_unlocked(
+                                    &state.supervisor,
+                                    &cfg,
+                                    |pct, title, detail, eta| {
+                                        set_launch_status(
+                                            &app_cb,
+                                            "booting",
+                                            pct,
+                                            title,
+                                            detail,
+                                            url_cb.clone(),
+                                            eta,
+                                        );
+                                    },
+                                ) {
+                                    Ok(_) => {
+                                        set_launch_status(
+                                            &app,
+                                            "ready",
+                                            100,
+                                            "推理引擎已就绪",
+                                            "",
+                                            ui_url,
+                                            None,
+                                        );
+                                        ("200 OK", serde_json::json!({ "ok": true, "state": "running" }).to_string())
+                                    }
+                                    Err(err) => {
+                                        set_launch_status(
+                                            &app,
+                                            "error",
+                                            0,
+                                            "推理引擎加载失败",
+                                            err.clone(),
+                                            ui_url,
+                                            None,
+                                        );
+                                        (
+                                            "500 Internal Server Error",
+                                            serde_json::json!({ "error": err }).to_string(),
+                                        )
+                                    }
                                 }
                             }
                         }
@@ -840,7 +1326,12 @@ fn quit_and_release_vram(app: AppHandle, state: State<'_, AppState>) {
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
-    let (cfg, needs_onboarding) = load_or_bootstrap_config();
+    let (mut cfg, needs_onboarding) = load_or_bootstrap_config();
+    if let Some(settings_path) = acemusic_settings_path() {
+        if import_acemusic_launch_settings(&settings_path, &mut cfg) && !needs_onboarding {
+            let _ = save_config_atomic(&config_file_path(), &cfg);
+        }
+    }
 
     tauri::Builder::default()
         .plugin(tauri_plugin_dialog::init())
@@ -851,10 +1342,13 @@ pub fn run() {
             pending_app_update: Mutex::new(None),
             audiocpp: audiocpp::AudioCppManager::default(),
             launch_status: Mutex::new(LaunchStatus::default()),
+            models_moving: AtomicBool::new(false),
         })
         .invoke_handler(tauri::generate_handler![
             get_bootstrap_state,
+            get_deferred_state,
             set_data_dir,
+            set_models_dir,
             update_settings,
             probe_network,
             check_app_update,
@@ -869,6 +1363,7 @@ pub fn run() {
             prewarm_studio,
             launch_studio,
             open_data_dir,
+            open_models_dir,
             open_output_dir,
             quit_and_release_vram
         ])
@@ -920,4 +1415,128 @@ pub fn run() {
         })
         .run(tauri::generate_context!())
         .expect("error while running Ace-Music-Studio");
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn sync_acemusic_settings_updates_models_and_sheetsage2() {
+        let base = std::env::temp_dir().join(format!("ace_sync_test_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        let new_models = base.join("models");
+        let sheetsage = new_models.join("sheetsage2");
+        std::fs::create_dir_all(&sheetsage).unwrap();
+        std::fs::write(sheetsage.join("ready"), "ready").unwrap();
+
+        let settings = base.join("settings.json");
+        std::fs::write(
+            &settings,
+            r#"{"models":"F:\\old\\models","sheetsage2":"F:\\old\\models\\sheetsage2","onboarded":true}"#,
+        )
+        .unwrap();
+
+        sync_acemusic_settings_file(&settings, &new_models).unwrap();
+        let out: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(&settings).unwrap()).unwrap();
+        assert_eq!(out["models"], new_models.display().to_string());
+        assert_eq!(out["sheetsage2"], sheetsage.display().to_string());
+        assert_eq!(out["onboarded"], true);
+
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn sync_acemusic_launch_settings_writes_manual_and_auto() {
+        let base = std::env::temp_dir().join(format!("ace_launch_sync_test_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        let settings = base.join("settings.json");
+        std::fs::create_dir_all(&base).unwrap();
+        std::fs::write(
+            &settings,
+            r#"{"models":"K:\\models","launch":{"mode":"auto","loop_depth":2,"model":"flash"},"onboarded":true}"#,
+        )
+        .unwrap();
+
+        let mut cfg = StudioConfig::default();
+        cfg.launch_mode = "manual".to_string();
+        cfg.lm_precision = Some("bf16".to_string());
+        cfg.staged = true;
+        cfg.low_vram = true;
+        cfg.audio_vram_gib = Some("4.5".to_string());
+        cfg.split_vocab = true;
+        cfg.decoder_half = false;
+        cfg.gpu_memory_utilization = Some("0.35".to_string());
+        cfg.kv_cache_memory_mib = Some(512);
+
+        sync_acemusic_launch_settings(&settings, &cfg).unwrap();
+        let out: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(&settings).unwrap()).unwrap();
+        assert_eq!(out["models"], "K:\\models");
+        assert_eq!(out["onboarded"], true);
+        assert_eq!(out["launch"]["mode"], "manual");
+        assert_eq!(out["launch"]["model"], "flash");
+        assert_eq!(out["launch"]["loop_depth"], 2);
+        assert_eq!(out["launch"]["precision"], "bf16");
+        assert_eq!(out["launch"]["staged"], true);
+        assert_eq!(out["launch"]["low_vram"], true);
+        assert_eq!(out["launch"]["audio_vram_gib"], 4.5);
+        assert_eq!(out["launch"]["split_vocab"], true);
+        assert_eq!(out["launch"]["decoder_half"], false);
+        assert_eq!(out["launch"]["gpu_memory_utilization"], 0.35);
+        assert_eq!(out["launch"]["kv_cache_memory_bytes"], 512 * 1024 * 1024);
+
+        cfg.launch_mode = "auto".to_string();
+        sync_acemusic_launch_settings(&settings, &cfg).unwrap();
+        let out_auto: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(&settings).unwrap()).unwrap();
+        assert_eq!(out_auto["launch"]["mode"], "auto");
+        assert_eq!(out_auto["launch"]["model"], "flash");
+        assert!(out_auto["launch"].get("precision").is_none());
+        assert!(out_auto["launch"].get("staged").is_none());
+
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn import_acemusic_launch_settings_syncs_webui_changes_back() {
+        let base = std::env::temp_dir().join(format!("ace_launch_import_test_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        let settings = base.join("settings.json");
+        std::fs::create_dir_all(&base).unwrap();
+        std::fs::write(
+            &settings,
+            r#"{
+                "launch": {
+                    "mode": "manual",
+                    "precision": "bf16",
+                    "staged": false,
+                    "low_vram": true,
+                    "audio_vram_gib": 4.5,
+                    "split_vocab": true,
+                    "decoder_half": true,
+                    "gpu_memory_utilization": 0.4,
+                    "kv_cache_memory_bytes": 536870912
+                }
+            }"#,
+        )
+        .unwrap();
+
+        let mut cfg = StudioConfig::default();
+        assert!(import_acemusic_launch_settings(&settings, &mut cfg));
+        assert_eq!(cfg.launch_mode, "manual");
+        assert_eq!(cfg.lm_precision.as_deref(), Some("bf16"));
+        assert!(!cfg.staged);
+        assert!(cfg.low_vram);
+        assert_eq!(cfg.audio_vram_gib.as_deref(), Some("4.5"));
+        assert!(cfg.split_vocab);
+        assert!(cfg.decoder_half);
+        assert_eq!(cfg.gpu_memory_utilization.as_deref(), Some("0.4"));
+        assert_eq!(cfg.kv_cache_memory_mib, Some(512));
+        // Second import with identical content is a no-op.
+        assert!(!import_acemusic_launch_settings(&settings, &mut cfg));
+
+        let _ = std::fs::remove_dir_all(&base);
+    }
 }

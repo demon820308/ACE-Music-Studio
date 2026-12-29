@@ -1,6 +1,6 @@
-import { $, activeModel, state, isWholeSongModel, WHOLE_SONG_MODELS, supportsStreaming, supportsReference, isEngineSleeping, startEngineBootPoll, api, MODEL_LABELS, showError, toast, openModal, audio, showDialog } from "/core.js";
+import { $, activeModel, state, isWholeSongModel, WHOLE_SONG_MODELS, supportsStreaming, supportsReference, isEngineSleeping, api, MODEL_LABELS, showError, toast, openModal, audio, showDialog } from "/core.js";
 import { t } from "/i18n.js";
-import { clearReference, setMode } from "/composer.js";
+import { clearReference, setMode, resolveEngineLoadView } from "/composer.js";
 import { loadLlmConfig } from "/llm.js";
 
 export function syncYue2CoverState() {
@@ -98,26 +98,41 @@ function syncModelFormUI(info) {
 }
 
 let _loadingPollTimer = null;
-function syncLoadingBootBar(isLoading, readiness) {
+let _readinessStartedAt = null;
+async function syncLoadingBootBar(isLoading, readiness, info = null) {
   const bar = $("engine-boot-bar");
   const textEl = $("engine-boot-text");
+  const elapsedEl = $("engine-boot-elapsed");
+  const etaEl = $("engine-boot-eta");
   const pctEl = $("engine-boot-pct");
   const fillEl = $("engine-boot-fill");
   if (!isLoading) {
+    _readinessStartedAt = null;
     if (_loadingPollTimer) { clearTimeout(_loadingPollTimer); _loadingPollTimer = null; }
     if (bar?.dataset.source === "readiness") {
       bar.hidden = true;
+      bar.classList.remove("is-task");
       delete bar.dataset.source;
     }
     return;
   }
+  if (!_readinessStartedAt) _readinessStartedAt = Date.now();
+  if (bar && bar.dataset.source === "task") return;
   if (bar && textEl && pctEl && fillEl && (bar.hidden || bar.dataset.source === "readiness")) {
+    const eng = await api("/api/studio/engine/stage").catch(() => null);
+    if (bar.dataset.source === "task") return;
+    const view = resolveEngineLoadView(eng, info || state.modelInfo, _readinessStartedAt, Date.now());
+    const elapsedSec = Math.max(0, Math.floor((Date.now() - _readinessStartedAt) / 1000));
     bar.dataset.source = "readiness";
     bar.hidden = false;
-    bar.classList.remove("error");
-    textEl.textContent = `正在加载推理模型（${readiness || "loading"}）...`;
-    pctEl.textContent = "";
-    fillEl.style.width = "60%";
+    bar.classList.remove("error", "is-task");
+    bar.title = view.label;
+    textEl.textContent = view.label;
+    if (elapsedEl) elapsedEl.textContent = elapsedSec > 0 ? `已运行 ${elapsedSec}s` : "";
+    if (etaEl) etaEl.textContent = view.etaText || "";
+    pctEl.textContent = view.countText || `${view.current}%`;
+    fillEl.classList.remove("is-indeterminate");
+    fillEl.style.width = `${Math.max(2, view.current)}%`;
   }
   if (!_loadingPollTimer) {
     _loadingPollTimer = setTimeout(() => { _loadingPollTimer = null; refreshStatus(); }, 1500);
@@ -137,32 +152,21 @@ export async function refreshStatus() {
     const isSleeping = isEngineSleeping(info);
     const isLoading = !isReady && !isSleeping && Boolean(info.readiness) && info.readiness !== "idle" && info.readiness !== "failed";
     const isBusy = Boolean(info.busy || info.running?.length || info.queued?.length || state.isRunning);
-    syncLoadingBootBar(isLoading, info.readiness);
+    syncLoadingBootBar(isLoading, info.readiness, info);
     serviceState = isReady ? "ok" : "warn";
     serviceLabel = isReady
       ? "引擎就绪"
-      : (isSleeping ? "已休眠（释放显存）" : (info.readiness === "idle" ? "模型待唤醒" : (info.readiness || "启动中")));
+      : (isSleeping ? "按需待命（未加载模型）" : (info.readiness === "idle" ? "待加载模型" : (info.readiness || "启动中")));
     $("dot-service").className = `dot ${serviceState}`;
-    $("txt-service").textContent = isReady ? "就绪" : (isSleeping ? "已休眠" : (info.readiness || "启动中"));
+    $("txt-service").textContent = isReady ? "就绪" : (isSleeping ? "待加载" : (info.readiness || "启动中"));
     $("txt-device").textContent = `${modelName}${prec} · ${info.audio_device || ""}`.trim();
     if ($("txt-rail-model")) $("txt-rail-model").textContent = `${modelName}${prec}`.trim();
     if ($("btn-rail-model")) $("btn-rail-model").title = t("settings.currentModelTitle", { model: `${modelName}${prec}`.trim() });
     syncLoraBadge(info.lora);
     syncModelFormUI(info);
-    const canSleep = Boolean(state.updateBridge) && isReady;
-    const showWake = !isReady && (isSleeping || info.readiness === "idle");
-    for (const id of ["btn-sleep-engine", "btn-runtime-sleep"]) {
-      if ($(id)) {
-        $(id).hidden = !canSleep;
-        $(id).disabled = isBusy;
-      }
-    }
-    for (const id of ["btn-wake-model", "btn-runtime-wake"]) {
-      if ($(id)) $(id).hidden = state.updateBridge ? !showWake : false;
-    }
     if (isSleeping) {
       $("dot-cover").className = "dot warn";
-      $("txt-cover").textContent = "休眠中";
+      $("txt-cover").textContent = "待加载";
       $("dot-overall").className = "dot warn";
       $("txt-overall").textContent = serviceLabel;
       $("btn-status-pill").title = t("settings.engineStatusTitle", { status: serviceLabel });
@@ -193,17 +197,108 @@ export async function refreshStatus() {
   $("btn-status-pill").title = t("settings.engineStatusTitle", { status: overallText });
 }
 
+function positionStatusPopover() {
+  const pop = $("status-popover");
+  const btn = $("btn-status-pill");
+  if (!pop || !btn) return;
+  const r = btn.getBoundingClientRect();
+  const collapsed = $("left-rail")?.classList.contains("collapsed");
+  if (collapsed) {
+    pop.style.left = `${Math.max(12, r.right + 10)}px`;
+    pop.style.width = "";
+  } else {
+    pop.style.left = `${r.left}px`;
+    pop.style.width = `${r.width}px`;
+  }
+  pop.style.bottom = `${window.innerHeight - r.top + 8}px`;
+}
+
+let _metricsTimer = null;
+let _metricsInFlight = false;
+
+function setMetricBar(barEl, pct) {
+  if (!barEl) return;
+  const clamped = Number.isFinite(pct) ? Math.max(0, Math.min(100, pct)) : 0;
+  barEl.style.width = `${clamped}%`;
+  barEl.classList.toggle("err", clamped >= 90);
+  barEl.classList.toggle("warn", clamped >= 75 && clamped < 90);
+}
+
+function fmtGb(v) {
+  if (!Number.isFinite(v)) return "--";
+  if (v >= 100 || Math.abs(v - Math.round(v)) < 0.05) return `${Math.round(v)}`;
+  return v.toFixed(1);
+}
+
+async function refreshSystemMetrics() {
+  if (_metricsInFlight) return;
+  _metricsInFlight = true;
+  try {
+    const m = await api("/api/studio/system/metrics");
+    const cpuTxt = $("txt-metric-cpu");
+    const memTxt = $("txt-metric-mem");
+    const gpuTxt = $("txt-metric-gpu");
+    if (cpuTxt) {
+      cpuTxt.textContent = Number.isFinite(m.cpu_percent) ? `${Math.round(m.cpu_percent)}%` : "--";
+      setMetricBar($("bar-metric-cpu"), m.cpu_percent);
+    }
+    if (memTxt) {
+      if (Number.isFinite(m.mem_percent) && Number.isFinite(m.mem_used_gb) && Number.isFinite(m.mem_total_gb)) {
+        memTxt.textContent = `${Math.round(m.mem_percent)}% · ${fmtGb(m.mem_used_gb)}/${fmtGb(m.mem_total_gb)}G`;
+        $("row-metric-mem").title = `${m.mem_used_gb.toFixed(1)} / ${m.mem_total_gb.toFixed(1)} GB (${m.mem_percent.toFixed(1)}%)`;
+      } else {
+        memTxt.textContent = "--";
+      }
+      setMetricBar($("bar-metric-mem"), m.mem_percent);
+    }
+    if (gpuTxt) {
+      const g = m.gpu;
+      if (g && (Number.isFinite(g.percent) || Number.isFinite(g.vram_percent))) {
+        const utilStr = Number.isFinite(g.percent) ? `${Math.round(g.percent)}%` : "--";
+        const hasVram = Number.isFinite(g.vram_used_mb) && Number.isFinite(g.vram_total_mb) && g.vram_total_mb > 0;
+        const usedGb = hasVram ? g.vram_used_mb / 1024 : null;
+        const totalGb = hasVram ? g.vram_total_mb / 1024 : null;
+        gpuTxt.textContent = hasVram ? `${utilStr} · ${fmtGb(usedGb)}/${fmtGb(totalGb)}G` : utilStr;
+        $("row-metric-gpu").title = hasVram
+          ? t("status.gpuTooltip", { name: g.name || "GPU", util: Number.isFinite(g.percent) ? Math.round(g.percent) : "--", used: usedGb.toFixed(1), total: totalGb.toFixed(1) })
+          : (g.name || "GPU");
+        setMetricBar($("bar-metric-gpu"), Number.isFinite(g.percent) ? g.percent : g.vram_percent);
+      } else {
+        gpuTxt.textContent = "--";
+        $("row-metric-gpu").title = t("status.gpuUnavailable");
+        setMetricBar($("bar-metric-gpu"), 0);
+      }
+    }
+  } catch {
+    // Keep last displayed metrics if transient poll fails.
+  } finally {
+    _metricsInFlight = false;
+  }
+}
+
+function syncMetricsPolling() {
+  const shouldPoll = $("status-popover")?.classList.contains("open") && !document.hidden;
+  if (shouldPoll && !_metricsTimer) {
+    refreshSystemMetrics();
+    _metricsTimer = setInterval(refreshSystemMetrics, 2000);
+  } else if (!shouldPoll && _metricsTimer) {
+    clearInterval(_metricsTimer);
+    _metricsTimer = null;
+  }
+}
+
 function setStatusPopoverOpen(open) {
   const pop = $("status-popover");
   const btn = $("btn-status-pill");
-  if (open) {
-    const r = btn.getBoundingClientRect();
-    pop.style.left = `${Math.max(12, r.left)}px`;
-    pop.style.bottom = `${window.innerHeight - r.top + 8}px`;
-  }
+  if (open) positionStatusPopover();
   pop.classList.toggle("open", open);
   btn.setAttribute("aria-expanded", String(open));
+  syncMetricsPolling();
 }
+document.addEventListener("visibilitychange", syncMetricsPolling);
+window.addEventListener("resize", () => {
+  if ($("status-popover")?.classList.contains("open")) positionStatusPopover();
+});
 $("btn-status-pill").onclick = (e) => {
   e.stopPropagation();
   setStatusPopoverOpen(!$("status-popover").classList.contains("open"));
@@ -325,42 +420,6 @@ if ($("btn-rail-model")) {
     setModelPopoverOpen(!$("model-popover").classList.contains("open"));
   };
 }
-
-async function sleepEngineFromUI(btn) {
-  if (state.isRunning || state.modelInfo?.busy || state.modelInfo?.running?.length || state.modelInfo?.queued?.length) {
-    toast(t("engine.sleepBusy"), "err");
-    return;
-  }
-  if (btn) btn.disabled = true;
-  try {
-    await api("/api/studio/engine/sleep", {});
-    toast(t("engine.sleepingDone"));
-    await refreshStatus();
-  } catch (err) {
-    showError(err.message);
-  } finally {
-    if (btn) btn.disabled = false;
-  }
-}
-if ($("btn-sleep-engine")) $("btn-sleep-engine").onclick = () => sleepEngineFromUI($("btn-sleep-engine"));
-if ($("btn-runtime-sleep")) $("btn-runtime-sleep").onclick = () => sleepEngineFromUI($("btn-runtime-sleep"));
-
-$("btn-wake-model").onclick = async () => {
-  const btn = $("btn-wake-model");
-  btn.disabled = true;
-  try {
-    if (state.updateBridge && isEngineSleeping()) {
-      toast(t("engine.waking"));
-      startEngineBootPoll();
-      await api("/api/studio/engine/wake", {});
-    } else {
-      await api("/api/model/wake", {});
-    }
-    await refreshStatus();
-  } catch (err) { showError(err.message); }
-  finally { btn.disabled = false; }
-};
-$("btn-runtime-wake").onclick = () => $("btn-wake-model").click();
 
 let _lastLaunchWarning = "";
 export function reportLaunchIssues(launch) {
@@ -761,6 +820,44 @@ const LAUNCH_SWITCH_LABELS = {
   decoder_half: "半精度解码器",
 };
 let launchPlanCache = null;
+let lmPrecisionStatusMap = null;
+
+function syncCfgPrecisionHint() {
+  const wrap = $("cfg-precision-status");
+  const textEl = $("cfg-precision-status-text");
+  const btn = $("btn-cfg-precision-download");
+  if (!wrap || !textEl || !btn) return;
+  const prec = $("cfg-precision")?.value || "";
+  if (!lmPrecisionStatusMap || selectedLaunchMode() !== "manual" || !prec) {
+    wrap.hidden = true;
+    return;
+  }
+  const installed = Boolean(lmPrecisionStatusMap[prec]);
+  wrap.hidden = false;
+  textEl.textContent = installed ? "已下载，可直接切换使用" : "未下载该精度模型";
+  textEl.style.color = installed ? "var(--ok, #22c55e)" : "var(--warn, #f59e0b)";
+  btn.hidden = installed;
+}
+
+function renderLmPrecisionStatuses(data) {
+  const list = data?.precisions;
+  if (!Array.isArray(list)) {
+    lmPrecisionStatusMap = null;
+    syncCfgPrecisionHint();
+    return;
+  }
+  lmPrecisionStatusMap = {};
+  for (const item of list) lmPrecisionStatusMap[item.id] = Boolean(item.installed);
+  const sel = $("cfg-precision");
+  if (sel) {
+    for (const opt of sel.options) {
+      if (!opt.value) continue;
+      const badge = lmPrecisionStatusMap[opt.value] ? "已下载" : "未下载";
+      opt.textContent = `${opt.value.toUpperCase()}（${badge}）`;
+    }
+  }
+  syncCfgPrecisionHint();
+}
 
 function pickPrimaryGpu(gpus = []) {
   return gpus.find((g) => ["nvidia", "apple", "amd", "musa"].includes(g.vendor)) || gpus[0] || null;
@@ -773,7 +870,7 @@ function selectedLaunchMode() {
 }
 function fillManualFields(choices) {
   $("cfg-precision").value = choices.precision ?? "";
-  $("cfg-staged").value = String(Boolean(choices.staged));
+  $("cfg-staged").value = String(choices.staged ?? true);
   $("cfg-low-vram").checked = Boolean(choices.low_vram);
   $("cfg-split-vocab").checked = Boolean(choices.split_vocab);
   $("cfg-decoder-half").checked = Boolean(choices.decoder_half);
@@ -787,6 +884,7 @@ function syncLaunchModeUI() {
   if (!isManual && launchPlanCache?.recommended) {
     fillManualFields({
       ...launchPlanCache.recommended,
+      staged: true,
       precision: "",
       gpu_memory_utilization: null,
       kv_cache_memory_bytes: null,
@@ -794,6 +892,7 @@ function syncLaunchModeUI() {
   }
   $("cfg-manual-fieldset").disabled = !isManual;
   if (isManual) $("cfg-audio-vram").disabled = !$("cfg-low-vram").checked;
+  syncCfgPrecisionHint();
 }
 function syncModelSectionUI() {
   const model = selectedSettingsModel();
@@ -910,20 +1009,23 @@ function waitForServiceRestart() {
 export async function openSettingsModal(expandLlm = false) {
   openModal("modal-settings");
   $("settings-status").textContent = "";
+  $("settings-status").classList.remove("is-error");
   $("btn-settings-save").disabled = false;
   if ($("llm-settings-details")) $("llm-settings-details").open = Boolean(expandLlm);
   loadLlmConfig();
   try {
-    const [cfg, launch, info, installed] = await Promise.all([
+    const [cfg, launch, info, installed, precisions] = await Promise.all([
       api("/api/settings"),
       api("/api/launch"),
       api("/api/info").catch(() => null),
       api("/api/models/installed").catch(() => null),
+      api("/api/studio/models/precisions").catch(() => null),
     ]);
     launchPlanCache = launch;
     reportLaunchIssues(launch);
     renderRuntimeSummary(info, launch);
     renderInstalledBadges(installed);
+    renderLmPrecisionStatuses(precisions);
 
     $("cfg-models-dir").value = cfg.models || "";
     $("cfg-audio-dir").value = cfg.audio || "";
@@ -959,9 +1061,11 @@ export async function openSettingsModal(expandLlm = false) {
 
     if (plan) {
       const mlx = plan.runtime === "mlx";
+      const mode = launch.mode === "manual" ? "manual" : "auto";
+      const recStaged = mode === "auto" ? (launch.applied?.staged ?? true) : true;
       const recParts = [
         ...(mlx ? [] : [String(plan.precision || "").toUpperCase()]),
-        plan.staged ? "分阶段" : "流式",
+        recStaged ? "分阶段" : "流式",
         ...Object.entries(LAUNCH_SWITCH_LABELS).filter(([k]) => plan[k]).map(([, label]) => label),
       ].filter(Boolean);
       $("cfg-recommended-summary").textContent = recParts.join(" · ");
@@ -976,23 +1080,24 @@ export async function openSettingsModal(expandLlm = false) {
       $("cfg-audio-vram-row").hidden = mlx;
       $("cfg-vllm-row").hidden = mlx;
 
-      const mode = launch.mode === "manual" ? "manual" : "auto";
       document.querySelector(`input[name="cfg-launch-mode"][value="${mode}"]`).checked = true;
       const saved = launch.saved || {};
       fillManualFields(mode === "manual"
         ? {
             ...plan,
             ...saved,
+            staged: saved.staged ?? true,
             precision: saved.precision ?? "",
             gpu_memory_utilization: saved.gpu_memory_utilization ?? "",
             kv_cache_memory_bytes: saved.kv_cache_memory_bytes ?? null,
           }
-        : { ...plan, precision: "", gpu_memory_utilization: null, kv_cache_memory_bytes: null });
+        : { ...plan, staged: true, precision: "", gpu_memory_utilization: null, kv_cache_memory_bytes: null });
       syncLaunchModeUI();
     }
     syncModelSectionUI();
   } catch (err) {
     $("settings-status").textContent = err.message;
+    $("settings-status").classList.add("is-error");
   }
 }
 
@@ -1002,6 +1107,17 @@ for (const radio of document.querySelectorAll('input[name="cfg-model"]')) {
 }
 for (const radio of document.querySelectorAll('input[name="cfg-launch-mode"]')) {
   radio.onchange = syncLaunchModeUI;
+}
+$("cfg-precision").onchange = syncCfgPrecisionHint;
+if ($("btn-cfg-precision-download")) {
+  $("btn-cfg-precision-download").onclick = async () => {
+    try {
+      await api("/api/studio/navigate/launcher", { method: "POST" });
+    } catch (err) {
+      $("settings-status").textContent = err.message;
+      $("settings-status").classList.add("is-error");
+    }
+  };
 }
 $("cfg-low-vram").onchange = () => {
   $("cfg-audio-vram").disabled = !$("cfg-low-vram").checked;
@@ -1026,9 +1142,11 @@ $("btn-settings-save").onclick = async () => {
     });
     $("btn-settings-save").disabled = true;
     $("settings-status").textContent = "配置已保存，正在重启服务，恢复后将自动刷新页面...";
+    $("settings-status").classList.remove("is-error");
     waitForServiceRestart();
   } catch (err) {
     $("settings-status").textContent = err.message;
+    $("settings-status").classList.add("is-error");
   }
 };
 
@@ -1038,6 +1156,10 @@ $("btn-stop-service").onclick = async () => {
   try {
     await api("/api/shutdown", {});
     $("settings-status").textContent = "已发送停止服务指令";
-  } catch (err) { $("settings-status").textContent = err.message; }
+    $("settings-status").classList.remove("is-error");
+  } catch (err) {
+    $("settings-status").textContent = err.message;
+    $("settings-status").classList.add("is-error");
+  }
 };
 

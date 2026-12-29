@@ -153,14 +153,11 @@ document.querySelectorAll(".box-resize-handle").forEach((handle) => {
 function initEngineBootBar() {
   const bar = $("engine-boot-bar");
   const textEl = $("engine-boot-text");
+  const elapsedEl = $("engine-boot-elapsed");
+  const etaEl = $("engine-boot-eta");
   const pctEl = $("engine-boot-pct");
   const fillEl = $("engine-boot-fill");
   if (!bar || !textEl || !pctEl || !fillEl) return;
-
-  bar.title = t("boot.backTitle");
-  bar.onclick = () => {
-    api("/api/studio/navigate/launcher", {}, "POST").catch(() => {});
-  };
 
   let timer = null;
   let wasBooting = false;
@@ -178,9 +175,11 @@ function initEngineBootBar() {
   const poll = async () => {
     try {
       const st = await api("/api/studio/launch/status");
+      if (bar.dataset.source === "task") return;
       if (!st || st.phase === "idle" || st.phase === "ready") {
         bar.hidden = true;
-        bar.classList.remove("error");
+        bar.classList.remove("error", "is-task");
+        delete bar.dataset.source;
         if (wasBooting || Date.now() >= wakeGraceUntil) stop();
         if (wasBooting && st?.phase === "ready") {
           refreshStatus();
@@ -190,19 +189,29 @@ function initEngineBootBar() {
         return;
       }
       if (st.phase === "error") {
+        bar.dataset.source = "boot";
         bar.hidden = false;
+        bar.classList.remove("is-task");
         bar.classList.add("error");
+        bar.title = "";
         textEl.textContent = st.detail ? `${st.title || t("boot.failed")}: ${st.detail}` : (st.title || t("boot.failed"));
+        if (elapsedEl) elapsedEl.textContent = "";
+        if (etaEl) etaEl.textContent = "";
         pctEl.textContent = "";
+        fillEl.classList.remove("is-indeterminate");
         fillEl.style.width = "100%";
         stop();
         wasBooting = false;
         return;
       }
       wasBooting = true;
-      delete bar.dataset.source;
+      bar.dataset.source = "boot";
       bar.hidden = false;
-      bar.classList.remove("error");
+      bar.classList.remove("error", "is-task");
+      bar.title = "";
+      if (elapsedEl) elapsedEl.textContent = "";
+      if (etaEl) etaEl.textContent = "";
+      fillEl.classList.remove("is-indeterminate");
       const rawPct = typeof st.percent === "number" ? st.percent : 0;
       const capPct = Math.min(95, rawPct + 12);
       shownPct = Math.min(capPct, Math.max(shownPct + (shownPct < capPct ? 1.5 : 0), rawPct));

@@ -45,16 +45,23 @@ def _pick_device() -> torch.device:
     return torch.device("cpu")
 
 
-def _infer_emission(model: torch.nn.Module, wav: torch.Tensor, sample_rate: int, device: torch.device) -> torch.Tensor:
+def _infer_emission(model: torch.nn.Module, wav: torch.Tensor, sample_rate: int, device: torch.device, on_progress=None) -> torch.Tensor:
     chunk_len = CHUNK_SECONDS * sample_rate
+    starts = list(range(0, wav.shape[1], chunk_len))
+    total_chunks = max(1, len(starts))
+    dev_label = "GPU" if device.type == "cuda" else "CPU"
     ems: list[torch.Tensor] = []
     model.to(device)
     try:
+        if on_progress:
+            on_progress("infer", f"正在提取声学特征 ({dev_label})...", 0, total_chunks)
         with torch.inference_mode():
-            for start in range(0, wav.shape[1], chunk_len):
+            for idx, start in enumerate(starts, 1):
                 end = min(wav.shape[1], start + chunk_len)
                 em, _ = model(wav[:, start:end].to(device))
                 ems.append(torch.log_softmax(em, dim=-1).cpu())
+                if on_progress:
+                    on_progress("infer", f"正在提取声学特征 ({dev_label} · {idx}/{total_chunks} 段)...", idx, total_chunks)
         return torch.cat(ems, dim=1)
     finally:
         if device.type == "cuda":
@@ -119,7 +126,7 @@ def _fmt_lrc_time(sec: float) -> str:
     return f"[{m:02d}:{s:05.2f}]"
 
 
-def align_lyrics_for_session(version_dir: Path, raw_lyrics: str | None = None) -> str:
+def align_lyrics_for_session(version_dir: Path, raw_lyrics: str | None = None, on_progress=None) -> str:
     """Run MMS_FA forced alignment on a session directory and return standard LRC text."""
     if raw_lyrics is None:
         sess_path = version_dir / "session.json"
@@ -132,9 +139,14 @@ def align_lyrics_for_session(version_dir: Path, raw_lyrics: str | None = None) -
     if not lines:
         raise ValueError("Lyrics are empty")
 
+    if on_progress:
+        on_progress("prepare", "正在读取并预处理音频...", None, None)
     wav = load_session_audio_16k(version_dir, target_sr=16000)
 
     with _ALIGN_LOCK:
+        if on_progress:
+            msg = "正在准备 MMS_FA 对齐模型..." if "cpu" in _BUNDLE_CACHE else "正在加载 MMS_FA 歌词对齐模型..."
+            on_progress("load_model", msg, None, None)
         bundle, model, tokenizer, aligner = _get_mms_fa()
         valid_labels = set(bundle.get_labels())
         if bundle.sample_rate != 16000:
@@ -142,13 +154,17 @@ def align_lyrics_for_session(version_dir: Path, raw_lyrics: str | None = None) -
         duration_sec = wav.shape[1] / bundle.sample_rate
         device = _pick_device()
         try:
-            emission = _infer_emission(model, wav, bundle.sample_rate, device)
+            emission = _infer_emission(model, wav, bundle.sample_rate, device, on_progress=on_progress)
         except RuntimeError as exc:
             if device.type == "cuda" and "out of memory" in str(exc).lower():
-                emission = _infer_emission(model, wav, bundle.sample_rate, torch.device("cpu"))
+                if on_progress:
+                    on_progress("infer", "显存不足，回退至 CPU 提取声学特征...", None, None)
+                emission = _infer_emission(model, wav, bundle.sample_rate, torch.device("cpu"), on_progress=on_progress)
             else:
                 raise
 
+    if on_progress:
+        on_progress("align", "正在计算逐词时间戳对齐...", None, None)
     num_frames = emission.shape[1]
     frame_dur = duration_sec / num_frames
 
@@ -205,15 +221,21 @@ if __name__ == "__main__":
     import sys
 
     if len(sys.argv) < 2:
-        print("Usage: python align_lyrics.py <version_dir> [--json]", file=sys.stderr)
+        print("Usage: python align_lyrics.py <version_dir> [--json] [--progress]", file=sys.stderr)
         sys.exit(1)
     vdir = Path(sys.argv[1])
+    emit_progress = "--progress" in sys.argv[2:]
+
+    def _stderr_progress(stage: str, label: str, current, total):
+        if emit_progress:
+            print("@@PROGRESS@@" + json.dumps({"stage": stage, "label": label, "current": current, "total": total}, ensure_ascii=False), file=sys.stderr, flush=True)
+
     if "--json" in sys.argv[2:]:
         payload = json.loads(sys.stdin.read() or "{}")
-        lrc = align_lyrics_for_session(vdir, raw_lyrics=payload.get("raw_lyrics") or None)
+        lrc = align_lyrics_for_session(vdir, raw_lyrics=payload.get("raw_lyrics") or None, on_progress=_stderr_progress if emit_progress else None)
         print(json.dumps({"lrc": lrc}, ensure_ascii=False))
     else:
-        lrc = align_lyrics_for_session(vdir)
+        lrc = align_lyrics_for_session(vdir, on_progress=_stderr_progress if emit_progress else None)
         out_path = vdir / "lyrics.lrc"
         out_path.write_text(lrc, encoding="utf-8")
         print(f"Saved {out_path} ({len(lrc.splitlines())} lines)")
