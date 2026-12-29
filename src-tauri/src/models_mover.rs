@@ -46,22 +46,45 @@ struct ScannedEntry {
     size: u64,
 }
 
-/// Lexically normalizes a path so Windows drive-letter casing, trailing slashes,
-/// and `\\?\` prefixes don't cause false mismatches during same/nesting checks.
+/// Lexically normalizes a path and canonicalizes its nearest existing ancestor so
+/// Windows drive-letter casing, 8.3 short paths (e.g. `RUNNER~1`), `\\?\` prefixes,
+/// and symlinks (e.g. macOS `/var` -> `/private/var`) don't break same/nesting checks.
 pub fn normalize_for_compare(path: &Path) -> PathBuf {
-    let resolved = fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
-    let raw = resolved.to_string_lossy();
-    let stripped = raw.strip_prefix(r"\\?\").unwrap_or(&raw);
-    let mut out = PathBuf::new();
-    for comp in Path::new(stripped).components() {
+    let raw_in = path.to_string_lossy();
+    let stripped_in = raw_in.strip_prefix(r"\\?\").unwrap_or(&raw_in);
+    let mut lexical = PathBuf::new();
+    for comp in Path::new(stripped_in).components() {
         match comp {
             Component::CurDir => {}
             Component::ParentDir => {
-                out.pop();
+                lexical.pop();
             }
-            other => out.push(other.as_os_str()),
+            other => lexical.push(other.as_os_str()),
         }
     }
+
+    let mut missing_tail = Vec::new();
+    let mut probe = lexical.as_path();
+    let resolved = loop {
+        if let Ok(canon) = fs::canonicalize(probe) {
+            let mut full = canon;
+            for seg in missing_tail.iter().rev() {
+                full.push(seg);
+            }
+            break full;
+        }
+        match (probe.parent(), probe.file_name()) {
+            (Some(parent), Some(name)) if parent != probe => {
+                missing_tail.push(name.to_os_string());
+                probe = parent;
+            }
+            _ => break lexical,
+        }
+    };
+
+    let raw = resolved.to_string_lossy();
+    let stripped = raw.strip_prefix(r"\\?\").unwrap_or(&raw);
+    let out = PathBuf::from(stripped);
     #[cfg(windows)]
     {
         PathBuf::from(out.to_string_lossy().to_ascii_lowercase())
@@ -536,6 +559,8 @@ mod tests {
         fs::write(non_empty.join("existing.txt"), b"keep").unwrap();
 
         assert!(validate_move(Some(&old), &sub.to_string_lossy()).is_err());
+        assert!(validate_move(Some(&old), &sub.join("deep").to_string_lossy()).is_err());
+        assert!(validate_move(Some(&old), &old.join("x").join("..").join("sub").to_string_lossy()).is_err());
         assert!(validate_move(Some(&old), &root.to_string_lossy()).is_err());
         assert!(validate_move(Some(&old), &non_empty.to_string_lossy()).is_err());
 
