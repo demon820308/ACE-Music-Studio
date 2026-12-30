@@ -393,7 +393,7 @@ def _is_audio_unsupported_error(err: Exception) -> bool:
     return any(k in msg for k in keys)
 
 
-def _chat_completion(prof: dict, system_prompt: str, user_content, max_tokens: int = 1600, timeout: int = 60, stream: bool = False) -> str:
+def _chat_completion(prof: dict, system_prompt: str, user_content, max_tokens: int = 1600, timeout: int = 60, stream: bool = False, temperature: float = 0.7) -> str:
     provider = prof["provider"]
     base = prof["baseUrl"].rstrip("/")
     key = prof["apiKey"]
@@ -429,6 +429,7 @@ def _chat_completion(prof: dict, system_prompt: str, user_content, max_tokens: i
         body = {
             "model": model,
             "max_tokens": max_tokens,
+            "temperature": max(0.0, min(1.0, float(temperature))),
             "system": system_prompt,
             "messages": [{"role": "user", "content": anth_content}],
         }
@@ -470,7 +471,7 @@ def _chat_completion(prof: dict, system_prompt: str, user_content, max_tokens: i
         body = {
             "systemInstruction": {"parts": [{"text": system_prompt}]},
             "contents": [{"role": "user", "parts": parts}],
-            "generationConfig": {"maxOutputTokens": max_tokens, "temperature": 0.7},
+            "generationConfig": {"maxOutputTokens": max_tokens, "temperature": float(temperature)},
         }
         data = _http_json(url, method="POST", headers=headers, body=body, timeout=timeout)
         candidates = data.get("candidates") or []
@@ -487,7 +488,7 @@ def _chat_completion(prof: dict, system_prompt: str, user_content, max_tokens: i
     headers = {"Authorization": f"Bearer {key}"} if key else {}
     body = {
         "model": model,
-        "temperature": 0.7,
+        "temperature": float(temperature),
         "max_tokens": max_tokens,
         "messages": [
             {"role": "system", "content": system_prompt},
@@ -530,11 +531,22 @@ def extract_json_object(text: str) -> dict:
     fence = re.search(r"```(?:json)?\s*([\s\S]*?)```", s, flags=re.I)
     if fence:
         s = fence.group(1).strip()
+    elif "<think>" in s.lower():
+        if "</think>" in s.lower():
+            s = re.split(r"</think>", s, flags=re.I)[-1].strip()
     start = s.find("{")
     end = s.rfind("}")
     if start < 0 or end <= start:
         raise ValueError("模型未返回有效 JSON")
-    return json.loads(s[start : end + 1])
+    candidate = s[start : end + 1]
+    try:
+        return json.loads(candidate)
+    except json.JSONDecodeError:
+        try:
+            return json.loads(candidate, strict=False)
+        except json.JSONDecodeError:
+            cleaned = re.sub(r",\s*([}\]])", r"\1", candidate)
+            return json.loads(cleaned, strict=False)
 
 
 _SONGWRITING_RULES = (
@@ -702,6 +714,82 @@ _REWRITE_MODES = {
 }
 
 
+_REWRITE_TEMPS = {
+    "polish": 0.6,
+    "retheme": 0.8,
+    "cover_fit": 0.45,
+    "restyle": 0.8,
+    "translate": 0.45,
+}
+
+
+def _count_lyric_units(line: str) -> tuple[int, str]:
+    text = (line or "").strip()
+    if not text or re.fullmatch(r"\[[^\[\]\n]{1,80}\]", text):
+        return (0, "字")
+    cjk = len(re.findall(r"[\u4e00-\u9fff\u3040-\u30ff\uac00-\ud7af]", text))
+    latin_syl = 0
+    for w in re.findall(r"[A-Za-z]+", text):
+        lw = w.lower()
+        groups = len(re.findall(r"[aeiouy]+", lw))
+        if lw.endswith("e") and len(lw) > 2 and groups > 1:
+            groups -= 1
+        latin_syl += max(1, groups)
+    return (cjk + latin_syl, "字" if cjk >= latin_syl else "syl")
+
+
+def _annotate_syllable_guide(text: str) -> str:
+    out = []
+    for line in (text or "").splitlines():
+        stripped = line.strip()
+        if not stripped or re.fullmatch(r"\[[^\[\]\n]{1,80}\]", stripped):
+            out.append(line)
+            continue
+        count, unit = _count_lyric_units(stripped)
+        out.append(f"{line}  // {count}{unit}" if count > 0 else line)
+    return "\n".join(out)
+
+
+def _extract_single_section(text: str, expected_tag: str, expected_index: int = -1) -> str:
+    raw = (text or "").strip()
+    tag = (expected_tag or "").strip()
+    if not raw:
+        return raw
+    lines = raw.splitlines()
+    sections = []
+    for i, line in enumerate(lines):
+        stripped = line.strip()
+        if re.fullmatch(r"\[[^\[\]\n]{1,80}\]", stripped):
+            if sections:
+                sections[-1]["end"] = i
+            sections.append({"tag": stripped, "start": i, "end": len(lines)})
+    if not sections:
+        return f"{tag}\n{raw}".strip() if tag else raw
+    if len(sections) == 1:
+        return raw
+
+    def _base_tag(t: str) -> str:
+        inner = t.strip("[] ").split("-", 1)[0].strip().lower()
+        return inner
+
+    exp_lower = tag.lower()
+    exp_base = _base_tag(tag) if tag else ""
+    chosen = None
+    if 0 <= expected_index < len(sections):
+        cand = sections[expected_index]
+        if not tag or cand["tag"].lower() == exp_lower or _base_tag(cand["tag"]) == exp_base:
+            chosen = cand
+    if chosen is None and tag:
+        chosen = next((s for s in sections if s["tag"].lower() == exp_lower), None)
+    if chosen is None and exp_base:
+        chosen = next((s for s in sections if _base_tag(s["tag"]) == exp_base), None)
+    if chosen is None and 0 <= expected_index < len(sections):
+        chosen = sections[expected_index]
+    if chosen is None:
+        chosen = sections[0]
+    return "\n".join(lines[chosen["start"] : chosen["end"]]).strip()
+
+
 def rewrite_lyrics(
     out_dir: Path,
     lyrics: str,
@@ -712,7 +800,11 @@ def rewrite_lyrics(
     keep_structure: bool = True,
     match_syllables: bool = True,
     selected_section: str = "",
+    selected_section_index: int = -1,
+    selected_section_text: str = "",
     bpm_hint: float = None,
+    duration_sec: float = None,
+    ui_language: str = "zh",
     target_model: str = "flash",
 ) -> dict:
     src = (lyrics or "").strip()
@@ -720,62 +812,112 @@ def rewrite_lyrics(
         raise ValueError("请先导入或粘贴原文歌词")
     if len(src) > 8000:
         raise ValueError("原文歌词过长，请精简至 8000 字符以内")
+    mode_key = mode if mode in _REWRITE_MODES else "polish"
+    target_lang = (target_language or "").strip()
+    if mode_key == "translate" and not target_lang:
+        raise ValueError("可唱译配模式请先选择目标语言")
+
     prof = get_active_profile(out_dir)
     if not prof:
         raise RuntimeError("尚未配置 AI 写词模型，请在右上角「设置 → AI 辅助模型」中添加本地 Ollama 或 API")
 
-    mode_key = mode if mode in _REWRITE_MODES else "polish"
     mode_desc = _REWRITE_MODES[mode_key]
     sec = (selected_section or "").strip()
+    user_instr = (instruction or "").strip()
+    is_flash = not target_model or target_model == "flash"
+    allow_caption_update = mode_key == "restyle" or bool(user_instr)
+
     constraints = [
         f"Mode ({mode_key}): {mode_desc}",
         "Preserve exact bracketed section tags and order." if keep_structure else "You may refine section tags/order if it improves the song.",
-        "Strictly match line count and syllable/character count per line (±1-2) and keep natural end-rhyme positions." if match_syllables else "Prioritize natural phrasing and imagery over strict syllable counts.",
+        (
+            "Strictly match line count and each line's annotated unit count (// N字 or // Nsyl, within ±1), keep natural end-rhyme positions, and OMIT all // annotations from your output."
+            if match_syllables
+            else "Prioritize natural phrasing and imagery over strict syllable counts."
+        ),
     ]
     if sec:
+        pos_hint = f" (section #{selected_section_index + 1})" if selected_section_index >= 0 else ""
         constraints.append(
-            f'PARTIAL REWRITE ONLY: rewrite ONLY the section matching "{sec}". '
+            f'PARTIAL REWRITE ONLY: rewrite ONLY the section matching "{sec}"{pos_hint}. '
             "Return ONLY that rewritten section starting with its bracketed tag, matching the surrounding lyrics' voice, tense, and metaphor."
         )
-    if target_language:
-        constraints.append(f'Target language: "{target_language}". Write singable lyrics in this language.')
+    if target_lang:
+        constraints.append(f'Target language: "{target_lang}". Write singable lyrics in this language.')
     else:
         constraints.append("Keep the same language as the original lyrics.")
+
+    tag_rule = (
+        "bracketed section tags with concise arrangement cues after a dash are allowed, e.g. [Verse 1 - Warm Male Vocal], [Chorus - Full Band]"
+        if is_flash
+        else "plain bracketed section tags ONLY without extra dashes or cues, e.g. [Intro], [Verse], [Pre-Chorus], [Chorus], [Bridge], [Outro]"
+    )
+    line_len_rule = (
+        "keep one singable phrase per line matching the original line's annotated length, blank line between sections"
+        if match_syllables
+        else "one singable phrase per line (English 6-10 syllables, Chinese 6-14 chars), balanced line lengths within each section, blank line between sections"
+    )
+    rewrite_rules = (
+        "Rewrite quality rules:\n"
+        "(1) anti-AI-slop: anchor on concrete imagery; avoid empty clichés (e.g. neon skies, electric hearts, endless dreams / 霓虹、星辰大海、破碎的梦);\n"
+        f"(2) {tag_rule};\n"
+        "(3) instrumental-only sections have no sung lines; write out repeated [Chorus] lyrics in full each time;\n"
+        f"(4) {line_len_rule};\n"
+        "(5) backing vocals/ad-libs in parentheses like (oh yeah); no numbering, emoji, markdown, or // count annotations;\n"
+        "(6) caption + lyrics together MUST be under 4096 characters."
+    )
+    caption_spec = (
+        '- "caption": optional updated English style caption string (120-450 chars, concrete genre/voice/instruments/mood/texture, no artist names/BPM/key) ONLY if musical style actually changed, otherwise "".'
+        if allow_caption_update
+        else '- "caption": must be "" (do not modify the existing musical style caption).'
+    )
+    notes_lang = "English" if (ui_language or "").lower().startswith("en") else "Chinese"
 
     sys_prompt = (
         f"You are an expert lyricist and vocal adapter for ACE Music ({target_model or 'flash'}). "
         "Rewrite the provided lyrics according to the instructions and return ONLY a valid JSON object with keys:\n"
         '- "lyrics": string (rewritten lyrics; or ONLY the target section if partial rewrite is requested).\n'
-        '- "caption": optional updated English caption string ONLY if the user asked to change musical style, otherwise "".\n'
+        f"{caption_spec}\n"
         '- "language": ISO 2-letter code like "zh", "en", "ja", "ko".\n'
-        '- "notes": short 1-sentence Chinese note explaining the key change made.\n\n'
-        f"Rewrite constraints:\n- " + "\n- ".join(constraints) + "\n\n"
-        f"{_SONGWRITING_RULES}\nOutput raw JSON only."
+        f'- "notes": short 1-sentence {notes_lang} note explaining the key change made.\n\n'
+        "Rewrite constraints:\n- " + "\n- ".join(constraints) + "\n\n"
+        f"{rewrite_rules}\nOutput raw JSON only."
     )
-    user_msg = f"Original lyrics:\n{src}"
+
+    display_src = _annotate_syllable_guide(src) if (match_syllables and not sec) else src
+    user_msg = f"Original lyrics:\n{display_src}"
     if style_hint.strip():
         user_msg += f"\n\nExisting style/caption:\n{style_hint.strip()[:500]}"
     if sec:
-        user_msg += f"\n\nSection to rewrite ONLY: {sec}"
-    if instruction.strip():
-        user_msg += f"\n\nUser instruction: {instruction.strip()[:600]}"
-    struct = _structure_hint(bpm_hint=bpm_hint)
+        pos_hint = f" (section #{selected_section_index + 1})" if selected_section_index >= 0 else ""
+        user_msg += f"\n\nSection to rewrite ONLY: {sec}{pos_hint}"
+        sec_text = (selected_section_text or "").strip()
+        if sec_text:
+            annotated_sec = _annotate_syllable_guide(sec_text) if match_syllables else sec_text
+            user_msg += f"\nTarget section text:\n{annotated_sec}"
+    if user_instr:
+        user_msg += f"\n\nUser instruction: {user_instr[:600]}"
+    struct = _structure_hint(duration_sec=duration_sec, bpm_hint=bpm_hint)
     if struct:
         user_msg += f"\n\n{struct}"
 
-    raw = _chat_completion(prof, sys_prompt, user_msg, max_tokens=2048, timeout=90)
+    max_tokens = min(4096, max(2560, len(src) * 2 + 1024))
+    temp = _REWRITE_TEMPS.get(mode_key, 0.7)
+    raw = _chat_completion(prof, sys_prompt, user_msg, max_tokens=max_tokens, timeout=90, temperature=temp)
     parsed = extract_json_object(raw)
     out_lyrics = _clean_lyrics(str(parsed.get("lyrics") or ""), instrumental=False, target_model=target_model)
     if not out_lyrics:
         raise ValueError("模型未返回有效歌词，请重试")
-    out_caption = str(parsed.get("caption") or "").strip()
+    if sec:
+        out_lyrics = _extract_single_section(out_lyrics, sec, selected_section_index)
+    out_caption = str(parsed.get("caption") or "").strip() if allow_caption_update else ""
     budget_cap = out_caption or style_hint.strip()
     _, out_lyrics = _trim_to_budget(budget_cap, out_lyrics)
     return {
         "ok": True,
         "lyrics": out_lyrics,
         "caption": out_caption,
-        "language": str(parsed.get("language") or target_language or "").strip(),
+        "language": str(parsed.get("language") or target_lang or "").strip(),
         "notes": str(parsed.get("notes") or "").strip(),
         "section": sec,
         "model": prof["model"],

@@ -57,6 +57,7 @@ function ensurePanel() {
       <button type="button" class="btn-subtle" id="st3-split-btn" style="font-size:12px;padding:5px 10px;"></button>
       <button type="button" class="btn-subtle" id="st3-cancel-btn" style="font-size:12px;padding:5px 10px;" hidden></button>
       <button type="button" class="btn-subtle" id="st3-save-btn" style="font-size:12px;padding:5px 10px;" hidden></button>
+      <button type="button" class="btn-subtle" id="st3-hub-btn" style="font-size:12px;padding:5px 10px;">模型中心</button>
     </div>
     <div id="st3-progress" class="muted" style="font-size:12px;" hidden></div>
     <div id="st3-tracks" style="display:flex;flex-direction:column;gap:6px;"></div>
@@ -67,6 +68,10 @@ function ensurePanel() {
   panelEl.querySelector("#st3-split-btn").onclick = onSplitClick;
   panelEl.querySelector("#st3-cancel-btn").onclick = onCancelClick;
   panelEl.querySelector("#st3-save-btn").onclick = onSaveMixClick;
+  panelEl.querySelector("#st3-hub-btn").onclick = () => {
+    document.querySelectorAll(".modal-backdrop.open").forEach((m) => m.classList.remove("open"));
+    window.dispatchEvent(new CustomEvent("studio-open-model-hub", { detail: { tab: "audiotools" } }));
+  };
   return panelEl;
 }
 

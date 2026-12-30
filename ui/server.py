@@ -33,6 +33,7 @@ import llm_assistant
 import ai_theme
 
 OUT_DIR = Path(os.environ.get("ACEMUSIC_OUT_DIR", str(UI_DIR.parent / "output")))
+MODELS_DIR = Path(os.environ.get("ACEMUSIC_MODELS_DIR", str(UI_DIR.parent / "models")))
 BACKEND_URL = os.environ.get("ACEMUSIC_BACKEND_URL", "http://127.0.0.1:23765").rstrip("/")
 UPDATE_BRIDGE_URL = os.environ.get("ACEMUSIC_UPDATE_BRIDGE_URL", "").rstrip("/")
 UI_HOST = os.environ.get("ACEMUSIC_UI_HOST", "127.0.0.1")
@@ -42,6 +43,7 @@ _GPU_WAKE_RE = re.compile(r"^/api/sessions(?:/[A-Za-z0-9_-]{4,64}/(?:retake|resu
 _engine_wake_lock = threading.Lock()
 
 _last_model_meta: dict = {}
+_switch_log_offset: int = 0
 _LAST_META_KEYS = ("model", "flash_precision", "audio_device", "loop_depth", "lora", "lm_backend", "audio_backend")
 
 _STUDIO_TASKS: dict[str, dict] = {}
@@ -56,6 +58,32 @@ _ENG_WARMUP_RE = re.compile(r"Warmup\s+(\w+):\s+(warming|warmed)\s+\(([\d.]+)\s*
 _ENG_PREC_RE = re.compile(r"'weight_precision':\s*'([^']+)'")
 _ENG_BACKEND_RE = re.compile(r"'backend':\s*'([^']+)'")
 _ENG_ART_PREC_RE = re.compile(r"(int8|int4|bf16|fp8|mxfp8|fp16)", re.IGNORECASE)
+
+
+def _read_session_event_abc(session_id: str) -> str:
+    """Return the latest ABC score text recorded in a session's events.jsonl."""
+    if not re.fullmatch(r"[A-Za-z0-9_-]{4,64}", session_id or ""):
+        return ""
+    events_path = OUT_DIR / "versions" / session_id / "events.jsonl"
+    if not events_path.is_file():
+        return ""
+    latest = ""
+    try:
+        with events_path.open("r", encoding="utf-8", errors="ignore") as f:
+            for line in f:
+                if '"abc"' not in line:
+                    continue
+                try:
+                    ev = json.loads(line)
+                except ValueError:
+                    continue
+                if isinstance(ev, dict) and ev.get("event") == "abc":
+                    text = ev.get("text")
+                    if isinstance(text, str) and text.strip():
+                        latest = text.strip()
+    except OSError:
+        return ""
+    return latest
 
 
 def _log_hms_elapsed_sec(line: str, now_ts: float) -> float | None:
@@ -95,16 +123,15 @@ def _parse_engine_load_stage(log_path: Path) -> dict:
         return result
     try:
         size = log_path.stat().st_size
-        read_len = min(size, 49152)
+        start = max(size - 49152, _switch_log_offset) if size >= _switch_log_offset else max(0, size - 49152)
         with log_path.open("rb") as fh:
-            if size > read_len:
-                fh.seek(size - read_len)
-            chunk = fh.read(read_len).decode("utf-8", errors="replace")
+            fh.seek(start)
+            chunk = fh.read(size - start).decode("utf-8", errors="replace")
     except Exception:
         return result
 
     lines = chunk.splitlines()
-    if size > 49152 and lines:
+    if start > 0 and start != _switch_log_offset and lines:
         lines = lines[1:]
 
     durations: dict[str, float] = {}
@@ -643,7 +670,7 @@ def _run_yue2_flash_compose(body: dict, on_progress, cancel_event: threading.Eve
             time.sleep(0.9)
 
         score_res = _no_proxy_json(f"{BACKEND_URL}/api/sessions/{flash_sid}/score", timeout=15.0)
-        abc = str((score_res or {}).get("abc") or (score_res or {}).get("score") or "").strip()
+        abc = str((score_res or {}).get("abc") or (score_res or {}).get("score") or _read_session_event_abc(flash_sid) or "").strip()
         if not abc or not re.search(r"^K:", abc, re.M):
             raise RuntimeError("Flash LM 未生成有效的 ABC 乐谱（缺少 K: 调号）")
 
@@ -1355,6 +1382,8 @@ class StudioHandler(SimpleHTTPRequestHandler):
                 return self._send_json(HTTPStatus.OK, res)
             if path_only == "/api/studio/llm/rewrite":
                 bpm_raw = req.get("bpmHint")
+                dur_raw = req.get("durationSec")
+                sec_idx_raw = req.get("selectedSectionIndex")
                 res = llm_assistant.rewrite_lyrics(
                     OUT_DIR,
                     str(req.get("lyrics") or ""),
@@ -1365,7 +1394,11 @@ class StudioHandler(SimpleHTTPRequestHandler):
                     keep_structure=bool(req.get("keepStructure", True)),
                     match_syllables=bool(req.get("matchSyllables", True)),
                     selected_section=str(req.get("selectedSection") or ""),
+                    selected_section_index=int(sec_idx_raw) if isinstance(sec_idx_raw, int) and not isinstance(sec_idx_raw, bool) else -1,
+                    selected_section_text=str(req.get("selectedSectionText") or ""),
                     bpm_hint=float(bpm_raw) if isinstance(bpm_raw, (int, float)) else None,
+                    duration_sec=float(dur_raw) if isinstance(dur_raw, (int, float)) else None,
+                    ui_language=str(req.get("uiLanguage") or "zh"),
                     target_model=str(req.get("targetModel") or "flash"),
                 )
                 return self._send_json(HTTPStatus.OK, res)
@@ -1953,12 +1986,11 @@ class StudioHandler(SimpleHTTPRequestHandler):
         return None
 
     def _handle_get_loras(self):
-        root_dir = UI_DIR.parent
-        loras_dir = root_dir / "loras"
+        loras_dir = MODELS_DIR / "loras"
         scan_dirs = [loras_dir]
-        alt_dir = root_dir / "models" / "loras"
-        if alt_dir.is_dir():
-            scan_dirs.append(alt_dir)
+        legacy_dir = UI_DIR.parent / "loras"
+        if legacy_dir.is_dir() and os.path.normcase(str(legacy_dir)) != os.path.normcase(str(loras_dir)):
+            scan_dirs.append(legacy_dir)
         seen = set()
         items = []
         for base in scan_dirs:
@@ -1995,7 +2027,7 @@ class StudioHandler(SimpleHTTPRequestHandler):
         if length <= 16 or length > 2 * 1024 * 1024 * 1024:
             return self._send_json(HTTPStatus.BAD_REQUEST, {"error": "文件大小无效（需 16B ~ 2GB）"})
 
-        loras_dir = UI_DIR.parent / "loras"
+        loras_dir = MODELS_DIR / "loras"
         loras_dir.mkdir(parents=True, exist_ok=True)
         dest = loras_dir / safe_name
         tmp = loras_dir / f".{safe_name}.{os.getpid()}.part"
@@ -2022,6 +2054,22 @@ class StudioHandler(SimpleHTTPRequestHandler):
         except Exception as err:
             tmp.unlink(missing_ok=True)
             return self._send_json(HTTPStatus.BAD_REQUEST, {"error": f"导入失败：{err}"})
+
+    def _handle_open_url(self):
+        import webbrowser
+        from urllib.parse import urlparse
+
+        data = self._read_json_body() or {}
+        url = str(data.get("url") or "").strip()
+        parsed = urlparse(url)
+        host = (parsed.hostname or "").lower()
+        if parsed.scheme != "https" or host not in {"huggingface.co", "hf-mirror.com"}:
+            return self._send_json(HTTPStatus.BAD_REQUEST, {"error": "仅允许打开受信任的 Hugging Face 链接"})
+        try:
+            webbrowser.open(url, new=2)
+            return self._send_json(HTTPStatus.OK, {"ok": True})
+        except Exception as err:
+            return self._send_json(HTTPStatus.INTERNAL_SERVER_ERROR, {"error": f"打开网页失败：{err}"})
 
     def _enrich_sessions_payload(self, raw: bytes) -> bytes:
         try:
@@ -2071,9 +2119,8 @@ class StudioHandler(SimpleHTTPRequestHandler):
                 if isinstance(info, dict):
                     readiness = info.get("readiness")
                     if readiness == "ready":
-                        for k in _LAST_META_KEYS:
-                            if info.get(k) is not None:
-                                _last_model_meta[k] = info[k]
+                        # Replace snapshot wholesale so outgoing model's keys (lora/precision/etc.) never bleed.
+                        _last_model_meta = {k: info[k] for k in _LAST_META_KEYS if info.get(k) is not None}
                     elif readiness == "cold":
                         # Cold /api/info omits `model`, so fall back to /api/launch to avoid defaulting to flash.
                         try:
@@ -2102,6 +2149,30 @@ class StudioHandler(SimpleHTTPRequestHandler):
         if self.command == "GET" and status == 200 and (path_only == "/api/sessions" or detail_m):
             raw = stream.read()
             body = self._enrich_sessions_payload(raw) if path_only == "/api/sessions" else self._enrich_session_detail(detail_m.group(1), raw)
+            self.send_response(status)
+            for k, v in headers.items():
+                if k.lower() not in HOP_BY_HOP and k.lower() != "content-length":
+                    self.send_header(k, v)
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+            return
+
+        score_m = re.fullmatch(r"/api/sessions/([A-Za-z0-9_-]{4,64})/score", path_only)
+        if self.command == "GET" and status == 200 and score_m:
+            raw = stream.read()
+            body = raw
+            try:
+                payload = json.loads(raw.decode("utf-8"))
+                opts = payload.get("options") if isinstance(payload, dict) else None
+                if isinstance(payload, dict) and not (payload.get("abc") or payload.get("score") or (isinstance(opts, dict) and opts.get("score"))):
+                    abc = _read_session_event_abc(score_m.group(1))
+                    if abc:
+                        payload["abc"] = abc
+                        payload.setdefault("source", "events")
+                        body = json.dumps(payload, ensure_ascii=False).encode("utf-8")
+            except Exception:
+                pass
             self.send_response(status)
             for k, v in headers.items():
                 if k.lower() not in HOP_BY_HOP and k.lower() != "content-length":
@@ -2172,6 +2243,18 @@ class StudioHandler(SimpleHTTPRequestHandler):
             return self._proxy_update_bridge("GET", "/audiocpp/status")
         if path_only == "/api/studio/models/precisions":
             return self._proxy_update_bridge("GET", "/models/precisions")
+        if path_only == "/api/studio/models/hub":
+            qs = self.path.split("?", 1)[1] if "?" in self.path else ""
+            target = f"/models/hub?{qs}" if qs else "/models/hub"
+            return self._proxy_update_bridge("GET", target, timeout=30)
+        if path_only == "/api/studio/models/hub/picture":
+            qs = self.path.split("?", 1)[1] if "?" in self.path else ""
+            target = f"/models/hub/picture?{qs}" if qs else "/models/hub/picture"
+            return self._proxy_update_bridge("GET", target, timeout=30)
+        if path_only == "/api/studio/models/hub/loras":
+            qs = self.path.split("?", 1)[1] if "?" in self.path else ""
+            target = f"/models/hub/loras?{qs}" if qs else "/models/hub/loras"
+            return self._proxy_update_bridge("GET", target, timeout=30)
         if path_only == "/api/studio/addons/status":
             installed = self._is_audio_encoder_installed()
             return self._send_json(HTTPStatus.OK, {"audio_encoder": installed, "hissyfilter": installed})
@@ -2355,6 +2438,44 @@ class StudioHandler(SimpleHTTPRequestHandler):
             return self._proxy_update_bridge("POST", "/audiocpp/install", forward_body=True)
         if path_only == "/api/studio/audiocpp/cancel":
             return self._proxy_update_bridge("POST", "/audiocpp/cancel")
+        if path_only == "/api/studio/models/hub/install":
+            return self._proxy_update_bridge("POST", "/models/hub/install", forward_body=True, timeout=30)
+        if path_only == "/api/studio/models/hub/cancel":
+            return self._proxy_update_bridge("POST", "/models/hub/cancel")
+        if path_only == "/api/studio/models/hub/delete":
+            return self._proxy_update_bridge("POST", "/models/hub/delete", forward_body=True, timeout=30)
+        if path_only == "/api/studio/models/hub/source":
+            return self._proxy_update_bridge("POST", "/models/hub/source", forward_body=True, timeout=15)
+        if path_only == "/api/studio/models/hub/switch":
+            global _last_model_meta, _switch_log_offset
+            if not UPDATE_BRIDGE_URL:
+                return self._send_json(HTTPStatus.NOT_FOUND, {"error": "切换桥接未启用（请通过桌面端启动）。"})
+            length = int(self.headers.get("Content-Length") or 0)
+            body_bytes = self.rfile.read(length) if length > 0 else b"{}"
+            req = urllib.request.Request(
+                f"{UPDATE_BRIDGE_URL}/models/hub/switch",
+                data=body_bytes,
+                headers={"Content-Type": "application/json"},
+                method="POST",
+            )
+            opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+            try:
+                with opener.open(req, timeout=60) as resp:
+                    raw = resp.read()
+                    data = json.loads(raw.decode("utf-8")) if raw else {}
+                    if isinstance(data, dict) and data.get("ok"):
+                        _last_model_meta = {"model": data.get("active_model")} if data.get("active_model") else {}
+                        if isinstance(data.get("log_offset"), int):
+                            _switch_log_offset = data["log_offset"]
+                    return self._send_json(resp.status, data)
+            except urllib.error.HTTPError as err:
+                raw = err.read()
+                try:
+                    return self._send_json(err.code, json.loads(raw.decode("utf-8")))
+                except Exception:
+                    return self._send_json(err.code, {"error": "模型切换失败"})
+            except Exception as err:
+                return self._send_json(HTTPStatus.BAD_GATEWAY, {"error": f"连接桌面端切换服务失败：{err}"})
         if path_only == "/api/studio/shutdown":
             # Only allow loopback callers to stop the local UI server.
             client_ip = self.client_address[0] if self.client_address else ""
@@ -2405,6 +2526,8 @@ class StudioHandler(SimpleHTTPRequestHandler):
             return self._handle_audio_patch()
         if path_only == "/api/studio/save-download":
             return self._handle_save_download()
+        if path_only == "/api/studio/open-url":
+            return self._handle_open_url()
         if path_only == "/api/studio/loras/import":
             return self._handle_import_lora()
         if path_only == "/api/studio/yue2/auto-compose":

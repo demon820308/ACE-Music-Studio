@@ -385,6 +385,65 @@ impl AudioCppManager {
         self.cancel.store(true, Ordering::Relaxed);
     }
 
+    pub fn delete_model(cfg: &StudioConfig, model_id: &str) -> Result<u64, String> {
+        let spec = find_model_spec(model_id).ok_or_else(|| format!("未知的 Studio 模型：{model_id}"))?;
+        let models_dir = audiocpp_models_dir(cfg).ok_or_else(|| "无法定位模型目录".to_string())?;
+        let recipe_path = models_dir.join(format!("{}.json", spec.id));
+        let mut freed: u64 = 0;
+
+        if recipe_path.is_file() {
+            if let Ok(m) = fs::metadata(&recipe_path) {
+                freed = freed.saturating_add(m.len());
+            }
+            fs::remove_file(&recipe_path).map_err(|e| format!("删除模型配方失败：{e}"))?;
+        }
+
+        // Collect filenames still referenced by other installed recipes (e.g. shared Qwen3-ForcedAligner).
+        let mut still_used = std::collections::HashSet::new();
+        if let Ok(entries) = fs::read_dir(&models_dir) {
+            for entry in entries.flatten() {
+                let p = entry.path();
+                if p.extension().and_then(|s| s.to_str()) != Some("json") {
+                    continue;
+                }
+                if let Ok(raw) = fs::read_to_string(&p) {
+                    if let Ok(val) = serde_json::from_str::<serde_json::Value>(&raw) {
+                        for k in ["model", "aligner"] {
+                            if let Some(name) = val.get(k).and_then(|v| v.as_str()) {
+                                still_used.insert(name.to_string());
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        let mut candidates = vec![filename_from_url(spec.file.url)];
+        if let Some(aligner) = spec.aligner {
+            candidates.push(filename_from_url(aligner.url));
+        }
+        for fname in candidates {
+            if still_used.contains(&fname) {
+                continue;
+            }
+            let fpath = models_dir.join(&fname);
+            if fpath.is_file() {
+                if let Ok(m) = fs::metadata(&fpath) {
+                    freed = freed.saturating_add(m.len());
+                }
+                fs::remove_file(&fpath).map_err(|e| format!("删除模型文件 {fname} 失败：{e}"))?;
+            }
+            let part = fpath.with_extension(format!(
+                "{}.part",
+                fpath.extension().and_then(|s| s.to_str()).unwrap_or("bin")
+            ));
+            if part.is_file() {
+                let _ = fs::remove_file(part);
+            }
+        }
+        Ok(freed)
+    }
+
     pub fn start_install(&self, cfg: StudioConfig, model_id: Option<String>) -> Result<(), String> {
         {
             let mut job = self.job.lock().unwrap();
@@ -415,17 +474,24 @@ impl AudioCppManager {
             let result = run_install(&cfg, model_id.as_deref(), &cancel, &job);
             let mut st = job.lock().unwrap();
             st.active = false;
-            match result {
-                Ok(()) => {
-                    st.stage = Some("done".to_string());
-                    st.percent = Some(100.0);
-                    st.message = Some("安装完成".to_string());
-                    st.error = None;
-                }
-                Err(err) => {
-                    st.stage = Some("error".to_string());
-                    st.error = Some(err.clone());
-                    st.message = Some(err);
+            if cancel.load(Ordering::Relaxed) {
+                st.stage = Some("cancelled".to_string());
+                st.percent = None;
+                st.message = None;
+                st.error = None;
+            } else {
+                match result {
+                    Ok(()) => {
+                        st.stage = Some("done".to_string());
+                        st.percent = Some(100.0);
+                        st.message = Some("安装完成".to_string());
+                        st.error = None;
+                    }
+                    Err(err) => {
+                        st.stage = Some("error".to_string());
+                        st.error = Some(err.clone());
+                        st.message = Some(err);
+                    }
                 }
             }
         });

@@ -3,6 +3,7 @@ pub mod config;
 pub mod diagnostics;
 pub mod installer;
 pub mod menu_text;
+pub mod model_hub;
 pub mod models_mover;
 pub mod platform;
 pub mod supervisor;
@@ -30,6 +31,7 @@ pub struct AppState {
     pub needs_onboarding: Mutex<bool>,
     pub pending_app_update: Mutex<Option<AppUpdateInfo>>,
     pub audiocpp: audiocpp::AudioCppManager,
+    pub model_hub: model_hub::ModelHubManager,
     pub launch_status: Mutex<LaunchStatus>,
     pub models_moving: AtomicBool,
     pub model_waking: AtomicBool,
@@ -452,28 +454,6 @@ pub(crate) fn read_active_model(settings_path: &std::path::Path) -> String {
         .to_string()
 }
 
-fn write_active_model(settings_path: &std::path::Path, model: &str) -> Result<(), String> {
-    let mut doc: serde_json::Value = if settings_path.is_file() {
-        let raw = std::fs::read_to_string(settings_path)
-            .map_err(|e| format!("读取 acemusic settings.json 失败：{e}"))?;
-        serde_json::from_str(&raw)
-            .map_err(|e| format!("解析 acemusic settings.json 失败：{e}"))?
-    } else {
-        serde_json::json!({})
-    };
-    let Some(root) = doc.as_object_mut() else {
-        return Err("acemusic settings.json 格式无效".to_string());
-    };
-    let mut launch = root
-        .get("launch")
-        .and_then(|v| v.as_object())
-        .cloned()
-        .unwrap_or_default();
-    launch.insert("model".to_string(), serde_json::Value::String(model.to_string()));
-    root.insert("launch".to_string(), serde_json::Value::Object(launch));
-    write_json_atomic(settings_path, &doc)
-}
-
 #[derive(Debug, Serialize)]
 pub struct SetActiveModelResult {
     pub state: BootstrapState,
@@ -492,9 +472,22 @@ async fn set_active_model(model: String, app: AppHandle) -> Result<SetActiveMode
         tauri::async_runtime::spawn_blocking(move || {
             let settings_path = acemusic_settings_path()
                 .ok_or_else(|| "无法定位 acemusic settings.json".to_string())?;
-            write_active_model(&settings_path, &normalized)?;
             let app_state = app_for_task.state::<AppState>();
-            let cfg = app_state.config.lock().unwrap().clone();
+            let cfg = {
+                let mut cfg_guard = app_state.config.lock().unwrap();
+                let mut doc: serde_json::Value = if settings_path.is_file() {
+                    std::fs::read_to_string(&settings_path)
+                        .ok()
+                        .and_then(|r| serde_json::from_str(&r).ok())
+                        .unwrap_or_else(|| serde_json::json!({}))
+                } else {
+                    serde_json::json!({})
+                };
+                model_hub::transition_launch_settings(&mut cfg_guard, &mut doc, &normalized, None);
+                write_json_atomic(&settings_path, &doc)?;
+                let _ = save_config_atomic(&config_file_path(), &cfg_guard);
+                cfg_guard.clone()
+            };
             let needs_onboarding = *app_state.needs_onboarding.lock().unwrap();
             let check = ServiceSupervisor::inspect(&cfg);
             let model_installed = check
@@ -1291,17 +1284,54 @@ fn start_update_bridge(app: AppHandle) -> Option<String> {
             std::thread::spawn(move || {
                 let mut stream = stream;
                 let _ = stream.set_read_timeout(Some(Duration::from_secs(2)));
-                let mut buf = [0u8; 2048];
-                let n = match stream.read(&mut buf) {
-                    Ok(n) if n > 0 => n,
-                    _ => return,
-                };
-                let req = String::from_utf8_lossy(&buf[..n]);
+                let mut raw = Vec::with_capacity(2048);
+                let mut chunk = [0u8; 2048];
+                let mut header_end: Option<usize> = None;
+                let mut content_len: usize = 0;
+                loop {
+                    match stream.read(&mut chunk) {
+                        Ok(0) => break,
+                        Ok(n) => {
+                            raw.extend_from_slice(&chunk[..n]);
+                            if header_end.is_none() {
+                                if let Some(pos) = raw.windows(4).position(|w| w == b"\r\n\r\n") {
+                                    header_end = Some(pos + 4);
+                                    let hdr = String::from_utf8_lossy(&raw[..pos]);
+                                    for line in hdr.lines() {
+                                        if let Some((k, v)) = line.split_once(':') {
+                                            if k.trim().eq_ignore_ascii_case("content-length") {
+                                                content_len = v.trim().parse::<usize>().unwrap_or(0).min(65536);
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                            if let Some(hend) = header_end {
+                                if raw.len() >= hend + content_len {
+                                    break;
+                                }
+                            }
+                            if raw.len() >= 65536 {
+                                break;
+                            }
+                        }
+                        Err(_) => break,
+                    }
+                }
+                if raw.is_empty() {
+                    return;
+                }
+                let req = String::from_utf8_lossy(&raw);
                 let first_line = req.lines().next().unwrap_or("");
                 let mut parts = first_line.split_whitespace();
                 let method = parts.next().unwrap_or("");
-                let path = parts.next().unwrap_or("").split('?').next().unwrap_or("");
-                let req_body = req.split_once("\r\n\r\n").map(|(_, b)| b).unwrap_or("");
+                let raw_target = parts.next().unwrap_or("");
+                let (path, query_str) = raw_target.split_once('?').unwrap_or((raw_target, ""));
+                let req_body = header_end
+                    .and_then(|hend| raw.get(hend..raw.len().min(hend + content_len)))
+                    .map(|b| String::from_utf8_lossy(b).into_owned())
+                    .unwrap_or_default();
+                let req_body = req_body.as_str();
 
                 let (status, body) = match (method, path) {
                     ("GET", "/check") => {
@@ -1419,6 +1449,184 @@ fn start_update_bridge(app: AppHandle) -> Option<String> {
                             "200 OK",
                             serde_json::json!({ "precisions": check.lm_precisions }).to_string(),
                         )
+                    }
+                    ("GET", "/models/hub") => {
+                        let state = app.state::<AppState>();
+                        let cfg = state.config.lock().unwrap().clone();
+                        let include_picture = query_str.contains("include_picture=1");
+                        let refresh = query_str.contains("refresh=1");
+                        let active = acemusic_settings_path()
+                            .map(|p| read_active_model(&p))
+                            .unwrap_or_else(|| "flash".to_string());
+                        let snap = state.model_hub.snapshot(&cfg, &state.audiocpp, &active, include_picture, refresh);
+                        (
+                            "200 OK",
+                            serde_json::to_string(&snap).unwrap_or_else(|_| "{}".to_string()),
+                        )
+                    }
+                    ("GET", "/models/hub/picture") => {
+                        let state = app.state::<AppState>();
+                        let cfg = state.config.lock().unwrap().clone();
+                        let refresh = query_str.contains("refresh=1");
+                        match state.model_hub.picture_catalog(&cfg, refresh) {
+                            Some(val) => (
+                                "200 OK",
+                                serde_json::to_string(&val).unwrap_or_else(|_| "{}".to_string()),
+                            ),
+                            None => (
+                                "503 Service Unavailable",
+                                serde_json::json!({ "error": "无法读取本地图像/视频模型列表，请确认推理引擎已安装" }).to_string(),
+                            ),
+                        }
+                    }
+                    ("GET", "/models/hub/loras") => {
+                        let state = app.state::<AppState>();
+                        let cfg = state.config.lock().unwrap().clone();
+                        let refresh = query_str.contains("refresh=1");
+                        let catalog = state.model_hub.lora_catalog(&cfg, refresh);
+                        (
+                            "200 OK",
+                            serde_json::to_string(&catalog).unwrap_or_else(|_| "{}".to_string()),
+                        )
+                    }
+                    ("POST", "/models/hub/install") => {
+                        let state = app.state::<AppState>();
+                        let cfg = state.config.lock().unwrap().clone();
+                        match serde_json::from_str::<model_hub::HubInstallRequest>(req_body) {
+                            Ok(install_req) => {
+                                match state.model_hub.enqueue_install(app.clone(), cfg, install_req, &state.audiocpp) {
+                                    Ok(()) => ("200 OK", serde_json::json!({ "ok": true }).to_string()),
+                                    Err(err) => ("409 Conflict", serde_json::json!({ "error": err }).to_string()),
+                                }
+                            }
+                            Err(e) => ("400 Bad Request", serde_json::json!({ "error": format!("参数无效：{e}") }).to_string()),
+                        }
+                    }
+                    ("POST", "/models/hub/cancel") => {
+                        let state = app.state::<AppState>();
+                        state.model_hub.cancel_current(&state.audiocpp);
+                        ("200 OK", serde_json::json!({ "ok": true }).to_string())
+                    }
+                    ("POST", "/models/hub/delete") => {
+                        let state = app.state::<AppState>();
+                        let cfg = state.config.lock().unwrap().clone();
+                        let active = acemusic_settings_path()
+                            .map(|p| read_active_model(&p))
+                            .unwrap_or_else(|| "flash".to_string());
+                        match serde_json::from_str::<model_hub::HubDeleteRequest>(req_body) {
+                            Ok(del_req) => match state.model_hub.delete_item(&cfg, &active, &del_req) {
+                                Ok(freed) => {
+                                    state.model_hub.invalidate_picture_cache();
+                                    ("200 OK", serde_json::json!({ "ok": true, "freed_bytes": freed }).to_string())
+                                }
+                                Err(err) => ("409 Conflict", serde_json::json!({ "error": err }).to_string()),
+                            },
+                            Err(e) => ("400 Bad Request", serde_json::json!({ "error": format!("参数无效：{e}") }).to_string()),
+                        }
+                    }
+                    ("POST", "/models/hub/source") => {
+                        let state = app.state::<AppState>();
+                        let parsed = serde_json::from_str::<serde_json::Value>(req_body).ok();
+                        let src = parsed
+                            .as_ref()
+                            .and_then(|v| v.get("model_source").and_then(|s| s.as_str()))
+                            .unwrap_or("");
+                        match src {
+                            "auto" | "modelscope" | "huggingface" => {
+                                let mut cfg = state.config.lock().unwrap();
+                                cfg.model_source = src.to_string();
+                                let res = save_config_atomic(&config_file_path(), &cfg);
+                                drop(cfg);
+                                match res {
+                                    Ok(()) => ("200 OK", serde_json::json!({ "ok": true, "model_source": src }).to_string()),
+                                    Err(err) => ("500 Internal Server Error", serde_json::json!({ "error": err }).to_string()),
+                                }
+                            }
+                            _ => ("400 Bad Request", serde_json::json!({ "error": "不支持的下载源" }).to_string()),
+                        }
+                    }
+                    ("POST", "/models/hub/switch") => {
+                        let state = app.state::<AppState>();
+                        if state.model_waking.load(Ordering::SeqCst) {
+                            (
+                                "409 Conflict",
+                                serde_json::json!({ "error": "推理引擎正在加载模型到显存，请等待加载完成后再切换" }).to_string(),
+                            )
+                        } else {
+                            let parsed = serde_json::from_str::<serde_json::Value>(req_body).ok();
+                            let target = parsed
+                                .as_ref()
+                                .and_then(|v| v.get("model").and_then(|s| s.as_str()))
+                                .map(str::trim)
+                                .unwrap_or("")
+                                .to_string();
+                            if !matches!(target.as_str(), "flash" | "yue2" | "ace-step-1.5" | "ace-step-1.0") {
+                                ("400 Bad Request", serde_json::json!({ "error": format!("不支持的模型：{target}") }).to_string())
+                            } else {
+                                let overrides = parsed
+                                    .as_ref()
+                                    .and_then(|v| v.get("launch").and_then(|o| o.as_object()));
+                                let settings_path = match acemusic_settings_path() {
+                                    Some(p) => p,
+                                    None => return,
+                                };
+                                let cfg_after = {
+                                    let mut cfg_guard = state.config.lock().unwrap();
+                                    let mut doc: serde_json::Value = if settings_path.is_file() {
+                                        std::fs::read_to_string(&settings_path)
+                                            .ok()
+                                            .and_then(|r| serde_json::from_str(&r).ok())
+                                            .unwrap_or_else(|| serde_json::json!({}))
+                                    } else {
+                                        serde_json::json!({})
+                                    };
+                                    model_hub::transition_launch_settings(&mut cfg_guard, &mut doc, &target, overrides);
+                                    if let Err(err) = write_json_atomic(&settings_path, &doc) {
+                                        let _ = stream.write_all(format!("HTTP/1.1 500 Internal Server Error\r\nContent-Type: application/json\r\n\r\n{{\"error\":{}}}", serde_json::json!(err)).as_bytes());
+                                        return;
+                                    }
+                                    let _ = save_config_atomic(&config_file_path(), &cfg_guard);
+                                    cfg_guard.clone()
+                                };
+                                let stopped = state.supervisor.lock().unwrap().stop_backend_only(&cfg_after, Duration::from_secs(20));
+                                if !stopped {
+                                    (
+                                        "409 Conflict",
+                                        serde_json::json!({ "error": "旧推理引擎未能及时释放端口，请稍后重试" }).to_string(),
+                                    )
+                                } else {
+                                    match state.supervisor.lock().unwrap().start_cold_engine_only(&cfg_after, &target) {
+                                        Ok(log_offset) => {
+                                            let mut status_payload = serde_json::json!({
+                                                "ok": true,
+                                                "active_model": target,
+                                                "log_offset": log_offset,
+                                                "state": "sleeping",
+                                            });
+                                            if cfg_after.model_load_mode == "resident" {
+                                                spawn_model_wake(app.clone(), cfg_after.ui_url());
+                                                status_payload["state"] = serde_json::json!("booting");
+                                            } else {
+                                                set_launch_status(
+                                                    &app,
+                                                    "ready",
+                                                    100,
+                                                    "按需加载已就绪",
+                                                    "",
+                                                    Some(cfg_after.ui_url()),
+                                                    None,
+                                                );
+                                            }
+                                            ("200 OK", status_payload.to_string())
+                                        }
+                                        Err(err) => (
+                                            "500 Internal Server Error",
+                                            serde_json::json!({ "error": err }).to_string(),
+                                        ),
+                                    }
+                                }
+                            }
+                        }
                     }
                     ("POST", "/engine/wake") => {
                         let state = app.state::<AppState>();
@@ -1561,6 +1769,7 @@ pub fn run() {
             needs_onboarding: Mutex::new(needs_onboarding),
             pending_app_update: Mutex::new(None),
             audiocpp: audiocpp::AudioCppManager::default(),
+            model_hub: model_hub::ModelHubManager::default(),
             launch_status: Mutex::new(LaunchStatus::default()),
             models_moving: AtomicBool::new(false),
             model_waking: AtomicBool::new(false),

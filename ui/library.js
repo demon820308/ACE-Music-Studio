@@ -143,12 +143,29 @@ function syncCollectionSelects() {
 }
 
 export async function loadLibrary() {
-  const qs = new URLSearchParams({ limit: "100", workspace: state.workspace || "default" });
-  if (state.playlist) qs.set("playlist", state.playlist);
-  const data = await api(`/api/sessions?${qs.toString()}`);
-  state.sessions = data.sessions || [];
-  if (data.workspaces || data.playlists) {
-    state.collections = { workspaces: data.workspaces || [], playlists: data.playlists || [] };
+  const seen = new Set();
+  const sessions = [];
+  let firstData = null;
+  let offset = 0;
+  // shortcut: caps client-side paging at 50 pages; switch to server-side search/paging for multi-thousand-song libraries
+  for (let pageIdx = 0; pageIdx < 50; pageIdx++) {
+    const qs = new URLSearchParams({ limit: "100", offset: String(offset), workspace: state.workspace || "default" });
+    if (state.playlist) qs.set("playlist", state.playlist);
+    const data = await api(`/api/sessions?${qs.toString()}`);
+    if (!firstData) firstData = data;
+    const page = data.sessions || [];
+    for (const s of page) {
+      if (s && s.id && !seen.has(s.id)) {
+        seen.add(s.id);
+        sessions.push(s);
+      }
+    }
+    if (!data.more || !page.length) break;
+    offset += page.length;
+  }
+  state.sessions = sessions;
+  if (firstData?.workspaces || firstData?.playlists) {
+    state.collections = { workspaces: firstData.workspaces || [], playlists: firstData.playlists || [] };
     syncCollectionSelects();
   }
   renderLibrary();
@@ -181,6 +198,11 @@ export function renderLibrary() {
   const list = $("lib-list");
   list.replaceChildren();
   const items = filteredSessions();
+  const countEl = $("lib-count");
+  if (countEl) {
+    const total = state.sessions.filter((s) => s.status === "complete").length;
+    countEl.textContent = total ? (items.length === total ? String(total) : `${items.length} / ${total}`) : "";
+  }
   if (!items.length) {
     const empty = document.createElement("div");
     empty.style.cssText = "padding:32px;text-align:center;color:var(--dim);font-size:13px;";

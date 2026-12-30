@@ -1,5 +1,5 @@
 use serde::{Deserialize, Serialize};
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::fs;
 use std::io::Write;
 use std::path::{Path, PathBuf};
@@ -8,7 +8,7 @@ use crate::platform;
 
 pub const CONFIG_FILE_NAME: &str = "studio-config.json";
 
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 #[serde(default)]
 pub struct StudioConfig {
     pub schema_version: u32,
@@ -32,6 +32,8 @@ pub struct StudioConfig {
     pub kv_cache_memory_mib: Option<u64>,
     pub audiocpp_server_path: Option<PathBuf>,
     pub last_startup_secs: Option<u64>,
+    /// Isolated per-model launch settings so switching models never leaks flags/LoRA across models.
+    pub per_model_launch: BTreeMap<String, serde_json::Value>,
 }
 
 impl Default for StudioConfig {
@@ -58,6 +60,7 @@ impl Default for StudioConfig {
             kv_cache_memory_mib: None,
             audiocpp_server_path: None,
             last_startup_secs: None,
+            per_model_launch: BTreeMap::new(),
         }
     }
 }

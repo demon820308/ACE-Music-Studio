@@ -1,5 +1,5 @@
 import { $, state, api, openModal, closeAllModals, activeModel } from "/core.js";
-import { t } from "/i18n.js";
+import { t, getLocale } from "/i18n.js";
 import { openPickSongModal, setReference, setMode } from "/composer.js";
 import { applyLlmExpansion } from "/llm.js";
 
@@ -39,6 +39,104 @@ export function replaceLyricSection(baseText, targetIdx, replacement) {
   return [...before, ...repLines, ...after].join("\n").replace(/\n{3,}/g, "\n\n").trim();
 }
 
+function getSectionSliceText(text, sec) {
+  if (!sec) return "";
+  const lines = String(text || "").split(/\r?\n/);
+  let end = sec.endLine;
+  while (end > sec.startLine + 1 && lines[end - 1].trim() === "") end--;
+  return lines.slice(sec.startLine, end).join("\n").trim();
+}
+
+function sectionsCompatible(a, b) {
+  const sa = parseLyricSections(a);
+  const sb = parseLyricSections(b);
+  if (sa.length !== sb.length) return false;
+  return sa.every((s, i) => s.tag.toLowerCase() === sb[i].tag.toLowerCase());
+}
+
+function countLyricUnits(line) {
+  const text = String(line || "").trim();
+  if (!text || /^\[[^\[\]\n]{1,80}\]$/.test(text)) return 0;
+  const cjk = (text.match(/[\u4e00-\u9fff\u3040-\u30ff\uac00-\ud7af]/g) || []).length;
+  let latinSyl = 0;
+  for (const w of text.match(/[A-Za-z]+/g) || []) {
+    const lw = w.toLowerCase();
+    let groups = (lw.match(/[aeiouy]+/g) || []).length;
+    if (lw.endsWith("e") && lw.length > 2 && groups > 1) groups -= 1;
+    latinSyl += Math.max(1, groups);
+  }
+  return cjk + latinSyl;
+}
+
+function syncAlignBadge() {
+  const badge = $("rw-align-badge");
+  if (!badge) return;
+  const matchOn = Boolean($("rw-match-syl")?.checked);
+  const srcRaw = $("rw-source")?.value || "";
+  const resRaw = $("rw-result")?.value || "";
+  if (!matchOn || !srcRaw.trim() || !resRaw.trim()) {
+    badge.hidden = true;
+    badge.className = "rw-align-badge";
+    badge.textContent = "";
+    badge.title = "";
+    return;
+  }
+  const lyricLines = (s) =>
+    String(s || "")
+      .split(/\r?\n/)
+      .map((l) => l.trim())
+      .filter((l) => l && !/^\[[^\[\]\n]{1,80}\]$/.test(l));
+  const sl = lyricLines(srcRaw);
+  const rl = lyricLines(resRaw);
+  if (!sl.length || !rl.length) {
+    badge.hidden = true;
+    return;
+  }
+  if (sl.length !== rl.length) {
+    badge.hidden = false;
+    badge.className = "rw-align-badge warn";
+    badge.textContent = (t("rewrite.alignLineDiff") || "行数 {src}→{res}").replace("{src}", sl.length).replace("{res}", rl.length);
+    badge.title = badge.textContent;
+    return;
+  }
+  const diffs = [];
+  let maxDiff = 0;
+  for (let i = 0; i < sl.length; i++) {
+    const sc = countLyricUnits(sl[i]);
+    const rc = countLyricUnits(rl[i]);
+    const d = Math.abs(rc - sc);
+    if (d > maxDiff) maxDiff = d;
+    if (d > 2) diffs.push({ line: i + 1, sc, rc, d });
+  }
+  diffs.sort((a, b) => b.d - a.d);
+  badge.hidden = false;
+  if (maxDiff <= 2) {
+    badge.className = "rw-align-badge ok";
+    badge.textContent = t("rewrite.alignExact") || "字数对齐";
+    badge.title = maxDiff === 0 ? badge.textContent : `${badge.textContent} (Δ≤${maxDiff})`;
+  } else {
+    badge.className = "rw-align-badge warn";
+    badge.textContent = (t("rewrite.alignDelta") || "最大差 {max} 字").replace("{max}", maxDiff);
+    badge.title = diffs.slice(0, 5).map((x) => `L${x.line}: ${x.sc}→${x.rc}`).join("\n");
+  }
+}
+
+function syncCaptionBox() {
+  const box = $("rw-caption-box");
+  const prev = $("rw-caption-preview");
+  if (!box || !prev) return;
+  const cap = (rw.newCaption || "").trim();
+  if (!cap) {
+    box.hidden = true;
+    prev.textContent = "";
+    prev.title = "";
+    return;
+  }
+  box.hidden = false;
+  prev.textContent = cap;
+  prev.title = cap;
+}
+
 function setStatus(msg, isErr = false) {
   const el = $("rw-status");
   if (!el) return;
@@ -46,14 +144,51 @@ function setStatus(msg, isErr = false) {
   el.classList.toggle("err", isErr);
 }
 
+function formatLyricStat(text) {
+  const trimmed = String(text || "").trim();
+  if (!trimmed) return "";
+  const lines = trimmed.split(/\r?\n/).filter((l) => l.trim()).length;
+  return (t("rewrite.stat") || "{lines}行 · {chars}字").replace("{lines}", lines).replace("{chars}", trimmed.length);
+}
+
+function syncSubbar() {
+  const bar = $("rw-subbar");
+  if (!bar) return;
+  bar.hidden = !rw.refSong && !($("rw-sections")?.childElementCount > 0);
+}
+
+function syncLangAttention() {
+  const sel = $("rw-lang");
+  if (!sel) return;
+  sel.classList.toggle("attention", rw.mode === "translate" && !sel.value);
+}
+
+function syncActionStates() {
+  const hasSource = Boolean(($("rw-source")?.value || "").trim());
+  const hasResult = Boolean(($("rw-result")?.value || "").trim());
+  if ($("rw-clear-btn")) $("rw-clear-btn").disabled = !hasSource && !hasResult && !rw.refSong;
+  if ($("rw-run-btn")) $("rw-run-btn").disabled = !hasSource && !rw.abort;
+  if ($("rw-copy-btn")) $("rw-copy-btn").disabled = !hasResult;
+  if ($("rw-apply-btn")) $("rw-apply-btn").disabled = !hasResult;
+  if ($("rw-cover-btn")) $("rw-cover-btn").disabled = !hasResult;
+  if ($("rw-use-result-btn")) $("rw-use-result-btn").hidden = !hasResult;
+}
+
 function syncBudget() {
   const cap = rw.newCaption || rw.refSong?.caption || $("caption")?.value.trim() || "";
-  const lyr = ($("rw-result")?.value || $("rw-source")?.value || "").trim();
+  const srcRaw = $("rw-source")?.value || "";
+  const resRaw = $("rw-result")?.value || "";
+  const lyr = (resRaw || srcRaw).trim();
   const total = cap.length + lyr.length;
   const el = $("rw-budget");
-  if (!el) return;
-  el.textContent = `${total} / 4096`;
-  el.classList.toggle("warn", total > 4096);
+  if (el) {
+    el.textContent = `${total} / 4096`;
+    el.classList.toggle("warn", total > 4096);
+  }
+  if ($("rw-source-stat")) $("rw-source-stat").textContent = formatLyricStat(srcRaw);
+  if ($("rw-result-stat")) $("rw-result-stat").textContent = formatLyricStat(resRaw);
+  syncAlignBadge();
+  syncActionStates();
 }
 
 function syncModelLabel() {
@@ -69,12 +204,16 @@ function syncRefChip() {
   if (!chip) return;
   if (!rw.refSong) {
     chip.hidden = true;
+    syncSubbar();
+    syncActionStates();
     return;
   }
   chip.hidden = false;
   if ($("rw-ref-title")) $("rw-ref-title").textContent = rw.refSong.title || "未命名作品";
   const meta = [rw.refSong.bpm ? `${rw.refSong.bpm} BPM` : "", rw.refSong.keyscale || ""].filter(Boolean).join(" · ");
   if ($("rw-ref-meta")) $("rw-ref-meta").textContent = meta;
+  syncSubbar();
+  syncActionStates();
 }
 
 function syncUndoBtn() {
@@ -87,7 +226,10 @@ function renderSectionPills() {
   const sections = parseLyricSections($("rw-source")?.value || "");
   if (rw.selectedSectionIdx >= sections.length) rw.selectedSectionIdx = -1;
   wrap.innerHTML = "";
-  if (!sections.length) return;
+  if (!sections.length) {
+    syncSubbar();
+    return;
+  }
 
   const allBtn = document.createElement("button");
   allBtn.type = "button";
@@ -111,6 +253,7 @@ function renderSectionPills() {
     };
     wrap.append(btn);
   }
+  syncSubbar();
 }
 
 function importFromEditor() {
@@ -132,6 +275,7 @@ function importFromEditor() {
     rw.refSong = null;
   }
   rw.selectedSectionIdx = -1;
+  syncCaptionBox();
   syncRefChip();
   renderSectionPills();
   syncBudget();
@@ -159,6 +303,7 @@ function importFromLibrary() {
     rw.newLanguage = "";
     rw.selectedSectionIdx = -1;
     if ($("rw-source")) $("rw-source").value = origLyrics;
+    syncCaptionBox();
     syncRefChip();
     renderSectionPills();
     syncBudget();
@@ -182,8 +327,18 @@ async function runRewrite() {
     $("rw-source")?.focus();
     return;
   }
-  const sections = parseLyricSections(sourceText);
-  const targetSec = rw.selectedSectionIdx >= 0 ? sections[rw.selectedSectionIdx] : null;
+  const targetLang = $("rw-lang")?.value || "";
+  if (rw.mode === "translate" && !targetLang) {
+    setStatus(t("rewrite.translateNeedLang") || "可唱译配请先选择目标语言", true);
+    $("rw-lang")?.focus();
+    syncLangAttention();
+    return;
+  }
+  const prev = $("rw-result")?.value ?? "";
+  const isPartial = rw.selectedSectionIdx >= 0;
+  const workingBase = isPartial && prev.trim() && sectionsCompatible(sourceText, prev) ? prev : sourceText;
+  const workingSections = parseLyricSections(workingBase);
+  const workingTarget = isPartial ? workingSections[rw.selectedSectionIdx] : null;
   const runBtn = $("rw-run-btn");
   const skel = $("rw-ai-skeleton");
   const ac = new AbortController();
@@ -194,32 +349,34 @@ async function runRewrite() {
     runBtn.classList.add("loading");
   }
   if (skel) skel.hidden = false;
-  setStatus(targetSec ? `正在重写 ${targetSec.tag} ...` : "正在重写整首歌词...");
+  setStatus(workingTarget ? `正在重写 ${workingTarget.tag} ...` : "正在重写整首歌词...");
 
   try {
     const res = await api(
       "/api/studio/llm/rewrite",
       {
-        lyrics: sourceText,
+        lyrics: workingTarget ? workingBase : sourceText,
         mode: rw.mode,
         instruction: ($("rw-instruction")?.value || "").trim(),
-        targetLanguage: $("rw-lang")?.value || "",
+        targetLanguage: targetLang,
         styleHint: rw.refSong?.caption || $("caption")?.value.trim() || "",
         keepStructure: Boolean($("rw-keep-struct")?.checked),
         matchSyllables: Boolean($("rw-match-syl")?.checked),
-        selectedSection: targetSec ? targetSec.tag : "",
+        selectedSection: workingTarget ? workingTarget.tag : "",
+        selectedSectionIndex: workingTarget ? workingTarget.index : -1,
+        selectedSectionText: workingTarget ? getSectionSliceText(workingBase, workingTarget) : "",
         bpmHint: rw.refSong?.bpm || (Number($("bpm")?.value) || null),
+        durationSec: rw.refSong?.seconds || (Number($("duration")?.value) || null),
+        uiLanguage: getLocale(),
         targetModel: activeModel(),
       },
       "POST",
       ac.signal,
     );
 
-    const prev = $("rw-result")?.value ?? "";
     let next = res.lyrics || "";
-    if (targetSec) {
-      const base = prev.trim() ? prev : sourceText;
-      next = replaceLyricSection(base, targetSec.index, next);
+    if (workingTarget) {
+      next = replaceLyricSection(workingBase, workingTarget.index, next);
     }
     if ($("rw-result") && next && prev !== next) {
       rw.undo.push(prev);
@@ -227,7 +384,12 @@ async function runRewrite() {
       syncUndoBtn();
     }
     if ($("rw-result")) $("rw-result").value = next;
-    if (res.caption) rw.newCaption = res.caption;
+    if (workingTarget) {
+      if (res.caption) rw.newCaption = res.caption;
+    } else {
+      rw.newCaption = res.caption || "";
+    }
+    syncCaptionBox();
     if (res.language) rw.newLanguage = res.language;
     const notesEl = $("rw-notes");
     if (notesEl) {
@@ -235,7 +397,7 @@ async function runRewrite() {
       notesEl.hidden = !res.notes;
     }
     syncBudget();
-    setStatus(targetSec ? `已更新 ${targetSec.tag}` : "重写完成");
+    setStatus(workingTarget ? `已更新 ${workingTarget.tag}` : "重写完成");
   } catch (err) {
     if (err?.name === "AbortError") setStatus("已取消");
     else setStatus(err?.message || "重写失败", true);
@@ -246,6 +408,7 @@ async function runRewrite() {
       runBtn.textContent = t("rewrite.run") || "开始重写";
       runBtn.classList.remove("loading");
     }
+    syncActionStates();
   }
 }
 
@@ -259,15 +422,19 @@ function applyToEditor() {
     setStatus("还没有可回填的新词", true);
     return;
   }
+  const applyCap = Boolean(rw.newCaption && $("rw-apply-caption")?.checked);
+  const targetLang = $("rw-lang")?.value || "";
+  const effectiveLang = targetLang || rw.newLanguage || "";
+  const overwriteLang = Boolean(targetLang || (rw.mode === "translate" && rw.newLanguage));
   applyLlmExpansion(
     {
       lyrics,
-      caption: rw.newCaption || "",
-      language: rw.newLanguage || "",
+      caption: applyCap ? rw.newCaption : "",
+      language: effectiveLang,
       bpm: rw.refSong?.bpm || null,
       keyscale: rw.refSong?.keyscale || "",
     },
-    { overwriteCaption: Boolean(rw.newCaption) },
+    { overwriteCaption: applyCap, overwriteLanguage: overwriteLang },
   );
   closeAllModals();
 }
@@ -279,8 +446,11 @@ function sendToCover() {
     return;
   }
   const ref = rw.refSong;
-  const caption = rw.newCaption || "";
-  const lang = rw.newLanguage || "";
+  const applyCap = Boolean(rw.newCaption && $("rw-apply-caption")?.checked);
+  const caption = applyCap ? rw.newCaption : "";
+  const targetLang = $("rw-lang")?.value || "";
+  const effectiveLang = targetLang || rw.newLanguage || "";
+  const overwriteLang = Boolean(targetLang || (rw.mode === "translate" && rw.newLanguage));
   closeAllModals();
   if (ref?.id) {
     setReference({ id: ref.id, title: ref.title, seconds: ref.seconds }, "cover");
@@ -291,11 +461,11 @@ function sendToCover() {
     {
       lyrics,
       caption,
-      language: lang,
+      language: effectiveLang,
       bpm: ref?.bpm || null,
       keyscale: ref?.keyscale || "",
     },
-    { overwriteCaption: Boolean(caption) },
+    { overwriteCaption: applyCap, overwriteLanguage: overwriteLang },
   );
 }
 
@@ -310,7 +480,15 @@ if ($("btn-rewrite-open")) {
       renderSectionPills();
       syncBudget();
     }
+    syncLangAttention();
+    syncActionStates();
     openModal("modal-rewrite");
+  };
+}
+if ($("rw-model-label")) {
+  $("rw-model-label").onclick = () => {
+    closeAllModals();
+    openModal("modal-settings");
   };
 }
 if ($("rw-import-editor")) $("rw-import-editor").onclick = importFromEditor;
@@ -324,6 +502,7 @@ if ($("rw-clear-btn")) {
     rw.newCaption = "";
     rw.newLanguage = "";
     rw.selectedSectionIdx = -1;
+    syncCaptionBox();
     syncRefChip();
     renderSectionPills();
     syncBudget();
@@ -352,7 +531,33 @@ if ($("rw-modes")) {
     document.querySelectorAll("#rw-modes [data-rw-mode]").forEach((b) => {
       b.classList.toggle("active", b === btn);
     });
+    syncLangAttention();
   };
+}
+if ($("rw-lang")) $("rw-lang").addEventListener("change", syncLangAttention);
+if ($("rw-match-syl")) $("rw-match-syl").addEventListener("change", syncAlignBadge);
+if ($("rw-use-result-btn")) {
+  $("rw-use-result-btn").onclick = () => {
+    const text = getEffectiveNewLyrics();
+    if (!text) return;
+    if ($("rw-source")) $("rw-source").value = text;
+    if ($("rw-result")) $("rw-result").value = "";
+    if ($("rw-notes")) { $("rw-notes").textContent = ""; $("rw-notes").hidden = true; }
+    rw.newCaption = "";
+    rw.selectedSectionIdx = -1;
+    syncCaptionBox();
+    renderSectionPills();
+    syncBudget();
+    setStatus("已将新词设为原文，可继续迭代改写");
+  };
+}
+if ($("modal-rewrite")) {
+  $("modal-rewrite").addEventListener("keydown", (e) => {
+    if ((e.ctrlKey || e.metaKey) && e.key === "Enter") {
+      e.preventDefault();
+      runRewrite();
+    }
+  });
 }
 if ($("rw-instruction")) {
   $("rw-instruction").addEventListener("keydown", (e) => {

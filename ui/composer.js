@@ -2615,7 +2615,7 @@ $("btn-sampling-reset").onclick = () => {
 const SAMPLING_PRESET_KEY = "acemusic_sampling_preset";
 const SAMPLING_PRESETS = {
   low_vram: { steps: 16, redo: 16, cfg_scale: 1, hissyfilter: 0 },
-  high_quality: { steps: 28, redo: 32, cfg_scale: 1.8, hissyfilter: 0.3 },
+  high_quality: { steps: 28, redo: 32, cfg_scale: 1, hissyfilter: 0.3 },
 };
 let pendingPresetHissy = null;
 
@@ -2835,7 +2835,7 @@ function buildGeneratePayload(info, mode, ref, override = null) {
     payload.concurrency = Math.max(1, Math.min(4, Number($("concurrency").value) || 1));
     payload.sampler = $("sampler").value || "midpoint";
     payload.steps = Number($("steps").value) || 16;
-    payload.cfg_scale = Number($("cfg_scale").value) || 1;
+    payload.cfg_scale = model === "flash" ? 1 : (Number($("cfg_scale").value) || 1);
     payload.redo = Number($("redo").value) || 16;
     payload.score_batch = Number($("score_batch").value) || 4;
     const planCap = $("plan_caption").value.trim();

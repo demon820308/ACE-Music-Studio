@@ -868,6 +868,15 @@
   "rewrite.apply": "回填到创作区",
   "rewrite.toCover": "带去翻唱",
   "rewrite.allSections": "整首",
+  "rewrite.budgetTip": "风格描述 + 歌词总字符预算（上限 4096）",
+  "rewrite.modelTip": "点击配置或切换 LLM 模型",
+  "rewrite.useAsSource": "← 设为原文",
+  "rewrite.stat": "{lines}行 · {chars}字",
+  "rewrite.applyCaption": "同步更新风格描述",
+  "rewrite.translateNeedLang": "可唱译配请先选择目标语言",
+  "rewrite.alignExact": "字数对齐",
+  "rewrite.alignDelta": "最大差 {max} 字",
+  "rewrite.alignLineDiff": "行数 {src}→{res}",
   "boot.loading": "正在加载推理模型...",
   "boot.failed": "推理引擎加载失败",
   "boot.back": "返回启动器 ↗",
@@ -959,7 +968,7 @@
   "comp.presetLowVram": "省显存",
   "comp.presetHighQuality": "高音质",
   "comp.presetLowVramTitle": "16 步 · 16 帧 · CFG 1.0 · 关闭去嘶声（省显存、速度更快）",
-  "comp.presetHighQualityTitle": "28 步 · 32 帧 · CFG 1.8 · 去嘶声 0.30（细节更清晰、底噪更少）",
+  "comp.presetHighQualityTitle": "28 步 · 32 帧 · CFG 1.0 · 去嘶声 0.30（细节更清晰、底噪更少）",
   "comp.presetDecoderHalfHint": "半精度解码器已开启，可能影响高频与人声清晰度",
   "comp.presetDisableDecoderHalf": "关闭并重启",
   "comp.presetDisableDecoderHalfTitle": "关闭半精度解码器",
@@ -984,5 +993,7 @@
   "score.meterWarn": "检测到 {count} 处中途变拍（{meters}），SheetSage2 扒谱误识别的异常拍号容易导致翻唱节奏错乱或人声发虚",
   "score.meterNormalizeBtn": "一键统一为 M:{main}",
   "score.meterNormalized": "已统一为 M:{main}，清理了 {count} 处中途变拍",
-  "comp.refMeterWarn": "扒谱含 {count} 处中途变拍（{meters}），可能影响翻唱节奏与人声"
+  "comp.refMeterWarn": "扒谱含 {count} 处中途变拍（{meters}），可能影响翻唱节奏与人声",
+  "hub.nav": "模型中心",
+  "hub.title": "模型中心"
 }

@@ -1412,10 +1412,16 @@ function bindRetakeStudioEvents() {
             btn.textContent = `对齐中${pct}...`;
           },
         });
-        if (rs.detail) rs.detail.aligned_lyrics = res.lines || res.aligned_lyrics || [];
-        rs.lyrics = parseAlignedLyrics(rs.detail);
-        renderLyricsLocator();
-        toast("歌词时间戳对齐完成，点击每句即可定位");
+        if (res?.lrc) {
+          if (rs.detail) {
+            rs.detail.lyrics = res.lrc;
+            rs.detail.aligned_lyrics = [];
+          }
+          rs.lyrics = parseAlignedLyrics(rs.detail);
+          renderLyricsLocator();
+          window.dispatchEvent(new CustomEvent("studio-lyrics-changed", { detail: { id: rs.song.id, lyrics: res.lrc, clearFia: true } }));
+          toast("歌词时间戳对齐完成，点击每句即可定位");
+        }
       } catch (err) {
         toast(err.message || "歌词对齐失败", "err");
       } finally {

@@ -6,6 +6,7 @@
   <meta name="color-scheme" content="dark">
   <title data-i18n="ui.h010">Ace-Music-Studio · 本地增强版</title>
   <link rel="stylesheet" href="/style.css">
+  <link rel="stylesheet" href="/model-hub.css">
   <link rel="modulepreload" href="/i18n.js">
 </head>
 <body>
@@ -50,6 +51,9 @@
         </button>
         <button type="button" class="rail-btn" id="btn-lora-open" title="LoRA 挂载" data-i18n-title="ui.h026">
           <span class="rail-ico"><svg width="16" height="16" viewBox="0 0 24 24" fill="currentColor"><path d="M13 2 4 14h7l-1 8 10-12h-7l0-8Z"/></svg><span class="rail-badge-dot" id="dot-lora-active" hidden></span></span><span class="rail-lbl" data-i18n="ui.h026">LoRA 挂载</span>
+        </button>
+        <button type="button" class="rail-btn" id="nav-models" title="模型中心" data-i18n-title="hub.nav">
+          <span class="rail-ico"><svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M21 16V8a2 2 0 0 0-1-1.73l-7-4a2 2 0 0 0-2 0l-7 4A2 2 0 0 0 3 8v8a2 2 0 0 0 1 1.73l7 4a2 2 0 0 0 2 0l7-4A2 2 0 0 0 21 16z"/><polyline points="3.27 6.96 12 12.01 20.73 6.96"/><line x1="12" y1="22.08" x2="12" y2="12"/></svg></span><span class="rail-lbl" data-i18n="hub.nav">模型中心</span>
         </button>
         <button type="button" class="rail-btn" id="btn-guide-open" title="使用说明" data-i18n-title="guide.title">
           <span class="rail-ico"><svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M2 3h6a4 4 0 0 1 4 4v14a3 3 0 0 0-3-3H2z"/><path d="M22 3h-6a4 4 0 0 0-4 4v14a3 3 0 0 1 3-3h7z"/></svg></span><span class="rail-lbl" data-i18n="guide.title">使用说明</span>
@@ -529,7 +533,7 @@
               <span class="muted" style="font-size:12px;" data-i18n="comp.qualityPreset">音质预设</span>
               <span class="seed-acts" role="group" data-i18n-aria-label="comp.qualityPreset" aria-label="音质预设">
                 <button type="button" class="seed-mode-btn" data-sampling-preset="low_vram" aria-pressed="false" data-i18n="comp.presetLowVram" data-i18n-title="comp.presetLowVramTitle" title="16 步 · 16 帧 · CFG 1.0 · 关闭去嘶声（省显存、速度更快）">省显存</button>
-                <button type="button" class="seed-mode-btn" data-sampling-preset="high_quality" aria-pressed="false" data-i18n="comp.presetHighQuality" data-i18n-title="comp.presetHighQualityTitle" title="28 步 · 32 帧 · CFG 1.8 · 去嘶声 0.30（细节更清晰、底噪更少）">高音质</button>
+                <button type="button" class="seed-mode-btn" data-sampling-preset="high_quality" aria-pressed="false" data-i18n="comp.presetHighQuality" data-i18n-title="comp.presetHighQualityTitle" title="28 步 · 32 帧 · CFG 1.0 · 去嘶声 0.30（细节更清晰、底噪更少）">高音质</button>
               </span>
             </div>
             <div class="preset-hint" id="sampling-preset-hint" hidden></div>
@@ -666,6 +670,7 @@
       <div class="lib-header">
         <div class="lib-title-group">
           <h2 data-i18n="ui.h082">作品库</h2>
+          <span id="lib-count" class="muted" style="font-size:12px;font-variant-numeric:tabular-nums;"></span>
           <select id="workspace-select" class="compact-select" title="切换工作区" data-i18n-title="ui.h128">
             <option value="default" data-i18n="ui.h448">默认工作区</option>
           </select>
@@ -993,35 +998,45 @@
       <div class="modal-head">
         <div class="rw-head-left">
           <h3 data-i18n="rewrite.title">重写歌词</h3>
-          <span class="mini-pill rw-budget" id="rw-budget">0 / 4096</span>
-          <span class="rw-model-badge muted" id="rw-model-label"></span>
+          <span class="mini-pill rw-budget" id="rw-budget" title="风格描述 + 歌词总字符预算（上限 4096）" data-i18n-title="rewrite.budgetTip">0 / 4096</span>
+          <button type="button" class="rw-model-badge muted" id="rw-model-label" title="点击配置 LLM 模型" data-i18n-title="rewrite.modelTip"></button>
         </div>
         <button type="button" class="circle-btn modal-close" aria-label="关闭" data-i18n-aria-label="ui.h111"><svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round"><path d="M18 6 6 18M6 6l12 12"/></svg></button>
       </div>
 
-      <div class="rw-source-bar">
-        <button type="button" class="mini-pill" id="rw-import-editor" data-i18n="rewrite.importEditor">从编辑区导入</button>
-        <button type="button" class="mini-pill" id="rw-import-library" data-i18n="rewrite.importLibrary">从曲库选歌</button>
-        <button type="button" class="mini-pill" id="rw-clear-btn" data-i18n="rewrite.clear">清空</button>
+      <div class="rw-subbar" id="rw-subbar" hidden>
         <div class="rw-ref-chip" id="rw-ref-chip" hidden>
           <span id="rw-ref-title"></span>
           <span class="muted" id="rw-ref-meta"></span>
           <button type="button" class="chip-x" id="rw-ref-unlink" title="解除关联">&times;</button>
         </div>
+        <div class="rw-sections" id="rw-sections"></div>
       </div>
 
       <div class="rw-grid">
         <div class="rw-col">
           <div class="rw-col-head">
-            <span data-i18n="rewrite.sourceLabel">原文歌词</span>
-            <div class="rw-sections" id="rw-sections"></div>
+            <div class="rw-col-title">
+              <span data-i18n="rewrite.sourceLabel">原文歌词</span>
+              <span class="rw-col-stat muted" id="rw-source-stat"></span>
+            </div>
+            <div class="rw-source-tools">
+              <button type="button" class="mini-pill" id="rw-import-editor" data-i18n="rewrite.importEditor">从编辑区导入</button>
+              <button type="button" class="mini-pill" id="rw-import-library" data-i18n="rewrite.importLibrary">从曲库选歌</button>
+              <button type="button" class="mini-pill" id="rw-clear-btn" data-i18n="rewrite.clear">清空</button>
+            </div>
           </div>
           <textarea id="rw-source" class="rw-textarea" placeholder="粘贴原文歌词，或点击上方导入..." data-i18n-placeholder="rewrite.sourcePlaceholder"></textarea>
         </div>
         <div class="rw-col">
           <div class="rw-col-head">
-            <span data-i18n="rewrite.resultLabel">新词预览</span>
+            <div class="rw-col-title">
+              <span data-i18n="rewrite.resultLabel">新词预览</span>
+              <span class="rw-col-stat muted" id="rw-result-stat"></span>
+              <span class="rw-align-badge" id="rw-align-badge" hidden></span>
+            </div>
             <div class="rw-result-tools">
+              <button type="button" class="mini-pill" id="rw-use-result-btn" hidden data-i18n="rewrite.useAsSource">← 设为原文</button>
               <button type="button" class="mini-pill" id="rw-undo-btn" hidden data-i18n="rewrite.undo">撤回</button>
               <span class="rw-status muted" id="rw-status"></span>
             </div>
@@ -1035,6 +1050,10 @@
             </div>
           </div>
           <div class="rw-notes muted" id="rw-notes" hidden></div>
+          <div class="rw-caption-box" id="rw-caption-box" hidden>
+            <label class="rw-check"><input type="checkbox" id="rw-apply-caption" checked><span data-i18n="rewrite.applyCaption">同步更新风格描述</span></label>
+            <span class="rw-caption-preview muted" id="rw-caption-preview"></span>
+          </div>
         </div>
       </div>
 
@@ -1066,7 +1085,7 @@
         </div>
         <div class="rw-foot-right">
           <button type="button" class="mini-pill" id="rw-copy-btn" data-i18n="rewrite.copy">复制新词</button>
-          <button type="button" class="mini-pill" id="rw-apply-btn" data-i18n="rewrite.apply">回填到创作区</button>
+          <button type="button" class="mini-pill rw-apply-btn" id="rw-apply-btn" data-i18n="rewrite.apply">回填到创作区</button>
           <button type="button" class="mini-pill rw-cover-btn" id="rw-cover-btn" data-i18n="rewrite.toCover">带去翻唱</button>
         </div>
       </div>

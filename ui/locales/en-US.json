@@ -868,6 +868,15 @@
   "rewrite.apply": "Apply to Editor",
   "rewrite.toCover": "Use for Cover",
   "rewrite.allSections": "Whole Song",
+  "rewrite.budgetTip": "Style caption + lyrics character budget (max 4096)",
+  "rewrite.modelTip": "Click to configure or switch LLM model",
+  "rewrite.useAsSource": "← Use as Original",
+  "rewrite.stat": "{lines}L · {chars}ch",
+  "rewrite.applyCaption": "Update style caption",
+  "rewrite.translateNeedLang": "Select a target language for translation",
+  "rewrite.alignExact": "Aligned",
+  "rewrite.alignDelta": "Max Δ{max}",
+  "rewrite.alignLineDiff": "Lines {src}→{res}",
   "boot.loading": "Loading inference model...",
   "boot.failed": "Failed to load inference engine",
   "boot.back": "Launcher ↗",
@@ -959,7 +968,7 @@
   "comp.presetLowVram": "Low VRAM",
   "comp.presetHighQuality": "High Quality",
   "comp.presetLowVramTitle": "16 steps · 16-frame redo · CFG 1.0 · Hissyfilter off (lower VRAM, faster)",
-  "comp.presetHighQualityTitle": "28 steps · 32-frame redo · CFG 1.8 · Hissyfilter 0.30 (cleaner detail, less hiss)",
+  "comp.presetHighQualityTitle": "28 steps · 32-frame redo · CFG 1.0 · Hissyfilter 0.30 (cleaner detail, less hiss)",
   "comp.presetDecoderHalfHint": "Half-precision decoder is enabled and may soften highs and vocals",
   "comp.presetDisableDecoderHalf": "Disable & Restart",
   "comp.presetDisableDecoderHalfTitle": "Disable Decoder Half",
@@ -984,5 +993,7 @@
   "score.meterWarn": "Detected {count} mid-song meter change(s) ({meters}). SheetSage2 transcription glitches here can cause unsteady rhythm or thin vocals",
   "score.meterNormalizeBtn": "Unify to M:{main}",
   "score.meterNormalized": "Unified to M:{main} (removed {count} mid-song meter changes)",
-  "comp.refMeterWarn": "Score has {count} mid-song meter change(s) ({meters}), which may affect cover timing/vocals"
+  "comp.refMeterWarn": "Score has {count} mid-song meter change(s) ({meters}), which may affect cover timing/vocals",
+  "hub.nav": "Model Hub",
+  "hub.title": "Model Hub"
 }

@@ -439,7 +439,7 @@ export function buildInspireContext() {
   };
 }
 
-export function applyLlmExpansion(res, { overwriteCaption = false, fallbackCaption = "" } = {}) {
+export function applyLlmExpansion(res, { overwriteCaption = false, overwriteLanguage = false, fallbackCaption = "" } = {}) {
   const prevLyrics = $("lyrics")?.value ?? "";
   if ($("lyrics") && res.lyrics) {
     if (prevLyrics !== res.lyrics) {
@@ -457,7 +457,10 @@ export function applyLlmExpansion(res, { overwriteCaption = false, fallbackCapti
   }
   if ($("bpm") && !$("bpm").value && res.bpm) $("bpm").value = String(res.bpm);
   if ($("keyscale") && !$("keyscale").value && res.keyscale) $("keyscale").value = res.keyscale;
-  // Keep #language on auto ("") unless the user explicitly selected one; res.language is passed per-run via override.
+  if (overwriteLanguage && res.language && $("language")) {
+    const hasOpt = Array.from($("language").options || []).some((opt) => opt.value === res.language);
+    if (hasOpt) $("language").value = res.language;
+  }
 }
 
 export async function runInspireLlmWrite() {

@@ -10,6 +10,10 @@ import "/audio-tools.js";
 import "/retake-studio.js";
 import "/rewrite.js";
 import { initImmersivePlayer } from "/immersive-player.js";
+import { openModelHub, closeModelHub } from "/model-hub.js";
+
+$("nav-models")?.addEventListener("click", () => openModelHub("generation"));
+$("nav-create")?.addEventListener("click", () => closeModelHub());
 
 
 // --- Left Rail Collapse Toggle (like acemusic.ai/create/) ---
@@ -46,11 +50,13 @@ document.querySelectorAll(".box-resize-handle").forEach((handle) => {
       const nextH = Math.max(64, Math.min(560, startH + (ev.clientY - startY)));
       target.style.height = `${Math.round(nextH)}px`;
       target.style.flex = "none";
-      const inspireBox = target.closest(".inspire-box");
-      if (inspireBox) {
-        inspireBox.style.flex = "none";
+      const box = target.closest(".inspire-box, .composer-section");
+      if (box) {
+        box.style.flex = "none";
         target.parentElement.style.flex = "none";
       }
+      const fold = target.closest(".create-fold");
+      if (fold) fold.style.minHeight = "0";
     };
     const onUp = () => {
       handle.classList.remove("dragging");

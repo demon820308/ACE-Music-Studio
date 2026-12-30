@@ -58,8 +58,11 @@ function syncModelFormUI(info) {
   const coverTab = document.querySelector('.seg-tab[data-mode="cover"]');
   if (coverTab) coverTab.hidden = !canRef;
   if ($("quick-cover")) $("quick-cover").hidden = !canRef;
-  if (!canRef && state.mode === "cover") {
+  if (!canRef && state.reference) {
     clearReference();
+    if (state.mode === "cover") setMode("create");
+  }
+  if (whole && state.mode === "retake") {
     setMode("create");
   }
 
@@ -74,9 +77,18 @@ function syncModelFormUI(info) {
 
   for (const input of [$("duration"), $("max_duration")]) {
     if (!input) continue;
-    input.min = isYue2 ? "1" : (whole ? "10" : "0.08");
-    input.max = isStep10 ? "240" : (isYue2 ? "360" : "600");
+    const minV = isYue2 ? 1 : (whole ? 10 : 0.08);
+    const maxV = isStep10 ? 240 : (isYue2 ? 360 : 600);
+    input.min = String(minV);
+    input.max = String(maxV);
     input.step = whole ? "1" : "0.01";
+    const curVal = Number(input.value);
+    if (input.value !== "" && Number.isFinite(curVal)) {
+      if (!(input.id === "duration" && whole && curVal === -1)) {
+        const clamped = Math.min(maxV, Math.max(minV, whole ? Math.round(curVal) : curVal));
+        if (clamped !== curVal) input.value = String(clamped);
+      }
+    }
   }
   if ($("duration")) {
     if (whole) $("duration").min = "-1";
@@ -92,7 +104,13 @@ function syncModelFormUI(info) {
     const canHissy = isFlash && hissyReady;
     const addonUnknownCold = info?.readiness === "cold" && state.audioEncoderInstalled === undefined;
     hissyRow.hidden = !isFlash;
-    if ($("hissyfilter")) $("hissyfilter").disabled = !canHissy;
+    if ($("hissyfilter")) {
+      $("hissyfilter").disabled = !canHissy;
+      if (!canHissy && $("hissyfilter").value !== "0") {
+        $("hissyfilter").value = "0";
+        $("hissyfilter").dispatchEvent(new Event("input"));
+      }
+    }
     if ($("hissyfilter-hint")) $("hissyfilter-hint").hidden = canHissy || state.audioEncoderInstalled === true || addonUnknownCold;
   }
   if ($("sampling-table")) $("sampling-table").hidden = whole;
@@ -148,10 +166,12 @@ async function syncLoadingBootBar(isLoading, readiness, info = null) {
 
 // --- Service & Cover Health ---
 export async function refreshStatus() {
+  const epoch = state.modelEpoch || 0;
   let serviceState = "err";
   let serviceLabel = "服务未连接";
   try {
     const info = await api("/api/info");
+    if ((state.modelEpoch || 0) !== epoch) return;
     state.modelInfo = info;
     const modelName = MODEL_LABELS[info.model || "flash"] || info.model || "ACE Music V1 Flash";
     const prec = (!info.model || info.model === "flash") && info.flash_precision ? ` (${info.flash_precision})` : "";
@@ -377,31 +397,62 @@ function renderModelPopover(installed) {
   }
 }
 
+function resetWorkspaceForModel(targetModel) {
+  state.modelEpoch = (state.modelEpoch || 0) + 1;
+  state.pollToken = (state.pollToken || 0) + 1;
+  state.pendingGenToken = (state.pendingGenToken || 0) + 1;
+  state.inspireExpanded = null;
+  state.launchDecoderHalf = undefined;
+
+  if (state.reference) {
+    if (!supportsReference(targetModel)) {
+      clearReference();
+    } else if (targetModel === "ace-step-1.5") {
+      state.reference.direct = true;
+      state.reference.styleSource = "direct";
+      if ($("ref-shift-row")) $("ref-shift-row").hidden = true;
+    } else if (state.reference.direct) {
+      state.reference.direct = false;
+      state.reference.styleSource = "external";
+      if (!state.reference.abc) state.reference.status = "idle";
+      if ($("ref-shift-row")) $("ref-shift-row").hidden = false;
+    }
+  }
+  const nextInfo = { model: targetModel, readiness: "cold", lora: null, flash_precision: null, hissyfilter: false };
+  state.modelInfo = nextInfo;
+  syncLoraBadge(null);
+  syncModelFormUI(nextInfo);
+}
+
 export async function switchModelTo(modelId, installed = null) {
   if (modelId === activeModel()) return false;
   const item = MODEL_CATALOG.find((m) => m.id === modelId) || { id: modelId, label: MODEL_LABELS[modelId] || modelId };
+  if (installed === false) {
+    toast(`${item.label} 尚未安装，已打开模型中心`, "err");
+    window.dispatchEvent(new CustomEvent("studio-open-model-hub", { detail: { tab: "generation" } }));
+    return false;
+  }
   try {
     const launch = launchPlanCache || await api("/api/launch").catch(() => null);
     if (launch?.model_source === "cli") {
       showError("当前以命令行参数固定了模型，需修改启动参数后切换。");
       return false;
     }
-    const warn = installed === false ? t("settings.modelNotInstalledWarn", { label: item.label }) : "";
     const ok = await showDialog({
       title: t("settings.switchModelTitle", { label: item.label }),
-      message: t("settings.switchModelMsg", { warn }),
+      message: t("settings.switchModelMsg", { warn: "" }),
     });
     if (!ok) return false;
-    const settings = await api("/api/settings");
-    const nextLaunch = { mode: "auto", ...(launch?.saved || {}), model: item.id };
-    if (item.id === "ace-step-1.5") {
-      nextLaunch.step_lm = nextLaunch.step_lm || "4B";
-      nextLaunch.step_vae = nextLaunch.step_vae || "official";
-      nextLaunch.step_dit = nextLaunch.step_dit || "xl-sft";
-    }
-    await api("/api/settings", { models: settings.models, audio: settings.audio, launch: nextLaunch });
+    const payload = { model: item.id };
     toast(t("settings.switchingModel", { label: item.label }));
-    waitForServiceRestart();
+    await api("/api/studio/models/hub/switch", payload);
+    resetWorkspaceForModel(item.id);
+    launchPlanCache = null;
+    await refreshStatus();
+    if (item.id === "yue2" && sessionStorage.getItem("yue2_handoff")) {
+      window.dispatchEvent(new CustomEvent("studio-yue2-handoff"));
+    }
+    toast(`已切换至 ${item.label}`);
     return true;
   } catch (err) {
     showError(err.message);
@@ -1135,13 +1186,9 @@ for (const radio of document.querySelectorAll('input[name="cfg-launch-mode"]')) 
 }
 $("cfg-precision").onchange = syncCfgPrecisionHint;
 if ($("btn-cfg-precision-download")) {
-  $("btn-cfg-precision-download").onclick = async () => {
-    try {
-      await api("/api/studio/navigate/launcher", { method: "POST" });
-    } catch (err) {
-      $("settings-status").textContent = err.message;
-      $("settings-status").classList.add("is-error");
-    }
+  $("btn-cfg-precision-download").onclick = () => {
+    document.querySelectorAll(".modal-backdrop.open").forEach((m) => m.classList.remove("open"));
+    window.dispatchEvent(new CustomEvent("studio-open-model-hub", { detail: { tab: "generation" } }));
   };
 }
 $("cfg-low-vram").onchange = () => {

@@ -654,6 +654,18 @@ fn read_progress_lines<R: Read>(stream: R, mut on_line: impl FnMut(&str)) {
     }
 }
 
+#[derive(Debug, Clone, Default)]
+pub struct SetupOptions {
+    pub model: Option<String>,
+    pub precision: Option<String>,
+    pub step_lm: Option<String>,
+    pub step_vae: Option<String>,
+    pub step_dit: Vec<String>,
+    pub with_drafter: bool,
+    pub sheetsage2: bool,
+    pub audio_encoder: bool,
+}
+
 /// Runs `acemusic setup` (and `download` for flash), streaming progress lines to the desktop UI.
 pub fn setup_runtime_and_models(
     app: &AppHandle,
@@ -661,7 +673,31 @@ pub fn setup_runtime_and_models(
     precision: Option<&str>,
     model: Option<&str>,
 ) -> Result<(), String> {
-    let target_model = match model.map(str::trim).filter(|s| !s.is_empty()) {
+    setup_with_options(
+        app,
+        cfg,
+        &SetupOptions {
+            model: model.map(String::from),
+            precision: precision.map(String::from),
+            ..Default::default()
+        },
+        None,
+        |_, _| {},
+    )
+}
+
+pub fn setup_with_options<F>(
+    app: &AppHandle,
+    cfg: &StudioConfig,
+    opts: &SetupOptions,
+    cancel: Option<&std::sync::atomic::AtomicBool>,
+    on_line_cb: F,
+) -> Result<(), String>
+where
+    F: Fn(Option<f64>, &str) + Send + Sync + 'static,
+{
+    let on_line_cb = std::sync::Arc::new(on_line_cb);
+    let target_model = match opts.model.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
         None | Some("flash") => "flash",
         Some("yue2") => "yue2",
         Some("ace-step-1.5") => "ace-step-1.5",
@@ -695,7 +731,8 @@ pub fn setup_runtime_and_models(
     };
 
     let explicit_precision = if target_model == "flash" {
-        precision
+        opts.precision
+            .as_deref()
             .map(str::trim)
             .filter(|s| !s.is_empty() && *s != "auto")
     } else {
@@ -704,8 +741,15 @@ pub fn setup_runtime_and_models(
     let python_ready =
         platform::paths::find_studio_python(&data_dir, platform::current_os()).is_some();
 
+    let is_addon_only = opts.sheetsage2 || opts.audio_encoder || opts.with_drafter;
     let mut stages: Vec<(String, &'static str, String)> = Vec::new();
-    if target_model != "flash" {
+    if opts.sheetsage2 {
+        stages.push(("sheetsage2_setup".to_string(), "setup", "安装 SheetSage2 扒谱扩展".to_string()));
+    } else if opts.audio_encoder {
+        stages.push(("audio_encoder_setup".to_string(), "setup", "安装 Flash 音频编码器与 Hissyfilter".to_string()));
+    } else if opts.with_drafter {
+        stages.push(("drafter_setup".to_string(), "setup", "安装 DSpark Drafter 加速模型".to_string()));
+    } else if target_model != "flash" {
         stages.push((
             format!("{target_model}_setup"),
             "setup",
@@ -719,6 +763,10 @@ pub fn setup_runtime_and_models(
     }
 
     for (stage, subcmd, label) in stages {
+        if cancel.is_some_and(|c| c.load(std::sync::atomic::Ordering::Relaxed)) {
+            return Err("下载已取消".to_string());
+        }
+        on_line_cb(None, &format!("开始{label}（源：{effective_source}）..."));
         emit_progress(
             app,
             InstallerProgress {
@@ -741,11 +789,37 @@ pub fn setup_runtime_and_models(
             .arg("--source")
             .arg(&effective_source);
 
-        if target_model != "flash" {
-            cmd.arg("--model").arg(target_model);
-        }
-        if let Some(prec) = explicit_precision {
-            cmd.arg("--precision").arg(prec);
+        if opts.sheetsage2 {
+            cmd.arg("--sheetsage2");
+        } else if opts.audio_encoder {
+            cmd.arg("--audio-encoder");
+        } else if opts.with_drafter {
+            cmd.arg("--with-drafter");
+            if let Some(prec) = explicit_precision {
+                cmd.arg("--precision").arg(prec);
+            }
+        } else {
+            if target_model != "flash" {
+                cmd.arg("--model").arg(target_model);
+            }
+            if target_model == "ace-step-1.5" {
+                if let Some(lm) = opts.step_lm.as_deref().filter(|s| !s.is_empty()) {
+                    cmd.arg("--step-lm").arg(lm);
+                }
+                if let Some(vae) = opts.step_vae.as_deref().filter(|s| !s.is_empty()) {
+                    cmd.arg("--step-vae").arg(vae);
+                }
+                for dit in &opts.step_dit {
+                    if !dit.is_empty() {
+                        cmd.arg("--step-dit").arg(dit);
+                    }
+                }
+            }
+            if !is_addon_only {
+                if let Some(prec) = explicit_precision {
+                    cmd.arg("--precision").arg(prec);
+                }
+            }
         }
 
         cmd.env("ACEMUSIC_RUNTIME_DIR", data_dir.join("runtime"))
@@ -788,18 +862,21 @@ pub fn setup_runtime_and_models(
             .map_err(|e| format!("执行 acemusic {subcmd} 失败：{e}"))?;
 
         let stderr = child.stderr.take();
-        let app_clone = app.clone();
-        let stage_str = stage.to_string();
+        let stdout = child.stdout.take();
+        let app_err = app.clone();
+        let stage_err = stage.to_string();
+        let cb_err = on_line_cb.clone();
         let stderr_thread = std::thread::spawn(move || {
             let mut last_line = String::new();
             if let Some(err_stream) = stderr {
                 read_progress_lines(err_stream, |trimmed| {
                     last_line = trimmed.to_string();
                     let (percent, speed_mb_s, eta_sec) = parse_progress_line(trimmed);
+                    cb_err(percent, trimmed);
                     emit_progress(
-                        &app_clone,
+                        &app_err,
                         InstallerProgress {
-                            stage: stage_str.clone(),
+                            stage: stage_err.clone(),
                             percent,
                             downloaded_bytes: 0,
                             total_bytes: None,
@@ -815,30 +892,56 @@ pub fn setup_runtime_and_models(
             last_line
         });
 
-        if let Some(out_stream) = child.stdout.take() {
-            read_progress_lines(out_stream, |trimmed| {
-                let (percent, speed_mb_s, eta_sec) = parse_progress_line(trimmed);
-                emit_progress(
-                    app,
-                    InstallerProgress {
-                        stage: stage.to_string(),
-                        percent,
-                        downloaded_bytes: 0,
-                        total_bytes: None,
-                        speed_mb_s,
-                        eta_sec,
-                        message: trimmed.to_string(),
-                        done: false,
-                        error: None,
-                    },
-                );
-            });
-        }
+        let app_out = app.clone();
+        let stage_out = stage.to_string();
+        let cb_out = on_line_cb.clone();
+        let stdout_thread = std::thread::spawn(move || {
+            if let Some(out_stream) = stdout {
+                read_progress_lines(out_stream, |trimmed| {
+                    let (percent, speed_mb_s, eta_sec) = parse_progress_line(trimmed);
+                    cb_out(percent, trimmed);
+                    emit_progress(
+                        &app_out,
+                        InstallerProgress {
+                            stage: stage_out.clone(),
+                            percent,
+                            downloaded_bytes: 0,
+                            total_bytes: None,
+                            speed_mb_s,
+                            eta_sec,
+                            message: trimmed.to_string(),
+                            done: false,
+                            error: None,
+                        },
+                    );
+                });
+            }
+        });
 
+        let status = loop {
+            if cancel.is_some_and(|c| c.load(std::sync::atomic::Ordering::Relaxed)) {
+                let _ = child.kill();
+                let _ = child.wait();
+                let _ = stdout_thread.join();
+                let _ = stderr_thread.join();
+                return Err("下载已取消".to_string());
+            }
+            match child.try_wait() {
+                Ok(Some(st)) => break st,
+                Ok(None) => std::thread::sleep(std::time::Duration::from_millis(200)),
+                Err(e) => {
+                    let _ = stdout_thread.join();
+                    let _ = stderr_thread.join();
+                    return Err(format!("等待 acemusic {subcmd} 退出失败：{e}"));
+                }
+            }
+        };
+
+        let _ = stdout_thread.join();
         let last_err_line = stderr_thread.join().unwrap_or_default();
-        let status = child
-            .wait()
-            .map_err(|e| format!("等待 acemusic {subcmd} 退出失败：{e}"))?;
+        if cancel.is_some_and(|c| c.load(std::sync::atomic::Ordering::Relaxed)) {
+            return Err("下载已取消".to_string());
+        }
         if !status.success() {
             let msg = if last_err_line.is_empty() {
                 format!("{label}失败（退出码 {status}）")

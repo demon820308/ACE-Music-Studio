@@ -33,6 +33,7 @@ export const state = {
   promptExamples: [],
   promptMine: [],
   modelInfo: null,
+  modelEpoch: 0,
   updateBridge: false,
   immersiveOpen: false,
 };
@@ -163,25 +164,57 @@ document.addEventListener("keydown", (e) => {
   closeAllModals();
 });
 
-export function showDialog({ title = t("core.dlg.confirm"), message = "", inputDefault = null }) {
+export function showDialog({
+  title = t("core.dlg.confirm"),
+  message = "",
+  inputDefault = null,
+  confirmText = null,
+  confirmPlaceholder = "",
+  okLabel = null,
+  danger = false,
+}) {
   return new Promise((resolve) => {
     $("dlg-title").textContent = tr(title);
     $("dlg-msg").textContent = tr(message);
     const inp = $("dlg-input");
-    const hasInput = inputDefault !== null;
+    const okBtn = $("dlg-ok");
+    const prevOkText = okBtn.textContent;
+    const isConfirmGate = confirmText !== null;
+    const hasInput = inputDefault !== null || isConfirmGate;
     inp.hidden = !hasInput;
-    inp.value = hasInput ? String(inputDefault) : "";
+    inp.value = inputDefault !== null ? String(inputDefault) : "";
+    inp.placeholder = isConfirmGate ? tr(confirmPlaceholder || `输入 ${confirmText} 确认`) : "";
+    if (okLabel) okBtn.textContent = tr(okLabel);
+    okBtn.classList.toggle("danger", Boolean(danger));
+
+    const updateGate = () => {
+      if (!isConfirmGate) {
+        okBtn.disabled = false;
+        return;
+      }
+      okBtn.disabled = inp.value.trim().toLowerCase() !== String(confirmText).trim().toLowerCase();
+    };
+    updateGate();
+    inp.oninput = isConfirmGate ? updateGate : null;
+
     openModal("modal-dialog");
-    if (hasInput) setTimeout(() => { inp.focus(); inp.select(); }, 30);
+    if (hasInput) setTimeout(() => { inp.focus(); if (inputDefault !== null) inp.select(); }, 30);
 
     const finish = (val) => {
       $("modal-dialog").classList.remove("open");
-      $("dlg-ok").onclick = $("dlg-cancel").onclick = $("dlg-x").onclick = inp.onkeydown = null;
+      okBtn.onclick = $("dlg-cancel").onclick = $("dlg-x").onclick = inp.onkeydown = inp.oninput = null;
+      okBtn.disabled = false;
+      okBtn.classList.remove("danger");
+      okBtn.textContent = prevOkText;
+      inp.placeholder = "";
       resolve(val);
     };
-    $("dlg-ok").onclick = () => finish(hasInput ? inp.value.trim() : true);
-    $("dlg-cancel").onclick = $("dlg-x").onclick = () => finish(hasInput ? null : false);
-    inp.onkeydown = (e) => { if (e.key === "Enter") $("dlg-ok").click(); };
+    okBtn.onclick = () => {
+      if (okBtn.disabled) return;
+      finish(isConfirmGate ? true : (inputDefault !== null ? inp.value.trim() : true));
+    };
+    $("dlg-cancel").onclick = $("dlg-x").onclick = () => finish(inputDefault !== null && !isConfirmGate ? null : false);
+    inp.onkeydown = (e) => { if (e.key === "Enter" && !okBtn.disabled) okBtn.click(); };
   });
 }
 

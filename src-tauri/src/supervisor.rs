@@ -95,10 +95,11 @@ pub fn inspect_installed_models(
             && is_non_empty_file(&models_dir.join("yue2").join("config.json"))
             && has_profile_ready(data_dir, "yue2"),
     );
-    for id in ["ace-step-1.5", "ace-step-1.0"] {
+    for (id, dir_name) in [("ace-step-1.5", "step15"), ("ace-step-1.0", "step10")] {
+        let dir = models_dir.join(dir_name);
         map.insert(
             id.to_string(),
-            models_dir.join(id).is_dir() && has_profile_ready(data_dir, id),
+            dir.is_dir() && has_profile_ready(data_dir, id),
         );
     }
     map
@@ -512,6 +513,89 @@ impl ServiceSupervisor {
             proc.detach();
         }
         self.running_ui_url = None;
+    }
+
+    pub fn stop_backend_only(&mut self, cfg: &StudioConfig, timeout: Duration) -> bool {
+        self.stop_cold_engine_only();
+        self.engine_sleeping = false;
+        if let Some(data_dir) = &cfg.data_dir {
+            let engine_path = platform::paths::engine_path_in(data_dir, platform::current_os());
+            if engine_path.is_file() {
+                let mut cmd = Command::new(engine_path);
+                cmd.arg("service").arg("stop");
+                cmd.env("ACEMUSIC_HOST", cfg.backend_url());
+                #[cfg(windows)]
+                {
+                    use std::os::windows::process::CommandExt;
+                    cmd.creation_flags(0x0800_0000);
+                }
+                let _ = cmd.status();
+            }
+        }
+        let start = Instant::now();
+        while tcp_port_open(cfg.backend_port) && start.elapsed() < timeout {
+            std::thread::sleep(Duration::from_millis(150));
+        }
+        !tcp_port_open(cfg.backend_port)
+    }
+
+    /// Starts only the zero-VRAM cold engine shell for the currently active model (leaving UI alive).
+    pub fn start_cold_engine_only(&mut self, cfg: &StudioConfig, active_model: &str) -> Result<u64, String> {
+        let data_dir = cfg.data_dir.as_ref().ok_or_else(|| "尚未配置数据目录".to_string())?;
+        let engine_path = platform::paths::engine_path_in(data_dir, platform::current_os());
+        if !engine_path.is_file() {
+            return Err("推理引擎可执行文件缺失".to_string());
+        }
+        let models_dir = cfg.resolved_models_dir().unwrap_or_else(|| data_dir.join("models"));
+        let out_dir = cfg.resolved_out_dir().unwrap_or_else(|| data_dir.join("output"));
+        let logs_dir = out_dir.join("logs");
+        let _ = fs::create_dir_all(&logs_dir);
+        let engine_log_path = logs_dir.join("desktop-engine.log");
+        let log_offset = fs::metadata(&engine_log_path).map(|m| m.len()).unwrap_or(0);
+
+        let mut cold_cmd = Command::new(&engine_path);
+        cold_cmd
+            .arg("serve")
+            .arg("--port")
+            .arg(cfg.backend_port.to_string())
+            .arg("--models")
+            .arg(&models_dir)
+            .arg("--out")
+            .arg(&out_dir)
+            .env("ACEMUSIC_DEFER_MODELS", "1");
+        apply_engine_launch_options(&mut cold_cmd, cfg, active_model);
+        apply_portable_env(&mut cold_cmd, data_dir, &out_dir, cfg);
+        attach_log(&mut cold_cmd, &engine_log_path);
+        let managed = ManagedProcess::spawn(cold_cmd)?;
+        self.cold_engine_process = Some(managed);
+        let start = Instant::now();
+        let timeout = Duration::from_secs(12);
+        loop {
+            if tcp_port_open(cfg.backend_port) {
+                self.engine_sleeping = true;
+                return Ok(log_offset);
+            }
+            let exited = self
+                .cold_engine_process
+                .as_mut()
+                .map(|p| !p.is_running())
+                .unwrap_or(true);
+            if exited {
+                self.stop_cold_engine_only();
+                return Err(match last_log_error(&engine_log_path, log_offset) {
+                    Some(detail) => format!("推理引擎冷启动提前退出：{detail}"),
+                    None => "推理引擎冷启动提前退出".to_string(),
+                });
+            }
+            if start.elapsed() >= timeout {
+                self.stop_cold_engine_only();
+                return Err(match last_log_error(&engine_log_path, log_offset) {
+                    Some(detail) => format!("推理引擎冷启动在端口 {} 超时：{detail}", cfg.backend_port),
+                    None => format!("推理引擎冷启动在端口 {} 超时", cfg.backend_port),
+                });
+            }
+            std::thread::sleep(Duration::from_millis(150));
+        }
     }
 
     pub fn stop_all(&mut self, cfg: &StudioConfig) {
@@ -965,16 +1049,19 @@ fn apply_engine_launch_options(cmd: &mut Command, cfg: &StudioConfig, active_mod
     }
 }
 
-fn apply_portable_env(cmd: &mut Command, data_dir: &Path, out_dir: &Path, cfg: &StudioConfig) {
+pub(crate) fn apply_portable_env(cmd: &mut Command, data_dir: &Path, out_dir: &Path, cfg: &StudioConfig) {
+    let models_dir = cfg.resolved_models_dir().unwrap_or_else(|| data_dir.join("models"));
     cmd.env("ACEMUSIC_APP_VERSION", env!("CARGO_PKG_VERSION"))
         .env("ACEMUSIC_BACKEND_PORT", cfg.backend_port.to_string())
         .env("ACEMUSIC_BACKEND_URL", cfg.backend_url())
         .env("ACEMUSIC_UI_HOST", "127.0.0.1")
         .env("ACEMUSIC_UI_PORT", cfg.ui_port.to_string())
+        .env("ACEMUSIC_MODELS_DIR", &models_dir)
         .env("ACEMUSIC_OUT_DIR", out_dir)
         .env("ACEMUSIC_RUNTIME_DIR", data_dir.join("runtime"))
         .env("UV_CACHE_DIR", data_dir.join("uv-cache"))
         .env("HF_HOME", out_dir.join(".hf-cache"))
+        .env("TORCH_HOME", models_dir.join("torch-cache"))
         .env("PYTORCH_CUDA_ALLOC_CONF", "expandable_segments:True");
 
     if let Some(proxy) = &cfg.http_proxy {
