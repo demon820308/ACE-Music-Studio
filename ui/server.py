@@ -8,6 +8,7 @@ import io
 import json
 import logging
 from logging.handlers import RotatingFileHandler
+import math
 import mimetypes
 import os
 from pathlib import Path
@@ -46,6 +47,7 @@ _LAST_META_KEYS = ("model", "flash_precision", "audio_device", "loop_depth", "lo
 _STUDIO_TASKS: dict[str, dict] = {}
 _STUDIO_TASKS_LOCK = threading.Lock()
 _STUDIO_TASK_RE = re.compile(r"^/api/studio/tasks/([a-f0-9]{8,32})$")
+_STUDIO_TASK_CANCEL_RE = re.compile(r"^/api/studio/tasks/([a-f0-9]{8,32})/cancel$")
 
 _ENG_TIME_RE = re.compile(r"^(\d{2}):(\d{2}):(\d{2})(?:\.(\d+))?\s*\|")
 _ENG_LOADING_RE = re.compile(r"Loading\s+(.+?)\s+\[([^\]]+)\]\s+—\s+(.+)$")
@@ -405,14 +407,29 @@ def _prune_studio_tasks_locked(now: float) -> None:
         _STUDIO_TASKS.pop(tid, None)
 
 
-def _start_studio_task(kind: str, sid: str, initial_label: str, worker_fn) -> dict:
+def _public_task_snapshot(task: dict) -> dict:
+    return {k: v for k, v in task.items() if k != "cancel_event"}
+
+
+def _cancel_studio_task(tid: str) -> bool:
+    with _STUDIO_TASKS_LOCK:
+        task = _STUDIO_TASKS.get(tid)
+        if not task:
+            return False
+        ev = task.get("cancel_event")
+        if ev is not None:
+            ev.set()
+        return True
+
+
+def _start_studio_task(kind: str, sid: str, initial_label: str, worker_fn, cancel_event: threading.Event | None = None) -> dict:
     """Start or reuse an in-flight background studio task and return its initial snapshot."""
     now = time.time()
     with _STUDIO_TASKS_LOCK:
         _prune_studio_tasks_locked(now)
         for task in _STUDIO_TASKS.values():
             if task["kind"] == kind and task["sid"] == sid and task["status"] == "running":
-                return dict(task)
+                return _public_task_snapshot(task)
         tid = uuid.uuid4().hex[:16]
         task = {
             "task_id": tid,
@@ -427,9 +444,10 @@ def _start_studio_task(kind: str, sid: str, initial_label: str, worker_fn) -> di
             "updated_at": now,
             "result": None,
             "error": None,
+            "cancel_event": cancel_event,
         }
         _STUDIO_TASKS[tid] = task
-        snap = dict(task)
+        snap = _public_task_snapshot(task)
 
     def _on_progress(stage: str, label: str, current=None, total=None):
         with _STUDIO_TASKS_LOCK:
@@ -466,7 +484,218 @@ def _start_studio_task(kind: str, sid: str, initial_label: str, worker_fn) -> di
 def _get_studio_task(tid: str) -> dict | None:
     with _STUDIO_TASKS_LOCK:
         task = _STUDIO_TASKS.get(tid)
-        return dict(task) if task else None
+        return _public_task_snapshot(task) if task else None
+
+
+def _switch_backend_model(
+    target_model: str,
+    settings: dict,
+    base_launch: dict,
+    on_progress,
+    cancel_event: threading.Event | None,
+    stage: str,
+    label: str,
+    timeout_sec: float = 300.0,
+) -> None:
+    next_launch = {"mode": "auto", **base_launch, "model": target_model}
+    payload = json.dumps(
+        {
+            "models": settings.get("models"),
+            "audio": settings.get("audio"),
+            "launch": next_launch,
+        }
+    ).encode("utf-8")
+    try:
+        _no_proxy_json(f"{BACKEND_URL}/api/settings", method="POST", data=payload, timeout=15.0)
+    except Exception:
+        # Engine may drop the connection immediately while restarting into the target model.
+        pass
+
+    started = time.time()
+    time.sleep(1.5)
+    while time.time() - started <= timeout_sec:
+        if cancel_event is not None and cancel_event.is_set():
+            raise RuntimeError("任务已取消")
+        elapsed = int(time.time() - started)
+        on_progress(stage, f"{label} ({elapsed}s)...", None, None)
+        try:
+            info = _no_proxy_json(f"{BACKEND_URL}/api/info", timeout=3.0)
+        except Exception:
+            time.sleep(1.5)
+            continue
+        if isinstance(info, dict):
+            readiness = info.get("readiness")
+            cur_model = info.get("model")
+            if readiness == "failed":
+                raise RuntimeError(f"切换到 {target_model} 失败，请检查模型配置")
+            if readiness == "cold":
+                try:
+                    launch = _no_proxy_json(f"{BACKEND_URL}/api/launch", timeout=2.0)
+                except Exception:
+                    launch = None
+                if isinstance(launch, dict) and launch.get("model") == target_model:
+                    ok, err = _ensure_engine_awake()
+                    if not ok and err:
+                        logger.warning("Engine wake during switch to %s returned: %s", target_model, err)
+                time.sleep(1.5)
+                continue
+            if cur_model == target_model and readiness == "ready":
+                return
+        time.sleep(1.5)
+    raise RuntimeError(f"切换到 {target_model} 超时（>{int(timeout_sec)}s）")
+
+
+def _run_yue2_flash_compose(body: dict, on_progress, cancel_event: threading.Event) -> dict:
+    caption = str(body.get("caption") or "").strip()
+    lyrics = str(body.get("lyrics") or "")
+    language = str(body.get("language") or "").strip()
+    duration = body.get("duration")
+    max_duration = body.get("max_duration")
+    try:
+        batch = max(1, min(8, int(body.get("batch") or 1)))
+    except Exception:
+        batch = 1
+    seed = body.get("seed")
+
+    launch = _no_proxy_json(f"{BACKEND_URL}/api/launch", timeout=5.0)
+    if isinstance(launch, dict) and launch.get("model_source") == "cli":
+        raise RuntimeError("当前以命令行参数固定了模型，无法自动切换 Flash 作曲；请改选「旋律+和弦」或去掉命令行模型参数")
+
+    try:
+        installed = _no_proxy_json(f"{BACKEND_URL}/api/models/installed", timeout=5.0)
+    except Exception:
+        installed = None
+    if isinstance(installed, dict) and installed.get("flash") is False:
+        raise RuntimeError("未安装 ACE Music V1 Flash 模型，无法使用「Flash 作曲」；请先安装 Flash 或改选「旋律+和弦」")
+
+    settings = _no_proxy_json(f"{BACKEND_URL}/api/settings", timeout=5.0)
+    orig_saved = dict((launch or {}).get("saved") or {})
+    orig_model = (launch or {}).get("model") or orig_saved.get("model") or "yue2"
+
+    switched_to_flash = False
+    flash_sid = None
+    abc = ""
+    flash_seconds = None
+
+    try:
+        if orig_model != "flash":
+            on_progress("switch_flash", "第 1/2 步：正在切换到 Flash LM...", None, None)
+            _switch_backend_model(
+                "flash",
+                settings,
+                orig_saved,
+                on_progress,
+                cancel_event,
+                "switch_flash",
+                "第 1/2 步：正在切换到 Flash LM",
+            )
+            switched_to_flash = True
+
+        flash_payload = {
+            "caption": caption,
+            "lyrics": lyrics,
+            "abc": True,
+            "music": False,
+            "batch": 1,
+        }
+        if language:
+            flash_payload["language"] = language
+        if duration:
+            flash_payload["duration"] = duration
+
+        on_progress("flash_compose", "第 1/2 步：Flash LM 正在作曲生成 ABC 乐谱...", None, None)
+        ver = _no_proxy_json(
+            f"{BACKEND_URL}/api/sessions",
+            method="POST",
+            data=json.dumps(flash_payload).encode("utf-8"),
+            timeout=30.0,
+        )
+        flash_sid = ver["id"]
+
+        cursor = 0
+        while True:
+            if cancel_event.is_set():
+                try:
+                    _no_proxy_json(f"{BACKEND_URL}/api/sessions/{flash_sid}/stop", method="POST", data=b"{}", timeout=5.0)
+                except Exception:
+                    pass
+                raise RuntimeError("已取消 Flash 作曲")
+            data = _no_proxy_json(
+                f"{BACKEND_URL}/api/sessions/{flash_sid}/events?since={cursor}&progress=1",
+                timeout=15.0,
+            )
+            for ev in (data or {}).get("events") or []:
+                seq = ev.get("seq")
+                if isinstance(seq, int):
+                    cursor = max(cursor, seq + 1)
+            prog = (data or {}).get("progress") or {}
+            on_progress(
+                "flash_compose",
+                "第 1/2 步：Flash LM 正在作曲生成 ABC 乐谱...",
+                prog.get("current"),
+                prog.get("total"),
+            )
+            status = (data or {}).get("status")
+            if status == "complete":
+                break
+            if status in ("failed", "stopped", "paused"):
+                raise RuntimeError(f"Flash LM 作曲未完成（状态：{status}）")
+            time.sleep(0.9)
+
+        score_res = _no_proxy_json(f"{BACKEND_URL}/api/sessions/{flash_sid}/score", timeout=15.0)
+        abc = str((score_res or {}).get("abc") or (score_res or {}).get("score") or "").strip()
+        if not abc or not re.search(r"^K:", abc, re.M):
+            raise RuntimeError("Flash LM 未生成有效的 ABC 乐谱（缺少 K: 调号）")
+
+        try:
+            detail = _no_proxy_json(f"{BACKEND_URL}/api/sessions/{flash_sid}", timeout=10.0)
+            flash_seconds = ((detail or {}).get("song") or {}).get("seconds")
+        except Exception:
+            flash_seconds = None
+    finally:
+        if switched_to_flash:
+            # Always restore YuE2 even after cancellation so the UI never stays stranded on Flash.
+            on_progress("switch_yue2", "第 2/2 步：正在切回 YuE2 准备渲染...", None, None)
+            _switch_backend_model(
+                "yue2",
+                settings,
+                orig_saved,
+                on_progress,
+                None,
+                "switch_yue2",
+                "第 2/2 步：正在切回 YuE2",
+            )
+
+    if cancel_event.is_set():
+        raise RuntimeError("任务已取消")
+
+    yue2_payload = {
+        "caption": caption,
+        "lyrics": lyrics,
+        "abc": True,
+        "music": True,
+        "score": abc,
+        "yue2_cot": "full",
+        "batch": batch,
+    }
+    if language:
+        yue2_payload["language"] = language
+    if seed is not None:
+        yue2_payload["seed"] = seed
+    eff_dur = duration or flash_seconds
+    if eff_dur:
+        yue2_payload["duration"] = min(360, max(1, math.ceil(float(eff_dur))))
+    if max_duration:
+        yue2_payload["max_duration"] = min(360, max(1, math.ceil(float(max_duration))))
+
+    on_progress("yue2_submit", "第 2/2 步：正在提交 YuE2 音频渲染...", None, None)
+    yue2_ver = _no_proxy_json(
+        f"{BACKEND_URL}/api/sessions",
+        method="POST",
+        data=json.dumps(yue2_payload).encode("utf-8"),
+        timeout=30.0,
+    )
+    return {"session": yue2_ver, "flash_session_id": flash_sid, "abc": abc}
 
 
 def _run_align_lyrics(vdir: Path, raw_lyrics: str | None, on_progress=None) -> str:
@@ -592,57 +821,6 @@ def _setup_logger() -> logging.Logger:
 
 
 logger = _setup_logger()
-_LOG_LINE_RE = re.compile(
-    r"^(\d{4}[-/]\d{2}[-/]\d{2}[T ]\d{2}:\d{2}:\d{2}(?:[.,]\d+)?Z?)\s*(?:\[([A-Za-z]+)\]|(ERROR|WARN|WARNING|INFO|DEBUG|CRITICAL)[:\s])?\s*(.*)$"
-)
-
-
-def _classify_log_level(tag: str | None, text: str) -> str:
-    upper = (tag or "").upper()
-    if upper in {"ERROR", "CRITICAL", "FATAL"}:
-        return "error"
-    if upper in {"WARNING", "WARN"}:
-        return "warn"
-    if upper in {"INFO", "DEBUG"}:
-        return "info"
-    head = text[:120]
-    if any(k in head for k in ("Traceback", "Exception", "ERROR", "CRITICAL", "Error:")):
-        return "error"
-    if any(k in head for k in ("WARNING", "WARN")):
-        return "warn"
-    return "info"
-
-
-def _parse_log_entries(lines: list[str]) -> list[dict[str, str]]:
-    entries: list[dict[str, str]] = []
-    for line in lines:
-        m = _LOG_LINE_RE.match(line)
-        if m:
-            ts, tag1, tag2, msg = m.groups()
-            entries.append({
-                "time": ts,
-                "level": _classify_log_level(tag1 or tag2, msg),
-                "message": msg or line,
-                "detail": "",
-            })
-            continue
-        is_cont = bool(entries) and (
-            line.startswith((" ", "\t", "Traceback", "File ", "..."))
-            or entries[-1]["level"] == "error" and ":" in line and not line[:4].isdigit()
-        )
-        if is_cont:
-            prev = entries[-1]
-            prev["detail"] = f"{prev['detail']}\n{line}" if prev["detail"] else line
-            if "Traceback" in line or "Error:" in line:
-                prev["level"] = "error"
-        elif line.strip():
-            entries.append({
-                "time": "",
-                "level": _classify_log_level(None, line),
-                "message": line,
-                "detail": "",
-            })
-    return entries
 
 AUDIO_RE = re.compile(r"/api/sessions/([A-Za-z0-9_-]{4,64})/(mp3|wav|flac|ogg|m4a|opus)")
 COVER_RE = re.compile(r"/api/sessions/([A-Za-z0-9_-]{4,64})/cover")
@@ -1366,6 +1544,72 @@ class StudioHandler(SimpleHTTPRequestHandler):
             return [{"id": k, "label": label} for k, label in STEM_ORDER]
         return []
 
+    def _resolve_acemusic_binary(self) -> Path | None:
+        exe = "acemusic.exe" if os.name == "nt" else "acemusic"
+        runtime_dir = Path(os.environ.get("ACEMUSIC_RUNTIME_DIR", str(UI_DIR.parent / "runtime")))
+        for candidate in (runtime_dir.parent / "bin" / exe, UI_DIR.parent / "bin" / exe):
+            if candidate.is_file():
+                return candidate
+        found = shutil.which("acemusic")
+        return Path(found) if found else None
+
+    def _is_audio_encoder_installed(self) -> bool:
+        models_dir = ""
+        try:
+            settings = _no_proxy_json(f"{BACKEND_URL}/api/settings", timeout=3.0)
+            if isinstance(settings, dict):
+                models_dir = str(settings.get("models") or "").strip()
+        except Exception:
+            pass
+        base = Path(models_dir) if models_dir else (UI_DIR.parent / "models")
+        return (base / "audio-encoder" / "hissyfilter" / "hissyfilter.safetensors").is_file()
+
+    def _handle_install_audio_encoder(self):
+        client_ip = self.client_address[0] if self.client_address else ""
+        if client_ip not in ("127.0.0.1", "::1"):
+            return self.send_error(HTTPStatus.FORBIDDEN)
+        engine_bin = self._resolve_acemusic_binary()
+        if not engine_bin:
+            return self._send_json(HTTPStatus.NOT_FOUND, {"error": "未找到 acemusic 引擎可执行文件"})
+
+        def _worker(on_progress):
+            cmd = [str(engine_bin), "setup", "--audio-encoder"]
+            try:
+                settings = _no_proxy_json(f"{BACKEND_URL}/api/settings", timeout=5.0)
+                models_dir = str(settings.get("models") or "").strip() if isinstance(settings, dict) else ""
+                if models_dir:
+                    cmd.extend(["--models", models_dir])
+            except Exception:
+                pass
+            kwargs = {
+                "stdout": subprocess.PIPE,
+                "stderr": subprocess.STDOUT,
+                "text": True,
+                "encoding": "utf-8",
+                "errors": "replace",
+            }
+            if os.name == "nt":
+                kwargs["creationflags"] = subprocess.CREATE_NO_WINDOW
+            proc = subprocess.Popen(cmd, **kwargs)
+            tail: list[str] = []
+            assert proc.stdout is not None
+            for raw in proc.stdout:
+                line = raw.strip()
+                if not line:
+                    continue
+                tail.append(line)
+                if len(tail) > 10:
+                    tail.pop(0)
+                on_progress("download", line[:120])
+            code = proc.wait()
+            if code != 0:
+                detail = "\n".join(tail[-5:])
+                raise RuntimeError(f"acemusic setup --audio-encoder 退出码 {code}" + (f"\n{detail}" if detail else ""))
+            return {"ok": True}
+
+        snap = _start_studio_task("addon_audio_encoder", "global", "正在准备安装音频编码器与去嘶声滤镜...", _worker)
+        return self._send_json(HTTPStatus.ACCEPTED, snap)
+
     def _handle_extract_stems(self):
         try:
             length = int(self.headers.get("Content-Length") or 0)
@@ -1405,6 +1649,21 @@ class StudioHandler(SimpleHTTPRequestHandler):
         except Exception as exc:
             logger.exception("Extract stems failed for %s", sid)
             return self._send_json(HTTPStatus.INTERNAL_SERVER_ERROR, {"error": str(exc)})
+
+    def _handle_yue2_auto_compose(self):
+        try:
+            body = self._read_json_body()
+        except Exception:
+            return self._send_json(HTTPStatus.BAD_REQUEST, {"error": "Invalid JSON body"})
+        cancel_ev = threading.Event()
+        snap = _start_studio_task(
+            "yue2_flash_compose",
+            "active",
+            "第 1/2 步：正在切换到 Flash LM...",
+            lambda cb: _run_yue2_flash_compose(body, cb, cancel_ev),
+            cancel_event=cancel_ev,
+        )
+        return self._send_json(HTTPStatus.OK, snap)
 
     def _resolve_track_wav(self, sid: str, track: str, *, auto_stems: bool = False) -> Path | None:
         vdir = OUT_DIR / "versions" / sid
@@ -1764,49 +2023,6 @@ class StudioHandler(SimpleHTTPRequestHandler):
             tmp.unlink(missing_ok=True)
             return self._send_json(HTTPStatus.BAD_REQUEST, {"error": f"导入失败：{err}"})
 
-    def _handle_get_logs(self):
-        from urllib.parse import parse_qs, urlparse
-
-        log_sources = (
-            ("studio.log", "WebUI 服务"),
-            ("desktop-ui.log", "桌面端 UI"),
-            ("desktop-engine.log", "引擎启动"),
-            ("audio.log", "音频推理"),
-            ("lm.log", "语言模型"),
-        )
-        allowed = {k for k, _ in log_sources}
-        qs = parse_qs(urlparse(self.path).query)
-        name = (qs.get("file") or ["studio.log"])[0]
-        if name not in allowed:
-            return self._send_json(HTTPStatus.BAD_REQUEST, {"error": "不支持的日志文件"})
-        try:
-            limit = max(1, min(500, int((qs.get("lines") or ["200"])[0])))
-        except ValueError:
-            limit = 200
-
-        logs_dir = OUT_DIR / "logs"
-        sources = []
-        for fname, label in log_sources:
-            p = logs_dir / fname
-            exists = p.is_file()
-            sources.append({
-                "file": fname,
-                "label": label,
-                "exists": exists,
-                "size": p.stat().st_size if exists else 0,
-            })
-
-        log_path = logs_dir / name
-        if not log_path.is_file():
-            return self._send_json(HTTPStatus.OK, {"file": name, "exists": False, "sources": sources, "entries": []})
-
-        raw_lines = log_path.read_text(encoding="utf-8", errors="replace").splitlines()[-limit:]
-        entries = _parse_log_entries(raw_lines)
-        return self._send_json(
-            HTTPStatus.OK,
-            {"file": name, "exists": True, "sources": sources, "entries": entries},
-        )
-
     def _enrich_sessions_payload(self, raw: bytes) -> bytes:
         try:
             data = json.loads(raw.decode("utf-8"))
@@ -1846,6 +2062,7 @@ class StudioHandler(SimpleHTTPRequestHandler):
         return json.dumps(data, ensure_ascii=False).encode("utf-8")
 
     def _write_upstream_response(self, status, headers, stream):
+        global _last_model_meta
         path_only = self.path.split("?", 1)[0]
         if self.command == "GET" and status == 200 and path_only == "/api/info":
             raw = stream.read()
@@ -1857,7 +2074,15 @@ class StudioHandler(SimpleHTTPRequestHandler):
                         for k in _LAST_META_KEYS:
                             if info.get(k) is not None:
                                 _last_model_meta[k] = info[k]
-                    elif readiness == "cold" and _last_model_meta:
+                    elif readiness == "cold":
+                        # Cold /api/info omits `model`, so fall back to /api/launch to avoid defaulting to flash.
+                        try:
+                            launch = _no_proxy_json(f"{BACKEND_URL}/api/launch", timeout=1.5)
+                            lm = launch.get("model") if isinstance(launch, dict) else None
+                            if isinstance(lm, str) and lm.strip() and lm.strip() != _last_model_meta.get("model"):
+                                _last_model_meta = {"model": lm.strip()}
+                        except Exception:
+                            pass
                         for k, v in _last_model_meta.items():
                             if info.get(k) is None:
                                 info[k] = v
@@ -1947,6 +2172,9 @@ class StudioHandler(SimpleHTTPRequestHandler):
             return self._proxy_update_bridge("GET", "/audiocpp/status")
         if path_only == "/api/studio/models/precisions":
             return self._proxy_update_bridge("GET", "/models/precisions")
+        if path_only == "/api/studio/addons/status":
+            installed = self._is_audio_encoder_installed()
+            return self._send_json(HTTPStatus.OK, {"audio_encoder": installed, "hissyfilter": installed})
         if path_only == "/api/studio-config":
             payload = json.dumps(
                 {
@@ -2012,8 +2240,6 @@ class StudioHandler(SimpleHTTPRequestHandler):
             return self._send_json(HTTPStatus.OK, task)
         if self.path.split("?", 1)[0] == "/api/studio/llm/config":
             return self._send_json(HTTPStatus.OK, llm_assistant.get_masked_config(OUT_DIR))
-        if self.path.split("?", 1)[0] == "/api/studio/logs":
-            return self._handle_get_logs()
         if self.path.split("?", 1)[0] == "/api/studio/loras":
             return self._handle_get_loras()
         if path_only == "/api/studio/engine/stage":
@@ -2169,6 +2395,8 @@ class StudioHandler(SimpleHTTPRequestHandler):
             return self._handle_clone_metadata()
         if path_only == "/api/studio/stems":
             return self._handle_extract_stems()
+        if path_only == "/api/studio/addons/audio-encoder":
+            return self._handle_install_audio_encoder()
         if path_only == "/api/studio/extract-mxl":
             return self._handle_extract_mxl()
         if path_only == "/api/studio/audio/slice":
@@ -2179,6 +2407,12 @@ class StudioHandler(SimpleHTTPRequestHandler):
             return self._handle_save_download()
         if path_only == "/api/studio/loras/import":
             return self._handle_import_lora()
+        if path_only == "/api/studio/yue2/auto-compose":
+            return self._handle_yue2_auto_compose()
+        task_cancel_m = _STUDIO_TASK_CANCEL_RE.match(path_only)
+        if task_cancel_m:
+            ok = _cancel_studio_task(task_cancel_m.group(1))
+            return self._send_json(HTTPStatus.OK, {"ok": ok})
         cover_m = COVER_RE.fullmatch(path_only)
         if cover_m:
             status = self._proxy()

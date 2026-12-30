@@ -18,13 +18,88 @@ function getScoreEngine() {
         $("score-time").textContent = fmtTime(pos || 0);
         $("btn-score-play").innerHTML = playing ? `${SVG_PAUSE}<span>暂停试听</span>` : `${SVG_PLAY}<span>试听乐谱</span>`;
       },
-      (model) => { if (model?.source) $("abc-source").value = model.source; },
+      (model) => {
+        if (model?.source) {
+          $("abc-source").value = model.source;
+          syncScoreMeterBanner(model.source);
+        }
+      },
       (err) => showError(err)
     );
   }
   return scoreEngine;
 }
-import { $, fmtTime, showError, state, fmtMeter, closeAllModals, onModalClose, openModal, api, SVG_PAUSE, SVG_PLAY } from "/core.js";
+import { $, fmtTime, showError, state, fmtMeter, closeAllModals, onModalClose, openModal, api, SVG_PAUSE, SVG_PLAY, toast } from "/core.js";
+
+export function analyzeAbcMeters(abc) {
+  if (!abc || typeof abc !== "string") return { mainMeter: null, anomalies: [], count: 0 };
+  const lines = abc.replace(/\r\n?/g, "\n").split("\n");
+  const kIdx = lines.findIndex((l) => /^\s*K\s*:/.test(l));
+  if (kIdx < 0) return { mainMeter: null, anomalies: [], count: 0 };
+  let mainMeter = "4/4";
+  for (let i = 0; i <= kIdx; i++) {
+    const m = lines[i].match(/^\s*M\s*:\s*([^\s%]+)/);
+    if (m) mainMeter = m[1].trim();
+  }
+  const seen = new Set();
+  const anomalies = [];
+  let count = 0;
+  for (let i = kIdx + 1; i < lines.length; i++) {
+    const line = lines[i];
+    const lineMatch = line.match(/^\s*M\s*:\s*([^\s%]+)/);
+    if (lineMatch) {
+      const val = lineMatch[1].trim();
+      if (val && val !== mainMeter) {
+        count++;
+        const label = `M:${val}`;
+        if (!seen.has(label)) { seen.add(label); anomalies.push(label); }
+      }
+      continue;
+    }
+    const inlineRe = /\[M\s*:\s*([^\]]+)\]/g;
+    let im;
+    while ((im = inlineRe.exec(line)) !== null) {
+      const val = im[1].trim();
+      if (val && val !== mainMeter) {
+        count++;
+        const label = `M:${val}`;
+        if (!seen.has(label)) { seen.add(label); anomalies.push(label); }
+      }
+    }
+  }
+  return { mainMeter, anomalies, count };
+}
+
+export function normalizeAbcMeters(abc) {
+  const info = analyzeAbcMeters(abc);
+  if (!info.count || !info.mainMeter) return { abc: abc || "", changed: 0, mainMeter: info.mainMeter };
+  const lines = abc.replace(/\r\n?/g, "\n").split("\n");
+  const kIdx = lines.findIndex((l) => /^\s*K\s*:/.test(l));
+  const head = lines.slice(0, kIdx + 1);
+  const hasHeadMeter = head.some((l) => /^\s*M\s*:/.test(l));
+  if (!hasHeadMeter) head.splice(kIdx, 0, `M:${info.mainMeter}`);
+  const body = [];
+  for (let i = kIdx + 1; i < lines.length; i++) {
+    if (/^\s*M\s*:.*$/.test(lines[i])) continue;
+    body.push(lines[i].replace(/\[M\s*:[^\]]+\]/g, ""));
+  }
+  return { abc: [...head, ...body].join("\n"), changed: info.count, mainMeter: info.mainMeter };
+}
+
+function syncScoreMeterBanner(abc) {
+  const banner = $("score-meter-banner");
+  const textEl = $("score-meter-text");
+  const btn = $("btn-score-normalize-meter");
+  if (!banner || !textEl || !btn) return;
+  const info = analyzeAbcMeters(abc);
+  if (info.count > 0) {
+    banner.hidden = false;
+    textEl.textContent = t("score.meterWarn", { count: info.count, meters: info.anomalies.join("、") });
+    btn.textContent = t("score.meterNormalizeBtn", { main: info.mainMeter });
+  } else {
+    banner.hidden = true;
+  }
+}
 import { renderRefCardVisuals, syncInspireHint, syncStyleChips, openPickSongModal, setMode, setRunningUI, setProgress, pollEvents } from "/composer.js";
 import { ensureKbAudio, kbMidiToAbc } from "/audio-tools.js";
 
@@ -104,9 +179,11 @@ function getScoreMelodyEditor() {
       embedded: true,
       onChange: (newAbc) => {
         $("abc-source").value = newAbc;
+        syncScoreMeterBanner(newAbc);
       },
       onDone: (newAbc) => {
         $("abc-source").value = newAbc;
+        syncScoreMeterBanner(newAbc);
         getScoreEngine().update(newAbc, true, true);
         if (scoreView === "sheet") drawSheetView();
       },
@@ -176,14 +253,35 @@ $("btn-score-open").onclick = async () => {
     if (fallback) eng.update(fallback, true);
     else eng.reset();
   }
+  syncScoreMeterBanner($("abc-source").value);
   if (scoreView === "sheet") drawSheetView();
 };
 $("btn-apply-abc").onclick = () => {
   const abc = $("abc-source").value;
+  syncScoreMeterBanner(abc);
   getScoreEngine().update(abc, true, true);
   if (scoreView === "roll") getScoreMelodyEditor().loadAbc(abc, $("sheet-paper-title")?.textContent || "");
   if (scoreView === "sheet") drawSheetView();
 };
+if ($("abc-source")) {
+  $("abc-source").addEventListener("input", () => syncScoreMeterBanner($("abc-source").value));
+}
+if ($("btn-score-normalize-meter")) {
+  $("btn-score-normalize-meter").onclick = () => {
+    const res = normalizeAbcMeters($("abc-source").value);
+    if (!res.changed) return;
+    $("abc-source").value = res.abc;
+    getScoreEngine().update(res.abc, true, true);
+    if (scoreView === "roll") getScoreMelodyEditor().loadAbc(res.abc, $("sheet-paper-title")?.textContent || "");
+    if (scoreView === "sheet") drawSheetView();
+    syncScoreMeterBanner(res.abc);
+    if (state.reference && !state.reference.direct && state.reference.id === state.activeId) {
+      state.reference.abc = res.abc;
+      renderRefCardVisuals(state.reference);
+    }
+    toast(t("score.meterNormalized", { main: res.mainMeter, count: res.changed }), "ok");
+  };
+}
 async function parseScoreFileToAbc(file) {
   const name = (file.name || "乐谱").replace(/\.[^.]+$/, "");
   const lower = (file.name || "").toLowerCase();
@@ -995,6 +1093,7 @@ $("abc-import-file").onchange = async (e) => {
   try {
     const txt = await parseScoreFileToAbc(f);
     $("abc-source").value = txt;
+    syncScoreMeterBanner(txt);
     getScoreEngine().update(txt, true, true);
     if (scoreView === "roll") getScoreMelodyEditor().loadAbc(txt, f.name);
     if (scoreView === "sheet") drawSheetView();

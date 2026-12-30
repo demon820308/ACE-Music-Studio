@@ -32,6 +32,7 @@ pub struct AppState {
     pub audiocpp: audiocpp::AudioCppManager,
     pub launch_status: Mutex<LaunchStatus>,
     pub models_moving: AtomicBool,
+    pub model_waking: AtomicBool,
 }
 
 fn set_launch_status(
@@ -133,21 +134,44 @@ fn spawn_engine_prewarm(app: AppHandle) {
             return;
         }
 
+        spawn_model_wake(app, url);
+    });
+}
+
+fn spawn_model_wake(app: AppHandle, url: String) {
+    let cfg = {
+        let state = app.state::<AppState>();
+        let cfg = state.config.lock().unwrap().clone();
         if cfg.model_load_mode != "resident" {
             set_launch_status(&app, "ready", 100, "按需加载已就绪", "", Some(url), None);
             return;
         }
+        // Separate wake guard from launch_status=="booting" set by start_ui_shell().
+        if state.model_waking.swap(true, Ordering::SeqCst) {
+            return;
+        }
+        cfg
+    };
 
-        set_launch_status(
-            &app,
-            "booting",
-            35,
-            "正在加载推理模型到显存",
-            "可先进入工作台浏览曲库与编辑提示词...",
-            Some(url.clone()),
-            Some(supervisor::normal_eta_secs(cfg.last_startup_secs)),
-        );
+    set_launch_status(
+        &app,
+        "booting",
+        35,
+        "正在加载推理模型到显存",
+        "可先进入工作台浏览曲库与编辑提示词...",
+        Some(url.clone()),
+        Some(supervisor::normal_eta_secs(cfg.last_startup_secs)),
+    );
 
+    std::thread::spawn(move || {
+        struct WakeBusyGuard<'a>(&'a AtomicBool);
+        impl Drop for WakeBusyGuard<'_> {
+            fn drop(&mut self) {
+                self.0.store(false, Ordering::SeqCst);
+            }
+        }
+        let state = app.state::<AppState>();
+        let _guard = WakeBusyGuard(&state.model_waking);
         let wake_start = std::time::Instant::now();
         let url_for_cb = url.clone();
         let app_for_cb = app.clone();
@@ -195,8 +219,10 @@ pub struct BootstrapState {
     pub engine_outdated: bool,
     pub target_engine_version: String,
     pub path_health: Option<PathHealth>,
+    pub models_path_health: Option<PathHealth>,
     pub cache_stats: Option<CacheStats>,
     pub resolved_models_dir: Option<PathBuf>,
+    pub active_model: String,
     pub config: StudioConfig,
     pub check: EnvironmentCheck,
 }
@@ -249,6 +275,12 @@ fn build_bootstrap_state(
         .map(platform::system::inspect_path_health);
     let target_engine_version = platform::upstream::SUPPORTED_ENGINE_VERSION.to_string();
     let resolved_models_dir = cfg.resolved_models_dir();
+    let models_path_health = resolved_models_dir
+        .as_deref()
+        .map(platform::system::inspect_path_health);
+    let active_model = acemusic_settings_path()
+        .map(|p| read_active_model(&p))
+        .unwrap_or_else(|| "flash".to_string());
     BootstrapState {
         app_version: env!("CARGO_PKG_VERSION").to_string(),
         os: platform::current_os(),
@@ -259,8 +291,10 @@ fn build_bootstrap_state(
         engine_outdated: false,
         target_engine_version,
         path_health,
+        models_path_health,
         cache_stats: None,
         resolved_models_dir,
+        active_model,
         config: cfg,
         check,
     }
@@ -313,6 +347,9 @@ async fn get_deferred_state(app: AppHandle) -> Result<DeferredState, String> {
 
 #[tauri::command]
 fn set_data_dir(path: String, state: State<'_, AppState>) -> Result<BootstrapState, String> {
+    if state.models_moving.load(Ordering::SeqCst) {
+        return Err("正在更改模型目录，请等待完成后再修改数据目录".to_string());
+    }
     if state.launch_status.lock().unwrap().phase == "booting" {
         return Err("正在加载推理引擎，请等待完成后再修改数据目录".to_string());
     }
@@ -323,14 +360,20 @@ fn set_data_dir(path: String, state: State<'_, AppState>) -> Result<BootstrapSta
     std::fs::create_dir_all(&dir).map_err(|e| format!("无法访问或创建目录：{e}"))?;
 
     let mut cfg = state.config.lock().unwrap();
+    let prev_models_dir = cfg.models_dir.clone();
+    let prev_out_dir = cfg.out_dir.clone();
     cfg.data_dir = Some(dir.clone());
-    cfg.models_dir = None;
-    cfg.out_dir = None;
 
-    // Import legacy config.env read-only if the selected directory already has one.
+    // Import legacy config.env read-only without overwriting explicit custom models/output dirs.
     let legacy_env = dir.join("config.env");
     if let Ok(raw) = std::fs::read_to_string(&legacy_env) {
         config::apply_legacy_config_env(&mut cfg, &raw);
+    }
+    if prev_models_dir.is_some() {
+        cfg.models_dir = prev_models_dir;
+    }
+    if prev_out_dir.is_some() {
+        cfg.out_dir = prev_out_dir;
     }
 
     save_config_atomic(&config_file_path(), &cfg)?;
@@ -393,6 +436,128 @@ fn sync_acemusic_settings_file(settings_path: &std::path::Path, new_dir: &std::p
     write_json_atomic(settings_path, &doc)
 }
 
+pub(crate) fn read_active_model(settings_path: &std::path::Path) -> String {
+    let Ok(raw) = std::fs::read_to_string(settings_path) else {
+        return "flash".to_string();
+    };
+    let Ok(doc) = serde_json::from_str::<serde_json::Value>(&raw) else {
+        return "flash".to_string();
+    };
+    doc.get("launch")
+        .and_then(|v| v.get("model"))
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or("flash")
+        .to_string()
+}
+
+fn write_active_model(settings_path: &std::path::Path, model: &str) -> Result<(), String> {
+    let mut doc: serde_json::Value = if settings_path.is_file() {
+        let raw = std::fs::read_to_string(settings_path)
+            .map_err(|e| format!("读取 acemusic settings.json 失败：{e}"))?;
+        serde_json::from_str(&raw)
+            .map_err(|e| format!("解析 acemusic settings.json 失败：{e}"))?
+    } else {
+        serde_json::json!({})
+    };
+    let Some(root) = doc.as_object_mut() else {
+        return Err("acemusic settings.json 格式无效".to_string());
+    };
+    let mut launch = root
+        .get("launch")
+        .and_then(|v| v.as_object())
+        .cloned()
+        .unwrap_or_default();
+    launch.insert("model".to_string(), serde_json::Value::String(model.to_string()));
+    root.insert("launch".to_string(), serde_json::Value::Object(launch));
+    write_json_atomic(settings_path, &doc)
+}
+
+#[derive(Debug, Serialize)]
+pub struct SetActiveModelResult {
+    pub state: BootstrapState,
+    pub restarted: bool,
+    pub model_installed: bool,
+}
+
+#[tauri::command]
+async fn set_active_model(model: String, app: AppHandle) -> Result<SetActiveModelResult, String> {
+    let normalized = model.trim().to_string();
+    if !matches!(normalized.as_str(), "flash" | "yue2" | "ace-step-1.5" | "ace-step-1.0") {
+        return Err(format!("不支持的模型标识：{normalized}"));
+    }
+    let app_for_task = app.clone();
+    let (state_out, restarted, model_installed, needs_wake, url_opt) =
+        tauri::async_runtime::spawn_blocking(move || {
+            let settings_path = acemusic_settings_path()
+                .ok_or_else(|| "无法定位 acemusic settings.json".to_string())?;
+            write_active_model(&settings_path, &normalized)?;
+            let app_state = app_for_task.state::<AppState>();
+            let cfg = app_state.config.lock().unwrap().clone();
+            let needs_onboarding = *app_state.needs_onboarding.lock().unwrap();
+            let check = ServiceSupervisor::inspect(&cfg);
+            let model_installed = check
+                .installed_models
+                .get(&normalized)
+                .copied()
+                .unwrap_or(false);
+
+            let mut sup = app_state.supervisor.lock().unwrap();
+            let was_running = sup.is_ui_alive();
+            let mut restarted = false;
+            let mut needs_wake = false;
+            let mut url_opt = None;
+
+            if was_running && model_installed {
+                set_launch_status(
+                    &app_for_task,
+                    "booting",
+                    10,
+                    "正在重启工作台",
+                    "正在切换生成模型...",
+                    None,
+                    None,
+                );
+                let report = sup.stop_all_and_wait(&cfg, Duration::from_secs(20));
+                if !report.all_stopped() {
+                    return Err("后台服务未能完全退出，请稍后重试或手动重启工作台。".to_string());
+                }
+                let (url, wake) = sup.start_ui_shell(&cfg, |percent, title, detail| {
+                    set_launch_status(&app_for_task, "booting", percent, title, detail, None, None);
+                })?;
+                restarted = true;
+                needs_wake = wake;
+                url_opt = Some(url);
+            }
+
+            let is_ui_running = sup.is_ui_alive();
+            drop(sup);
+            Ok::<_, String>((
+                build_bootstrap_state(cfg, needs_onboarding, is_ui_running),
+                restarted,
+                model_installed,
+                needs_wake,
+                url_opt,
+            ))
+        })
+        .await
+        .map_err(|e| e.to_string())??;
+
+    if restarted && needs_wake {
+        if let Some(url) = url_opt {
+            spawn_model_wake(app, url);
+        }
+    } else if restarted {
+        set_launch_status(&app, "ready", 100, "推理引擎已就绪", "", url_opt, None);
+    }
+    Ok(SetActiveModelResult {
+        state: state_out,
+        restarted,
+        model_installed,
+    })
+}
+
 fn sync_acemusic_launch_settings(settings_path: &std::path::Path, cfg: &StudioConfig) -> Result<(), String> {
     let mut doc: serde_json::Value = if settings_path.is_file() {
         let raw = std::fs::read_to_string(settings_path)
@@ -411,6 +576,15 @@ fn sync_acemusic_launch_settings(settings_path: &std::path::Path, cfg: &StudioCo
         .and_then(|v| v.as_object())
         .cloned()
         .unwrap_or_default();
+
+    // Do not overwrite Flash-only launch flags when the active model is not Flash.
+    let active = launch
+        .get("model")
+        .and_then(|v| v.as_str())
+        .unwrap_or("flash");
+    if active != "flash" {
+        return Ok(());
+    }
 
     const MANUAL_KEYS: &[&str] = &[
         "precision",
@@ -517,13 +691,18 @@ fn import_acemusic_launch_settings(settings_path: &std::path::Path, cfg: &mut St
     *cfg != before
 }
 
-fn acemusic_settings_path() -> Option<PathBuf> {
+pub(crate) fn acemusic_settings_path() -> Option<PathBuf> {
     let home = std::env::var_os("USERPROFILE").or_else(|| std::env::var_os("HOME"))?;
     Some(PathBuf::from(home).join(".config").join("acemusic").join("settings.json"))
 }
 
 #[tauri::command]
-async fn set_models_dir(path: String, app: AppHandle) -> Result<MoveModelsResult, String> {
+async fn set_models_dir(
+    path: String,
+    move_files: Option<bool>,
+    app: AppHandle,
+) -> Result<MoveModelsResult, String> {
+    let should_move = move_files.unwrap_or(true);
     tauri::async_runtime::spawn_blocking(move || {
         let state = app.state::<AppState>();
         if state
@@ -545,7 +724,7 @@ async fn set_models_dir(path: String, app: AppHandle) -> Result<MoveModelsResult
         }
 
         let old_dir = cfg_snapshot.resolved_models_dir();
-        let plan = models_mover::validate_move(old_dir.as_deref(), &path)?;
+        let plan = models_mover::validate_dir_change(old_dir.as_deref(), &path, should_move)?;
 
         let emit = |p: ModelsMoveProgress| {
             let _ = app.emit("models-move-progress", &p);
@@ -560,6 +739,46 @@ async fn set_models_dir(path: String, app: AppHandle) -> Result<MoveModelsResult
                 moved_bytes: 0,
                 unchanged: true,
                 warning: None,
+            });
+        }
+
+        if !should_move {
+            std::fs::create_dir_all(&plan.new_dir)
+                .map_err(|e| format!("无法访问或创建模型目录：{e}"))?;
+
+            let mut cfg = state.config.lock().unwrap();
+            let default_models_dir = cfg.data_dir.as_ref().map(|d| d.join("models"));
+            cfg.models_dir = match default_models_dir {
+                Some(ref def) if models_mover::paths_equal(def, &plan.new_dir) => None,
+                _ => Some(plan.new_dir.clone()),
+            };
+            save_config_atomic(&config_file_path(), &cfg)?;
+            let snapshot = cfg.clone();
+            drop(cfg);
+
+            let mut warnings = Vec::new();
+            if let Some(settings_path) = acemusic_settings_path() {
+                if let Err(sync_err) = sync_acemusic_settings_file(&settings_path, &plan.new_dir) {
+                    warnings.push(format!(
+                        "模型目录已切换，但未能同步更新 acemusic 配置（{sync_err}）"
+                    ));
+                }
+            }
+            let needs_onboarding = *state.needs_onboarding.lock().unwrap();
+            let is_ui_running = state.supervisor.lock().unwrap().is_ui_alive();
+            if is_ui_running {
+                warnings.push("模型目录已切换；重启工作台后推理引擎将从新目录加载模型。".to_string());
+            }
+            return Ok(MoveModelsResult {
+                state: build_bootstrap_state(snapshot, needs_onboarding, is_ui_running),
+                moved_files: 0,
+                moved_bytes: 0,
+                unchanged: false,
+                warning: if warnings.is_empty() {
+                    None
+                } else {
+                    Some(warnings.join(" "))
+                },
             });
         }
 
@@ -859,12 +1078,13 @@ async fn install_engine(
 #[tauri::command]
 async fn install_models(
     precision: Option<String>,
+    model: Option<String>,
     app: AppHandle,
     state: State<'_, AppState>,
 ) -> Result<BootstrapState, String> {
     let cfg = state.config.lock().unwrap().clone();
     tauri::async_runtime::spawn_blocking(move || {
-        installer::setup_runtime_and_models(&app, &cfg, precision.as_deref())
+        installer::setup_runtime_and_models(&app, &cfg, precision.as_deref(), model.as_deref())
     })
     .await
     .map_err(|e| format!("模型安装任务异常：{e}"))??;
@@ -926,7 +1146,7 @@ async fn launch_studio(app: AppHandle, _state: State<'_, AppState>) -> Result<St
     .map_err(|e| format!("启动服务任务异常：{e}"))??;
 
     if needs_model_wake {
-        spawn_engine_prewarm(app);
+        spawn_model_wake(app, url.clone());
     } else {
         set_launch_status(&app, "ready", 100, "推理引擎已就绪", "", Some(url.clone()), None);
     }
@@ -1343,12 +1563,14 @@ pub fn run() {
             audiocpp: audiocpp::AudioCppManager::default(),
             launch_status: Mutex::new(LaunchStatus::default()),
             models_moving: AtomicBool::new(false),
+            model_waking: AtomicBool::new(false),
         })
         .invoke_handler(tauri::generate_handler![
             get_bootstrap_state,
             get_deferred_state,
             set_data_dir,
             set_models_dir,
+            set_active_model,
             update_settings,
             probe_network,
             check_app_update,

@@ -14,10 +14,17 @@
     viewSetup: $("viewSetup"),
     viewSettings: $("viewSettings"),
     appVersionBadge: $("appVersionBadge"),
+    activeModelSelect: $("activeModelSelect"),
+    installActiveModelBtn: $("installActiveModelBtn"),
     langSelect: $("langSelect"),
     launchBtn: $("launchBtn"),
     dirInput: $("dirInput"),
     diskMeta: $("diskMeta"),
+    setupModelsDirInput: $("setupModelsDirInput"),
+    modelsDiskMeta: $("modelsDiskMeta"),
+    setupBrowseModelsDirBtn: $("setupBrowseModelsDirBtn"),
+    setupSwitchModelsDirBtn: $("setupSwitchModelsDirBtn"),
+    setupOpenModelsDirBtn: $("setupOpenModelsDirBtn"),
     pathWarnings: $("pathWarnings"),
     browseBtn: $("browseBtn"),
     saveDirBtn: $("saveDirBtn"),
@@ -33,6 +40,7 @@
     descUi: $("descUi"),
     precisionSelect: $("precisionSelect"),
     installEngineBtn: $("installEngineBtn"),
+    installYue2Btn: $("installYue2Btn"),
     installModelsBtn: $("installModelsBtn"),
     progressWrap: $("progressWrap"),
     progressTitle: $("progressTitle"),
@@ -41,6 +49,7 @@
     progressLog: $("progressLog"),
     modelsDirInput: $("modelsDirInput"),
     browseModelsDirBtn: $("browseModelsDirBtn"),
+    switchModelsDirBtn: $("switchModelsDirBtn"),
     moveModelsDirBtn: $("moveModelsDirBtn"),
     openModelsDirBtn: $("openModelsDirBtn"),
     modelsMoveProgressWrap: $("modelsMoveProgressWrap"),
@@ -52,6 +61,8 @@
     proxyInput: $("proxyInput"),
     vramInput: $("vramInput"),
     modelLoadModeSelect: $("modelLoadModeSelect"),
+    nonFlashLaunchNotice: $("nonFlashLaunchNotice"),
+    launchModes: $("launchModes"),
     launchManualFieldset: $("launchManualFieldset"),
     lmPrecisionSelect: $("lmPrecisionSelect"),
     lmPrecisionHintRow: $("lmPrecisionHintRow"),
@@ -250,14 +261,22 @@
   function setBusy(flag) {
     [
       ui.launchBtn,
+      ui.activeModelSelect,
+      ui.installActiveModelBtn,
       ui.browseBtn,
       ui.saveDirBtn,
+      ui.setupModelsDirInput,
+      ui.setupBrowseModelsDirBtn,
+      ui.setupSwitchModelsDirBtn,
+      ui.setupOpenModelsDirBtn,
       ui.probeNetBtn,
       ui.installEngineBtn,
+      ui.installYue2Btn,
       ui.installModelsBtn,
       ui.downloadSelectedLmBtn,
       ui.modelsDirInput,
       ui.browseModelsDirBtn,
+      ui.switchModelsDirBtn,
       ui.moveModelsDirBtn,
       ui.openModelsDirBtn,
       ui.saveSettingsBtn,
@@ -347,20 +366,31 @@
       ui.dirInput.value = st.config.data_dir;
     }
 
-    if (st.path_health) {
-      const gib = st.path_health.available_gib;
-      ui.diskMeta.textContent =
-        gib != null
-          ? t("dir.diskFree", { gib: gib.toFixed(1), min: st.path_health.recommended_min_gib })
-          : t("dir.diskDefault");
-      if (st.path_health.warnings && st.path_health.warnings.length > 0) {
-        ui.pathWarnings.textContent = st.path_health.warnings.join(" ");
-        ui.pathWarnings.classList.remove("hidden");
-      } else {
-        ui.pathWarnings.classList.add("hidden");
-      }
+    const formatDiskMeta = (health, fallbackKey) => {
+      if (!health) return t(fallbackKey);
+      const gib = health.available_gib;
+      return gib != null
+        ? t("dir.diskFree", { gib: gib.toFixed(1), min: health.recommended_min_gib })
+        : t("dir.diskDefault");
+    };
+    ui.diskMeta.textContent = formatDiskMeta(st.path_health, "dir.diskNonSystem");
+    if (ui.modelsDiskMeta) {
+      ui.modelsDiskMeta.textContent = formatDiskMeta(st.models_path_health, "dir.diskDefault");
+    }
+
+    const combinedWarnings = [];
+    if (st.path_health?.warnings?.length) {
+      combinedWarnings.push(t("dir.warnDataPrefix", { msg: st.path_health.warnings.join(" ") }));
+    }
+    if (st.models_path_health?.warnings?.length) {
+      combinedWarnings.push(
+        t("dir.warnModelsPrefix", { msg: st.models_path_health.warnings.join(" ") })
+      );
+    }
+    if (combinedWarnings.length > 0) {
+      ui.pathWarnings.textContent = combinedWarnings.join(" ");
+      ui.pathWarnings.classList.remove("hidden");
     } else {
-      ui.diskMeta.textContent = t("dir.diskNonSystem");
       ui.pathWarnings.classList.add("hidden");
     }
 
@@ -380,6 +410,9 @@
       ? t("components.ui.ready")
       : t("components.ui.missing");
 
+    if (ui.setupModelsDirInput) {
+      ui.setupModelsDirInput.value = st.resolved_models_dir || "";
+    }
     if (ui.modelsDirInput) {
       ui.modelsDirInput.value = st.resolved_models_dir || "";
     }
@@ -398,6 +431,10 @@
     ui.decoderHalfInput.checked = Boolean(st.config?.decoder_half);
     ui.gpuUtilInput.value = st.config?.gpu_memory_utilization || "";
     ui.kvCacheMibInput.value = st.config?.kv_cache_memory_mib ?? "";
+    if (ui.activeModelSelect) {
+      ui.activeModelSelect.value = st.active_model || "flash";
+      renderActiveModelOptions(st);
+    }
     renderPrecisionUI(st);
     syncLaunchManualUI();
     ui.backendPortInput.value = st.config?.backend_port ?? 23765;
@@ -540,6 +577,36 @@
     }
   });
 
+  async function installModelById(model, label) {
+    if (!invoke) return;
+    switchTab("setup");
+    ui.progressWrap.classList.add("visible");
+    ui.progressLog.textContent = "";
+    ui.progressTitle.textContent = t("model.installing", { model: label });
+    ui.progressStats.textContent = "";
+    ui.progressFill.style.width = "0%";
+    setBusy(true);
+    setNotice(t("model.installing", { model: label }), "loading");
+    try {
+      const st = await invoke("install_models", { model });
+      renderState(st);
+      refreshDeferredState();
+      setNotice(t("model.installed", { model: label }), "ok");
+    } catch (err) {
+      setNotice(t("models.failed", { err: String(err) }), "err");
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  ui.installYue2Btn?.addEventListener("click", () => installModelById("yue2", "YuE2"));
+  ui.installActiveModelBtn?.addEventListener("click", () => {
+    const model = ui.activeModelSelect?.value || "flash";
+    const opt = ui.activeModelSelect?.selectedOptions?.[0];
+    const label = opt?.dataset.baseLabel || opt?.textContent || model;
+    installModelById(model, label);
+  });
+
   ui.installModelsBtn.addEventListener("click", async () => {
     if (!invoke) return;
     switchTab("setup");
@@ -549,7 +616,7 @@
     setBusy(true);
     setNotice(t("models.installing"), "loading");
     try {
-      const st = await invoke("install_models", { precision: ui.precisionSelect.value });
+      const st = await invoke("install_models", { precision: ui.precisionSelect.value, model: "flash" });
       renderState(st);
       refreshDeferredState();
       setNotice(t("models.installed"), "ok");
@@ -560,18 +627,20 @@
     }
   });
 
-  async function moveModelsDir(rawPath) {
+  async function moveModelsDir(rawPath, moveFiles = true) {
     const trimmed = (rawPath || "").trim();
     if (!invoke || !trimmed) return;
-    ui.modelsMoveProgressWrap.classList.add("visible");
-    ui.modelsMoveTitle.textContent = t("modelsDir.preparing");
-    ui.modelsMoveStats.textContent = "--";
-    ui.modelsMoveFill.style.width = "0%";
-    ui.modelsMoveDetail.textContent = "";
+    if (moveFiles) {
+      ui.modelsMoveProgressWrap.classList.add("visible");
+      ui.modelsMoveTitle.textContent = t("modelsDir.preparing");
+      ui.modelsMoveStats.textContent = "--";
+      ui.modelsMoveFill.style.width = "0%";
+      ui.modelsMoveDetail.textContent = "";
+    }
     setBusy(true);
-    setNotice(t("modelsDir.moving"), "loading");
+    setNotice(moveFiles ? t("modelsDir.moving") : t("modelsDir.switching"), "loading");
     try {
-      const res = await invoke("set_models_dir", { path: trimmed });
+      const res = await invoke("set_models_dir", { path: trimmed, moveFiles });
       renderState(res.state);
       refreshDeferredState();
       const finalPath = res.state?.resolved_models_dir || trimmed;
@@ -589,16 +658,42 @@
           }),
           "ok"
         );
+      } else if (!moveFiles) {
+        setNotice(t("modelsDir.switched", { path: finalPath }), "ok");
       } else {
         setNotice(t("modelsDir.updated", { path: finalPath }), "ok");
       }
     } catch (err) {
-      ui.modelsMoveTitle.textContent = String(err);
-      setNotice(t("modelsDir.failed", { err: String(err) }), "err");
+      if (moveFiles) ui.modelsMoveTitle.textContent = String(err);
+      setNotice(
+        moveFiles
+          ? t("modelsDir.failed", { err: String(err) })
+          : t("modelsDir.switchFailed", { err: String(err) }),
+        "err"
+      );
     } finally {
       setBusy(false);
     }
   }
+
+  ui.setupBrowseModelsDirBtn?.addEventListener("click", async () => {
+    if (!dialogOpen) return;
+    const selected = await dialogOpen({
+      directory: true,
+      multiple: false,
+      title: t("modelsDir.dialogTitle"),
+    });
+    if (typeof selected === "string" && selected) {
+      ui.setupModelsDirInput.value = selected;
+      if (ui.modelsDirInput) ui.modelsDirInput.value = selected;
+    }
+  });
+  ui.setupSwitchModelsDirBtn?.addEventListener("click", () =>
+    moveModelsDir(ui.setupModelsDirInput.value, false)
+  );
+  ui.setupOpenModelsDirBtn?.addEventListener("click", () =>
+    invoke?.("open_models_dir").catch((e) => setNotice(String(e), "err"))
+  );
 
   ui.browseModelsDirBtn?.addEventListener("click", async () => {
     if (!dialogOpen) return;
@@ -609,10 +704,12 @@
     });
     if (typeof selected === "string" && selected) {
       ui.modelsDirInput.value = selected;
+      if (ui.setupModelsDirInput) ui.setupModelsDirInput.value = selected;
     }
   });
 
-  ui.moveModelsDirBtn?.addEventListener("click", () => moveModelsDir(ui.modelsDirInput.value));
+  ui.switchModelsDirBtn?.addEventListener("click", () => moveModelsDir(ui.modelsDirInput.value, false));
+  ui.moveModelsDirBtn?.addEventListener("click", () => moveModelsDir(ui.modelsDirInput.value, true));
   ui.openModelsDirBtn?.addEventListener("click", () =>
     invoke?.("open_models_dir").catch((e) => setNotice(String(e), "err"))
   );
@@ -697,7 +794,18 @@
   }
 
   function syncLaunchManualUI() {
-    const isManual = selectedLaunchMode() === "manual";
+    const activeModel = currentState?.active_model || "flash";
+    const isNonFlash = activeModel === "yue2" || activeModel === "ace-step-1.0";
+    if (ui.nonFlashLaunchNotice) {
+      ui.nonFlashLaunchNotice.classList.toggle("hidden", !isNonFlash);
+      if (isNonFlash) {
+        const label = activeModel === "yue2" ? "YuE2" : "ACE-Step 1.0";
+        ui.nonFlashLaunchNotice.textContent = t("settings.nonFlashLaunchNotice", { model: label });
+      }
+    }
+    if (ui.launchModes) ui.launchModes.classList.toggle("hidden", isNonFlash);
+    if (ui.launchManualFieldset) ui.launchManualFieldset.classList.toggle("hidden", isNonFlash);
+    const isManual = !isNonFlash && selectedLaunchMode() === "manual";
     if (ui.launchManualFieldset) ui.launchManualFieldset.disabled = !isManual;
     if (ui.vramInput) ui.vramInput.disabled = !isManual || !ui.lowVramInput.checked;
     syncLmPrecisionHint();
@@ -707,6 +815,53 @@
     radio.addEventListener("change", syncLaunchManualUI);
   }
   ui.lowVramInput?.addEventListener("change", syncLaunchManualUI);
+  function renderActiveModelOptions(st) {
+    if (!ui.activeModelSelect) return;
+    const map = st?.check?.installed_models || {};
+    const installedLabel = t("model.status.installed");
+    const missingLabel = t("model.status.missing");
+    for (const opt of ui.activeModelSelect.options) {
+      const base = opt.dataset.baseLabel || opt.textContent;
+      opt.dataset.baseLabel = base;
+      const badge = map[opt.value] ? installedLabel : missingLabel;
+      opt.textContent = `${base}（${badge}）`;
+    }
+    if (ui.installActiveModelBtn) {
+      const selectedInstalled = Boolean(map[ui.activeModelSelect.value]);
+      ui.installActiveModelBtn.classList.toggle("hidden", selectedInstalled);
+      ui.installActiveModelBtn.textContent = t("model.download");
+    }
+  }
+
+  ui.activeModelSelect?.addEventListener("change", async () => {
+    if (!invoke) return;
+    const model = ui.activeModelSelect.value;
+    const selectedOpt = ui.activeModelSelect.selectedOptions?.[0];
+    const label = selectedOpt?.dataset.baseLabel || selectedOpt?.textContent || model;
+    const willRestart =
+      Boolean(currentState?.is_ui_running) &&
+      Boolean(currentState?.check?.installed_models?.[model]);
+    setBusy(true);
+    if (willRestart) {
+      setNotice(t("model.restarting", { model: label }), "loading");
+    }
+    try {
+      const res = await invoke("set_active_model", { model });
+      renderState(res.state);
+      if (res.restarted) {
+        setNotice(t("model.switchedRestarted", { model: label }), "ok");
+      } else if (!res.model_installed && res.state.is_ui_running) {
+        setNotice(t("model.switchedNotInstalled", { model: label }), "warn");
+      } else {
+        setNotice(t("model.switched", { model: label }), "ok");
+      }
+    } catch (err) {
+      if (currentState) ui.activeModelSelect.value = currentState.active_model || "flash";
+      setNotice(t("model.switchFailed", { err: String(err) }), "err");
+    } finally {
+      setBusy(false);
+    }
+  });
 
   ui.saveSettingsBtn.addEventListener("click", async () => {
     if (!invoke) return;

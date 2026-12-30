@@ -3,6 +3,7 @@ export const $ = (id) => document.getElementById(id);
 
 export const state = {
   mode: "inspire",
+  seedMode: "random",
   inspireInst: false,
   llmConfig: { activeProfileId: "", profiles: [] },
   search: "",

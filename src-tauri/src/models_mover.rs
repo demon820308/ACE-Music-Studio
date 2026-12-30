@@ -118,6 +118,16 @@ fn dir_has_entries(dir: &Path) -> Result<bool, String> {
 
 /// Validates target path against current models directory before stopping services or touching disk.
 pub fn validate_move(old_dir: Option<&Path>, raw_new: &str) -> Result<MovePlan, String> {
+    validate_dir_change(old_dir, raw_new, true)
+}
+
+/// Validates a models directory change. When `move_files` is false, non-empty targets are allowed
+/// so users can switch directly between existing model libraries without moving files.
+pub fn validate_dir_change(
+    old_dir: Option<&Path>,
+    raw_new: &str,
+    move_files: bool,
+) -> Result<MovePlan, String> {
     let trimmed = raw_new.trim();
     if trimmed.is_empty() {
         return Err("模型目录路径不能为空".to_string());
@@ -139,17 +149,21 @@ pub fn validate_move(old_dir: Option<&Path>, raw_new: &str) -> Result<MovePlan, 
                 has_entries: false,
             });
         }
-        if is_nested_path(old, &new_dir) {
+        if move_files && is_nested_path(old, &new_dir) {
             return Err("目标文件夹不能是当前模型目录的子目录或父目录".to_string());
         }
     }
 
-    let has_entries = match old_dir {
-        Some(old) => dir_has_entries(old)?,
-        None => false,
+    let has_entries = if move_files {
+        match old_dir {
+            Some(old) => dir_has_entries(old)?,
+            None => false,
+        }
+    } else {
+        false
     };
 
-    if has_entries && dir_has_entries(&new_dir)? {
+    if move_files && has_entries && dir_has_entries(&new_dir)? {
         return Err("目标目录非空，请选择一个空文件夹或新建文件夹来存放移动后的模型".to_string());
     }
 
@@ -566,6 +580,11 @@ mod tests {
 
         let same = validate_move(Some(&old), &old.to_string_lossy()).unwrap();
         assert!(same.unchanged);
+
+        // Switching without moving allows pointing directly at an existing non-empty library.
+        let switched = validate_dir_change(Some(&old), &non_empty.to_string_lossy(), false).unwrap();
+        assert!(!switched.unchanged);
+        assert!(!switched.has_entries);
 
         let _ = fs::remove_dir_all(&root);
     }

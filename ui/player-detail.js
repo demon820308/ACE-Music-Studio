@@ -1,8 +1,8 @@
-import { state, api, $, fmtShortDate, fmtTime, audio, toast, showError, SVG_PLAY, SVG_LOADING, SVG_PAUSE, SVG_MUTE, SVG_VOL, showDialog, triggerDownload } from "/core.js";
+import { state, api, $, activeModel, fmtShortDate, fmtTime, audio, toast, showError, SVG_PLAY, SVG_LOADING, SVG_PAUSE, SVG_MUTE, SVG_VOL, showDialog, triggerDownload } from "/core.js";
 import { t } from "/i18n.js";
 import { renderLibrary, loadLibrary, filteredSessions, openSongContextMenu } from "/library.js";
-import { syncRetakeVisibility } from "/settings.js";
-import { setReference, setMode, syncStyleChips, setRunningUI, pollEvents, runStudioTask } from "/composer.js";
+import { syncRetakeVisibility, switchModelTo } from "/settings.js";
+import { setReference, setMode, setSeedMode, syncStyleChips, setRunningUI, pollEvents, runStudioTask } from "/composer.js";
 import { openStemsModal } from "/audio-tools.js";
 import { openRetakeWorkspace } from "/retake-studio.js";
 
@@ -34,6 +34,7 @@ export async function openDetail(id, autoplay = false) {
       dateStr,
       opts.bpm ? `${opts.bpm} BPM` : null,
       opts.keyscale || null,
+      opts.seed != null && opts.seed !== "" ? `Seed ${opts.seed}` : null,
     ].filter(Boolean);
     $("detail-meta").textContent = meta.join(" · ");
 
@@ -891,7 +892,13 @@ $("btn-reuse-inputs").onclick = () => {
   $("duration").value = opts.duration || "";
   $("bpm").value = opts.bpm || "";
   $("keyscale").value = opts.keyscale || "";
-  $("seed").value = opts.seed ?? "";
+  if (opts.seed != null && opts.seed !== "" && Number.isFinite(Number(opts.seed)) && Number(opts.seed) >= 0) {
+    $("seed").value = String(opts.seed);
+    setSeedMode("fixed", { preserveInput: true });
+  } else {
+    $("seed").value = "";
+    setSeedMode("random");
+  }
   $("plan_caption").value = opts.plan_caption || "";
   if ($("hissyfilter")) {
     const hf = Number(opts.hissyfilter);
@@ -916,6 +923,93 @@ $("btn-reuse-inputs").onclick = () => {
   syncStyleChips();
   showError("");
 };
+
+const YUE2_HANDOFF_KEY = "yue2_handoff";
+
+function buildYue2Caption(opts) {
+  const base = (opts?.caption || "").trim();
+  const lower = base.toLowerCase();
+  const extras = [];
+  if (opts?.bpm && !/\bbpm\b/.test(lower)) extras.push(`${opts.bpm} BPM`);
+  if (opts?.keyscale && !lower.includes(String(opts.keyscale).toLowerCase())) extras.push(String(opts.keyscale));
+  if (opts?.timesignature && !lower.includes(String(opts.timesignature).toLowerCase())) extras.push(String(opts.timesignature));
+  return [base, ...extras].filter(Boolean).join(", ");
+}
+
+function applyYue2Handoff(data) {
+  $("caption").value = data.caption || "";
+  $("lyrics").value = data.lyrics || "";
+  $("language").value = data.language || "";
+  $("duration").value = data.duration ? String(Math.min(360, Math.max(1, Math.ceil(Number(data.duration))))) : "";
+  $("seed").value = "";
+  setSeedMode("random");
+  setMode("cover");
+  state.reference = {
+    id: data.id,
+    title: data.title || "ABC 乐谱",
+    abc: data.abc,
+    seconds: data.seconds || data.duration || undefined,
+  };
+  $("ref-title").textContent = state.reference.title;
+  $("ref-status").textContent = t("detail.yue2RefStatus");
+  $("ref-active").hidden = false;
+  $("ref-shift-row").hidden = false;
+  const full = document.querySelector('input[name="yue2_cot"][value="full"]');
+  if (full) full.checked = true;
+  syncStyleChips();
+  showError("");
+  toast(t("detail.yue2Ready"), "ok");
+}
+
+function consumeYue2Handoff() {
+  const raw = sessionStorage.getItem(YUE2_HANDOFF_KEY);
+  if (!raw) return;
+  sessionStorage.removeItem(YUE2_HANDOFF_KEY);
+  try {
+    const data = JSON.parse(raw);
+    if (data?.abc) applyYue2Handoff(data);
+  } catch { /* ignore malformed handoff */ }
+}
+
+window.addEventListener("studio-yue2-handoff", consumeYue2Handoff);
+
+if ($("btn-render-with-yue2")) {
+  $("btn-render-with-yue2").onclick = async () => {
+    const id = state.activeId;
+    const opts = state.activeDetail?.options;
+    const song = state.activeDetail?.song;
+    if (!id || !opts) return;
+    let abc = "";
+    try {
+      const res = await api(`/api/sessions/${id}/score`);
+      abc = (res?.abc || res?.score || opts.score || "").trim();
+    } catch {
+      abc = (opts.score || "").trim();
+    }
+    // YuE2 native backend rejects scores without a K: header.
+    if (!abc || !/^K:/m.test(abc)) {
+      toast(t("detail.yue2NoScore"), "err");
+      return;
+    }
+    const handoff = {
+      id,
+      title: song?.title || "ABC 乐谱",
+      caption: buildYue2Caption(opts),
+      lyrics: opts.lyrics || "",
+      language: opts.language || "",
+      duration: song?.seconds || opts.duration || 0,
+      seconds: song?.seconds || opts.duration || 0,
+      abc,
+    };
+    if (activeModel() === "yue2") {
+      applyYue2Handoff(handoff);
+      return;
+    }
+    sessionStorage.setItem(YUE2_HANDOFF_KEY, JSON.stringify(handoff));
+    const started = await switchModelTo("yue2");
+    if (!started) sessionStorage.removeItem(YUE2_HANDOFF_KEY);
+  };
+}
 
 $("btn-detail-delete").onclick = async () => {
   if (!state.activeId) return;

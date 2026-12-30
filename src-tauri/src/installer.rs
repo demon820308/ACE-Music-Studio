@@ -4,7 +4,7 @@ use reqwest::header::RANGE;
 use serde::Serialize;
 use sha2::{Digest, Sha256};
 use std::fs::{self, File, OpenOptions};
-use std::io::{BufRead, BufReader, Read, Write};
+use std::io::{BufReader, Read, Write};
 use std::path::{Component, Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
@@ -553,12 +553,121 @@ pub(crate) fn resumable_download(
     Ok(())
 }
 
-/// Runs `acemusic setup` then `acemusic download`, streaming progress lines to the desktop UI.
+fn parse_progress_line(line: &str) -> (Option<f64>, Option<f64>, Option<u64>) {
+    let mut percent = None;
+    if let Some(pos) = line.find('%') {
+        let before = line[..pos].trim_end();
+        let num_str: String = before
+            .chars()
+            .rev()
+            .take_while(|c| c.is_ascii_digit() || *c == '.')
+            .collect::<String>()
+            .chars()
+            .rev()
+            .collect();
+        if let Ok(v) = num_str.parse::<f64>() {
+            if (0.0..=100.0).contains(&v) {
+                percent = Some(v);
+            }
+        }
+    }
+
+    let mut speed_mb_s = None;
+    for (unit, scale) in [
+        ("GiB/s", 1024.0),
+        ("GB/s", 1000.0),
+        ("MiB/s", 1.0),
+        ("MB/s", 1.0),
+        ("KiB/s", 1.0 / 1024.0),
+        ("KB/s", 1.0 / 1000.0),
+        ("B/s", 1.0 / (1024.0 * 1024.0)),
+    ] {
+        if let Some(pos) = line.find(unit) {
+            let before = line[..pos].trim_end();
+            let num_str: String = before
+                .chars()
+                .rev()
+                .take_while(|c| c.is_ascii_digit() || *c == '.')
+                .collect::<String>()
+                .chars()
+                .rev()
+                .collect();
+            if let Ok(v) = num_str.parse::<f64>() {
+                speed_mb_s = Some(v * scale);
+                break;
+            }
+        }
+    }
+
+    // Parse tqdm ETA like "[00:12<00:45, 12.3MB/s]" or "ETA 01:23".
+    let parse_clock = |s: &str| -> Option<u64> {
+        let token: String = s
+            .trim_start()
+            .chars()
+            .take_while(|c| c.is_ascii_digit() || *c == ':')
+            .collect();
+        let parts: Vec<u64> = token
+            .split(':')
+            .filter_map(|p| p.parse::<u64>().ok())
+            .collect();
+        match parts.as_slice() {
+            [m, sec] => Some(m * 60 + sec),
+            [h, m, sec] => Some(h * 3600 + m * 60 + sec),
+            _ => None,
+        }
+    };
+    let eta_sec = line
+        .find('<')
+        .and_then(|i| parse_clock(&line[i + 1..]))
+        .or_else(|| line.find("ETA").and_then(|i| parse_clock(&line[i + 3..])));
+
+    (percent, speed_mb_s, eta_sec)
+}
+
+fn read_progress_lines<R: Read>(stream: R, mut on_line: impl FnMut(&str)) {
+    let mut reader = BufReader::new(stream);
+    let mut buf = Vec::new();
+    let mut byte = [0u8; 1];
+    while let Ok(n) = reader.read(&mut byte) {
+        if n == 0 {
+            break;
+        }
+        if byte[0] == b'\n' || byte[0] == b'\r' {
+            if !buf.is_empty() {
+                let s = String::from_utf8_lossy(&buf);
+                let trimmed = s.trim();
+                if !trimmed.is_empty() {
+                    on_line(trimmed);
+                }
+                buf.clear();
+            }
+        } else {
+            buf.push(byte[0]);
+        }
+    }
+    if !buf.is_empty() {
+        let s = String::from_utf8_lossy(&buf);
+        let trimmed = s.trim();
+        if !trimmed.is_empty() {
+            on_line(trimmed);
+        }
+    }
+}
+
+/// Runs `acemusic setup` (and `download` for flash), streaming progress lines to the desktop UI.
 pub fn setup_runtime_and_models(
     app: &AppHandle,
     cfg: &StudioConfig,
     precision: Option<&str>,
+    model: Option<&str>,
 ) -> Result<(), String> {
+    let target_model = match model.map(str::trim).filter(|s| !s.is_empty()) {
+        None | Some("flash") => "flash",
+        Some("yue2") => "yue2",
+        Some("ace-step-1.5") => "ace-step-1.5",
+        Some("ace-step-1.0") => "ace-step-1.0",
+        Some(other) => return Err(format!("不支持的模型：{other}")),
+    };
     let data_dir = cfg
         .data_dir
         .clone()
@@ -585,17 +694,29 @@ pub fn setup_runtime_and_models(
             .unwrap_or_else(|| "auto".to_string()),
     };
 
-    let explicit_precision = precision
-        .map(str::trim)
-        .filter(|s| !s.is_empty() && *s != "auto");
+    let explicit_precision = if target_model == "flash" {
+        precision
+            .map(str::trim)
+            .filter(|s| !s.is_empty() && *s != "auto")
+    } else {
+        None
+    };
     let python_ready =
         platform::paths::find_studio_python(&data_dir, platform::current_os()).is_some();
 
-    let mut stages = Vec::new();
-    if !python_ready || explicit_precision.is_none() {
-        stages.push(("runtime_setup", "setup", "准备独立 Python 运行环境"));
+    let mut stages: Vec<(String, &'static str, String)> = Vec::new();
+    if target_model != "flash" {
+        stages.push((
+            format!("{target_model}_setup"),
+            "setup",
+            format!("安装 {target_model} 独立运行环境与模型权重"),
+        ));
+    } else {
+        if !python_ready || explicit_precision.is_none() {
+            stages.push(("runtime_setup".to_string(), "setup", "准备独立 Python 运行环境".to_string()));
+        }
+        stages.push(("model_download".to_string(), "download", "下载核心音乐生成模型".to_string()));
     }
-    stages.push(("model_download", "download", "下载核心音乐生成模型"));
 
     for (stage, subcmd, label) in stages {
         emit_progress(
@@ -620,6 +741,9 @@ pub fn setup_runtime_and_models(
             .arg("--source")
             .arg(&effective_source);
 
+        if target_model != "flash" {
+            cmd.arg("--model").arg(target_model);
+        }
         if let Some(prec) = explicit_precision {
             cmd.arg("--precision").arg(prec);
         }
@@ -669,52 +793,46 @@ pub fn setup_runtime_and_models(
         let stderr_thread = std::thread::spawn(move || {
             let mut last_line = String::new();
             if let Some(err_stream) = stderr {
-                let reader = BufReader::new(err_stream);
-                for line in reader.lines().map_while(Result::ok) {
-                    let trimmed = line.trim();
-                    if !trimmed.is_empty() {
-                        last_line = trimmed.to_string();
-                        emit_progress(
-                            &app_clone,
-                            InstallerProgress {
-                                stage: stage_str.clone(),
-                                percent: None,
-                                downloaded_bytes: 0,
-                                total_bytes: None,
-                                speed_mb_s: None,
-                                eta_sec: None,
-                                message: trimmed.to_string(),
-                                done: false,
-                                error: None,
-                            },
-                        );
-                    }
-                }
-            }
-            last_line
-        });
-
-        if let Some(out_stream) = child.stdout.take() {
-            let reader = BufReader::new(out_stream);
-            for line in reader.lines().map_while(Result::ok) {
-                let trimmed = line.trim();
-                if !trimmed.is_empty() {
+                read_progress_lines(err_stream, |trimmed| {
+                    last_line = trimmed.to_string();
+                    let (percent, speed_mb_s, eta_sec) = parse_progress_line(trimmed);
                     emit_progress(
-                        app,
+                        &app_clone,
                         InstallerProgress {
-                            stage: stage.to_string(),
-                            percent: None,
+                            stage: stage_str.clone(),
+                            percent,
                             downloaded_bytes: 0,
                             total_bytes: None,
-                            speed_mb_s: None,
-                            eta_sec: None,
+                            speed_mb_s,
+                            eta_sec,
                             message: trimmed.to_string(),
                             done: false,
                             error: None,
                         },
                     );
-                }
+                });
             }
+            last_line
+        });
+
+        if let Some(out_stream) = child.stdout.take() {
+            read_progress_lines(out_stream, |trimmed| {
+                let (percent, speed_mb_s, eta_sec) = parse_progress_line(trimmed);
+                emit_progress(
+                    app,
+                    InstallerProgress {
+                        stage: stage.to_string(),
+                        percent,
+                        downloaded_bytes: 0,
+                        total_bytes: None,
+                        speed_mb_s,
+                        eta_sec,
+                        message: trimmed.to_string(),
+                        done: false,
+                        error: None,
+                    },
+                );
+            });
         }
 
         let last_err_line = stderr_thread.join().unwrap_or_default();
@@ -780,5 +898,21 @@ mod tests {
         assert_eq!(normalize_version("acemusic 0.2.2"), "0.2.2");
         assert_eq!(normalize_version("v0.3.1"), "0.3.1");
         assert_eq!(normalize_version("0.3.1"), "0.3.1");
+    }
+
+    #[test]
+    fn parses_setup_progress_lines() {
+        let (p, s, e) = parse_progress_line("model.safetensors:  42%|####2     | 1.2G/2.8G [00:18<00:25, 64.5MB/s]");
+        assert_eq!(p, Some(42.0));
+        assert_eq!(s, Some(64.5));
+        assert_eq!(e, Some(25));
+
+        let (p2, s2, e2) = parse_progress_line("Downloading 78.5% at 1.2 GB/s ETA 01:05");
+        assert_eq!(p2, Some(78.5));
+        assert_eq!(s2, Some(1200.0));
+        assert_eq!(e2, Some(65));
+
+        let (p3, s3, e3) = parse_progress_line("Preparing runtime...");
+        assert_eq!((p3, s3, e3), (None, None, None));
     }
 }

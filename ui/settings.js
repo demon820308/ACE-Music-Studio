@@ -2,24 +2,27 @@ import { $, activeModel, state, isWholeSongModel, WHOLE_SONG_MODELS, supportsStr
 import { t } from "/i18n.js";
 import { clearReference, setMode, resolveEngineLoadView } from "/composer.js";
 import { loadLlmConfig } from "/llm.js";
+import { initGuide } from "/guide.js";
 
 export function syncYue2CoverState() {
   const group = $("yue2-plan");
   const direct = $("yue2-direct");
+  const flashLm = $("yue2-flash-lm");
   if (!group || !direct) return;
   const cover = activeModel() === "yue2" && state.mode !== "inspire" && Boolean(state.reference);
   const checked = document.querySelector('input[name="yue2_cot"]:checked');
   if (cover && !direct.disabled) {
-    group.dataset.original = checked?.value || "full";
-    if (checked?.value === "off") {
-      const mel = document.querySelector('input[name="yue2_cot"][value="melody"]');
-      if (mel) mel.checked = true;
+    group.dataset.original = checked?.value || "flash_lm";
+    if (checked?.value === "off" || checked?.value === "flash_lm") {
+      const full = document.querySelector('input[name="yue2_cot"][value="full"]');
+      if (full) full.checked = true;
     }
   } else if (!cover && direct.disabled && group.dataset.original) {
     const prev = document.querySelector(`input[name="yue2_cot"][value="${group.dataset.original}"]`);
     if (prev) prev.checked = true;
   }
   direct.disabled = cover;
+  if (flashLm) flashLm.disabled = cover;
 }
 
 export function syncRetakeVisibility() {
@@ -81,16 +84,20 @@ function syncModelFormUI(info) {
   }
 
   document.querySelectorAll(".flash-only-field").forEach((el) => { el.hidden = whole; });
+  if (whole && $("sampling-preset-hint")) $("sampling-preset-hint").hidden = true;
   const hissyRow = $("hissyfilter-row");
   if (hissyRow) {
     const isFlash = model === "flash";
-    const canHissy = isFlash && Boolean(info?.hissyfilter);
+    const hissyReady = Boolean(info?.hissyfilter) || (info?.readiness === "cold" && state.audioEncoderInstalled === true);
+    const canHissy = isFlash && hissyReady;
+    const addonUnknownCold = info?.readiness === "cold" && state.audioEncoderInstalled === undefined;
     hissyRow.hidden = !isFlash;
     if ($("hissyfilter")) $("hissyfilter").disabled = !canHissy;
-    if ($("hissyfilter-hint")) $("hissyfilter-hint").hidden = canHissy;
+    if ($("hissyfilter-hint")) $("hissyfilter-hint").hidden = canHissy || state.audioEncoderInstalled === true || addonUnknownCold;
   }
   if ($("sampling-table")) $("sampling-table").hidden = whole;
-  if ($("sampling-title")) $("sampling-title").textContent = whole ? "随机种子" : "采样参数";
+  if ($("sampling-title")) $("sampling-title").textContent = whole ? t("ui.j044") : t("ui.h409");
+  $("field-seed")?.classList.toggle("span-full", whole);
   if ($("sampling-subtitle")) $("sampling-subtitle").textContent = "";
 
   syncYue2CoverState();
@@ -164,6 +171,15 @@ export async function refreshStatus() {
     if ($("btn-rail-model")) $("btn-rail-model").title = t("settings.currentModelTitle", { model: `${modelName}${prec}`.trim() });
     syncLoraBadge(info.lora);
     syncModelFormUI(info);
+    if (state.launchDecoderHalf === undefined) {
+      api("/api/launch").then(syncLaunchDecoderHalf).catch(() => {});
+    }
+    if (state.audioEncoderInstalled === undefined) {
+      api("/api/studio/addons/status").then(syncAddonStatus).catch(() => {});
+    }
+    if (info.model === "yue2" && sessionStorage.getItem("yue2_handoff")) {
+      window.dispatchEvent(new CustomEvent("studio-yue2-handoff"));
+    }
     if (isSleeping) {
       $("dot-cover").className = "dot warn";
       $("txt-cover").textContent = "待加载";
@@ -361,33 +377,125 @@ function renderModelPopover(installed) {
   }
 }
 
-async function switchModelFromRail(item, installed) {
-  setModelPopoverOpen(false);
-  if (item.id === activeModel()) return;
+export async function switchModelTo(modelId, installed = null) {
+  if (modelId === activeModel()) return false;
+  const item = MODEL_CATALOG.find((m) => m.id === modelId) || { id: modelId, label: MODEL_LABELS[modelId] || modelId };
   try {
     const launch = launchPlanCache || await api("/api/launch").catch(() => null);
     if (launch?.model_source === "cli") {
       showError("当前以命令行参数固定了模型，需修改启动参数后切换。");
-      return;
+      return false;
     }
     const warn = installed === false ? t("settings.modelNotInstalledWarn", { label: item.label }) : "";
     const ok = await showDialog({
       title: t("settings.switchModelTitle", { label: item.label }),
       message: t("settings.switchModelMsg", { warn }),
     });
-    if (!ok) return;
+    if (!ok) return false;
+    const settings = await api("/api/settings");
     const nextLaunch = { mode: "auto", ...(launch?.saved || {}), model: item.id };
     if (item.id === "ace-step-1.5") {
       nextLaunch.step_lm = nextLaunch.step_lm || "4B";
       nextLaunch.step_vae = nextLaunch.step_vae || "official";
       nextLaunch.step_dit = nextLaunch.step_dit || "xl-sft";
     }
-    await api("/api/settings", { launch: nextLaunch });
+    await api("/api/settings", { models: settings.models, audio: settings.audio, launch: nextLaunch });
     toast(t("settings.switchingModel", { label: item.label }));
     waitForServiceRestart();
+    return true;
   } catch (err) {
     showError(err.message);
+    return false;
   }
+}
+
+const RECOMMENDED_LAUNCH_KEYS = [
+  "precision",
+  "staged",
+  "low_vram",
+  "split_vocab",
+  "audio_vram_gib",
+  "gpu_memory_utilization",
+  "kv_cache_memory_bytes",
+];
+
+function buildCleanLaunchPayload(launchData, overrides = {}) {
+  const saved = launchData?.saved || {};
+  const rec = launchData?.recommended || {};
+  const out = { ...saved };
+  if ((overrides.mode || out.mode) === "manual") {
+    for (const key of RECOMMENDED_LAUNCH_KEYS) {
+      if (out[key] === undefined && rec[key] !== undefined) out[key] = rec[key];
+    }
+  }
+  Object.assign(out, overrides);
+  delete out.runtime;
+  delete out.lora;
+  delete out.lora_scale;
+  return out;
+}
+
+export async function optimizeHighQualityAndRestart({ disableDecoderHalf = false, installAudioEncoder = false, onStatus } = {}) {
+  if (!disableDecoderHalf && !installAudioEncoder) return false;
+  try {
+    let titleKey = "comp.presetHqOptimizeTitle";
+    let msgKey = "comp.presetHqOptimizeMsg";
+    if (disableDecoderHalf && !installAudioEncoder) {
+      titleKey = "comp.presetDisableDecoderHalfTitle";
+      msgKey = "comp.presetDisableDecoderHalfMsg";
+    } else if (!disableDecoderHalf && installAudioEncoder) {
+      titleKey = "comp.installAudioEncoderTitle";
+      msgKey = "comp.installAudioEncoderMsg";
+    }
+    const ok = await showDialog({
+      title: t(titleKey),
+      message: t(msgKey),
+    });
+    if (!ok) return false;
+
+    if (installAudioEncoder) {
+      const snap = await api("/api/studio/addons/audio-encoder", {});
+      if (!snap?.task_id) throw new Error(t("comp.installAudioEncoderFailed"));
+      while (true) {
+        await new Promise((r) => setTimeout(r, 1200));
+        const cur = await api(`/api/studio/tasks/${encodeURIComponent(snap.task_id)}`);
+        if (cur?.label && onStatus) onStatus(cur.label);
+        if (cur?.status === "done") break;
+        if (cur?.status === "error") {
+          throw new Error(cur.error || t("comp.installAudioEncoderFailed"));
+        }
+      }
+      state.audioEncoderInstalled = true;
+    }
+
+    const [settings, launchData] = await Promise.all([
+      api("/api/settings"),
+      api("/api/launch").catch(() => null),
+    ]);
+    const nextLaunch = buildCleanLaunchPayload(
+      launchData,
+      disableDecoderHalf ? { mode: "manual", decoder_half: false } : {}
+    );
+    await api("/api/settings", {
+      models: settings?.models || "",
+      audio: settings?.audio || "",
+      launch: nextLaunch,
+    });
+    const toastKey = disableDecoderHalf && installAudioEncoder
+      ? "comp.presetHqRestarting"
+      : (disableDecoderHalf ? "comp.presetRestartingEngine" : "comp.installAudioEncoderRestarting");
+    toast(t(toastKey), "ok");
+    waitForServiceRestart();
+    return true;
+  } catch (err) {
+    showError(err.message);
+    return false;
+  }
+}
+
+async function switchModelFromRail(item, installed) {
+  setModelPopoverOpen(false);
+  await switchModelTo(item.id, installed);
 }
 
 function setModelPopoverOpen(open) {
@@ -637,140 +745,7 @@ $("btn-lora-insert-trigger").onclick = () => {
   $("lora-status").textContent = "已在风格提示词开头加入触发词 hoppouai, ";
 };
 
-let _logFile = "studio.log";
-let _logLevel = "all";
-let _logEntries = [];
-
-function formatLogSize(bytes) {
-  if (!bytes) return "0 B";
-  if (bytes < 1024) return `${bytes} B`;
-  if (bytes < 1024 * 1024) return `${(bytes / 1024).toFixed(1)} KB`;
-  return `${(bytes / (1024 * 1024)).toFixed(1)} MB`;
-}
-
-function renderLogSources(sources) {
-  const wrap = $("logs-sources");
-  wrap.innerHTML = "";
-  for (const src of sources || []) {
-    const btn = document.createElement("button");
-    btn.type = "button";
-    btn.className = `log-src-btn${src.file === _logFile ? " active" : ""}${src.exists ? "" : " empty"}`;
-    const meta = src.exists ? formatLogSize(src.size) : "未生成";
-    btn.innerHTML = `<span>${src.label}</span><span class="log-src-meta">${meta}</span>`;
-    btn.onclick = () => {
-      _logFile = src.file;
-      loadStudioLogs();
-    };
-    wrap.appendChild(btn);
-  }
-}
-
-function renderLogEntries() {
-  const list = $("logs-list");
-  const filtered = _logLevel === "all"
-    ? _logEntries
-    : _logEntries.filter((e) => e.level === _logLevel);
-
-  const errCount = _logEntries.filter((e) => e.level === "error").length;
-  const warnCount = _logEntries.filter((e) => e.level === "warn").length;
-  $("logs-summary").textContent = t("settings.logsSummary", { total: _logEntries.length, err: errCount, warn: warnCount });
-
-  list.innerHTML = "";
-  if (!filtered.length) {
-    list.innerHTML = `<div class="log-empty">${_logEntries.length ? "当前筛选条件下无记录" : "暂无日志内容"}</div>`;
-    return;
-  }
-
-  const labelMap = { error: "ERROR", warn: "WARN", info: "INFO" };
-  for (const item of filtered) {
-    const row = document.createElement("div");
-    row.className = `log-row is-${item.level}`;
-
-    const head = document.createElement("div");
-    head.className = "log-row-head";
-    const badge = document.createElement("span");
-    badge.className = `log-badge ${item.level}`;
-    badge.textContent = labelMap[item.level] || "INFO";
-    head.appendChild(badge);
-
-    if (item.time) {
-      const ts = document.createElement("span");
-      ts.className = "log-time";
-      ts.textContent = item.time;
-      head.appendChild(ts);
-    }
-
-    const msg = document.createElement("span");
-    msg.className = "log-msg";
-    msg.textContent = item.message;
-    head.appendChild(msg);
-    row.appendChild(head);
-
-    if (item.detail) {
-      const det = document.createElement("details");
-      det.className = "log-detail";
-      const sum = document.createElement("summary");
-      sum.textContent = "查看堆栈 / 详情";
-      const pre = document.createElement("pre");
-      pre.textContent = item.detail;
-      det.appendChild(sum);
-      det.appendChild(pre);
-      row.appendChild(det);
-    }
-    list.appendChild(row);
-  }
-  list.scrollTop = list.scrollHeight;
-}
-
-async function loadStudioLogs() {
-  const list = $("logs-list");
-  list.innerHTML = '<div class="log-empty">加载中...</div>';
-  try {
-    const res = await api(`/api/studio/logs?file=${encodeURIComponent(_logFile)}&lines=200`);
-    renderLogSources(res.sources);
-    _logEntries = res.entries || [];
-    if (!res.exists) {
-      $("logs-summary").textContent = `尚未生成 ${res.file}`;
-      list.innerHTML = `<div class="log-empty">尚未生成 ${res.file}</div>`;
-      return;
-    }
-    renderLogEntries();
-  } catch (err) {
-    $("logs-summary").textContent = "";
-    list.innerHTML = `<div class="log-empty">${t("settings.logsReadFailed", { err: err.message })}</div>`;
-  }
-}
-
-$("btn-logs-open").onclick = () => {
-  openModal("modal-logs");
-  loadStudioLogs();
-};
-$("logs-filters").onclick = (e) => {
-  const btn = e.target.closest(".log-filter-btn");
-  if (!btn) return;
-  _logLevel = btn.dataset.level || "all";
-  for (const b of $("logs-filters").querySelectorAll(".log-filter-btn")) {
-    b.classList.toggle("active", b === btn);
-  }
-  renderLogEntries();
-};
-$("btn-logs-refresh").onclick = loadStudioLogs;
-$("btn-logs-copy").onclick = async () => {
-  try {
-    const filtered = _logLevel === "all"
-      ? _logEntries
-      : _logEntries.filter((e) => e.level === _logLevel);
-    const text = filtered
-      .map((e) => `${e.time ? e.time + " " : ""}[${e.level.toUpperCase()}] ${e.message}${e.detail ? "\n" + e.detail : ""}`)
-      .join("\n");
-    await navigator.clipboard.writeText(text);
-    const btn = $("btn-logs-copy");
-    btn.textContent = "已复制";
-    setTimeout(() => { btn.textContent = "复制"; }, 1200);
-  } catch (err) {
-    showError(t("settings.copyFailed", { err: err.message }));
-  }
-};
+initGuide();
 
 async function applyLora(unload) {
   const applyBtn = $("btn-lora-apply");
@@ -868,6 +843,51 @@ function selectedSettingsModel() {
 function selectedLaunchMode() {
   return document.querySelector('input[name="cfg-launch-mode"]:checked')?.value || "auto";
 }
+function syncLaunchDecoderHalf(launch) {
+  if (!launch) return;
+  state.launchDecoderHalf = Boolean(launch?.applied?.decoder_half);
+  window.dispatchEvent(new Event("studio-launch-updated"));
+}
+function syncAddonStatus(status) {
+  if (!status) return;
+  state.audioEncoderInstalled = Boolean(status.audio_encoder);
+  if (state.modelInfo) syncModelFormUI(state.modelInfo);
+  window.dispatchEvent(new Event("studio-launch-updated"));
+}
+function syncLaunchPresetUI() {
+  const row = $("cfg-launch-preset-row");
+  if (!row) return;
+  const mlx = launchPlanCache?.recommended?.runtime === "mlx";
+  row.hidden = mlx;
+  const low = Boolean($("cfg-low-vram")?.checked);
+  const split = Boolean($("cfg-split-vocab")?.checked);
+  const half = Boolean($("cfg-decoder-half")?.checked);
+  const active = (low && split && half) ? "low_vram" : (!half ? "high_quality" : null);
+  document.querySelectorAll("[data-launch-preset]").forEach((btn) => {
+    const on = btn.dataset.launchPreset === active;
+    btn.classList.toggle("on", on);
+    btn.setAttribute("aria-pressed", String(on));
+  });
+}
+function applyLaunchPreset(key) {
+  const manualRadio = document.querySelector('input[name="cfg-launch-mode"][value="manual"]');
+  if (manualRadio && !manualRadio.checked) {
+    manualRadio.checked = true;
+    syncLaunchModeUI();
+  }
+  if (key === "low_vram") {
+    $("cfg-low-vram").checked = true;
+    $("cfg-split-vocab").checked = true;
+    $("cfg-decoder-half").checked = true;
+    $("cfg-audio-vram").disabled = false;
+    if (!$("cfg-audio-vram").value) {
+      $("cfg-audio-vram").value = String(launchPlanCache?.recommended?.audio_vram_gib ?? 4);
+    }
+  } else if (key === "high_quality") {
+    $("cfg-decoder-half").checked = false;
+  }
+  syncLaunchPresetUI();
+}
 function fillManualFields(choices) {
   $("cfg-precision").value = choices.precision ?? "";
   $("cfg-staged").value = String(choices.staged ?? true);
@@ -878,6 +898,7 @@ function fillManualFields(choices) {
   $("cfg-gpu-util").value = choices.gpu_memory_utilization ?? "";
   $("cfg-kv-mib").value = choices.kv_cache_memory_bytes ? String(choices.kv_cache_memory_bytes / (1024 * 1024)) : "";
   $("cfg-audio-vram").disabled = !$("cfg-low-vram").checked;
+  syncLaunchPresetUI();
 }
 function syncLaunchModeUI() {
   const isManual = selectedLaunchMode() === "manual";
@@ -893,6 +914,7 @@ function syncLaunchModeUI() {
   $("cfg-manual-fieldset").disabled = !isManual;
   if (isManual) $("cfg-audio-vram").disabled = !$("cfg-low-vram").checked;
   syncCfgPrecisionHint();
+  syncLaunchPresetUI();
 }
 function syncModelSectionUI() {
   const model = selectedSettingsModel();
@@ -1014,14 +1036,17 @@ export async function openSettingsModal(expandLlm = false) {
   if ($("llm-settings-details")) $("llm-settings-details").open = Boolean(expandLlm);
   loadLlmConfig();
   try {
-    const [cfg, launch, info, installed, precisions] = await Promise.all([
+    const [cfg, launch, info, installed, precisions, addonStatus] = await Promise.all([
       api("/api/settings"),
       api("/api/launch"),
       api("/api/info").catch(() => null),
       api("/api/models/installed").catch(() => null),
       api("/api/studio/models/precisions").catch(() => null),
+      api("/api/studio/addons/status").catch(() => null),
     ]);
     launchPlanCache = launch;
+    syncLaunchDecoderHalf(launch);
+    syncAddonStatus(addonStatus);
     reportLaunchIssues(launch);
     renderRuntimeSummary(info, launch);
     renderInstalledBadges(installed);
@@ -1121,7 +1146,13 @@ if ($("btn-cfg-precision-download")) {
 }
 $("cfg-low-vram").onchange = () => {
   $("cfg-audio-vram").disabled = !$("cfg-low-vram").checked;
+  syncLaunchPresetUI();
 };
+if ($("cfg-split-vocab")) $("cfg-split-vocab").onchange = syncLaunchPresetUI;
+if ($("cfg-decoder-half")) $("cfg-decoder-half").onchange = syncLaunchPresetUI;
+document.querySelectorAll("[data-launch-preset]").forEach((btn) => {
+  btn.addEventListener("click", () => applyLaunchPreset(btn.dataset.launchPreset));
+});
 
 $("btn-settings-save").onclick = async () => {
   if (selectedSettingsModel() === "flash" && selectedLaunchMode() === "manual" && !$("cfg-vllm-row").hidden) {

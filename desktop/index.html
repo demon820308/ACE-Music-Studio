@@ -23,6 +23,13 @@
           <button id="tabSettings" class="tab-btn" type="button" data-i18n="tabs.settings">设置与维护</button>
         </nav>
         <span id="appVersionBadge" class="version-badge hidden"></span>
+        <select id="activeModelSelect" class="lang-select" aria-label="生成模型" data-i18n-aria-label="model.aria">
+          <option value="flash">ACE Music V1 Flash</option>
+          <option value="yue2">YuE2</option>
+          <option value="ace-step-1.5">ACE-Step 1.5</option>
+          <option value="ace-step-1.0">ACE-Step 1.0</option>
+        </select>
+        <button id="installActiveModelBtn" class="primary hidden" type="button" data-i18n="model.download">下载</button>
         <select id="langSelect" class="lang-select" aria-label="界面语言" data-i18n-aria-label="lang.aria">
           <option value="zh-CN">中文</option>
           <option value="en-US">English</option>
@@ -38,13 +45,30 @@
       <div class="card">
         <div class="card-header">
           <h2 class="card-title" data-i18n="dir.title">数据与模型目录</h2>
-          <span id="diskMeta" class="card-sub" data-i18n="dir.diskDefault">建议剩余空间 ≥ 40 GB</span>
         </div>
-        <div class="row">
-          <input id="dirInput" type="text" placeholder="选择存放模型与作品的目录（可直接指向已有 ACE-Music 文件夹）" data-i18n-placeholder="dir.placeholder" style="flex:1" />
-          <button id="browseBtn" type="button" data-i18n="dir.browse">浏览目录</button>
-          <button id="saveDirBtn" type="button" data-i18n="dir.apply">应用路径</button>
-          <button id="openDirBtn" type="button" data-i18n="dir.open">打开目录</button>
+        <div class="field">
+          <div class="card-header">
+            <label for="dirInput" data-i18n="dir.dataLabel">数据目录（引擎 / 运行时 / 作品）</label>
+            <span id="diskMeta" class="card-sub" data-i18n="dir.diskDefault">建议剩余空间 ≥ 40 GB</span>
+          </div>
+          <div class="row">
+            <input id="dirInput" type="text" placeholder="选择存放模型与作品的目录（可直接指向已有 ACE-Music 文件夹）" data-i18n-placeholder="dir.placeholder" style="flex:1" />
+            <button id="browseBtn" type="button" data-i18n="dir.browse">浏览目录</button>
+            <button id="saveDirBtn" type="button" data-i18n="dir.apply">应用路径</button>
+            <button id="openDirBtn" type="button" data-i18n="dir.open">打开目录</button>
+          </div>
+        </div>
+        <div class="field">
+          <div class="card-header">
+            <label for="setupModelsDirInput" data-i18n="dir.modelsLabel">模型目录（模型权重）</label>
+            <span id="modelsDiskMeta" class="card-sub" data-i18n="dir.diskDefault">建议剩余空间 ≥ 40 GB</span>
+          </div>
+          <div class="row">
+            <input id="setupModelsDirInput" type="text" placeholder="选择存放模型权重的文件夹（默认位于数据目录下的 models）" data-i18n-placeholder="modelsDir.placeholder" style="flex:1" />
+            <button id="setupBrowseModelsDirBtn" type="button" data-i18n="modelsDir.browse">浏览目录</button>
+            <button id="setupSwitchModelsDirBtn" type="button" data-i18n="dir.switchOnly">仅切换</button>
+            <button id="setupOpenModelsDirBtn" type="button" data-i18n="modelsDir.open">打开目录</button>
+          </div>
         </div>
         <div id="pathWarnings" class="notice warn hidden"></div>
       </div>
@@ -100,6 +124,7 @@
           </div>
           <div class="row">
             <button id="installEngineBtn" type="button" data-i18n="btn.installEngine">下载 / 更新引擎</button>
+            <button id="installYue2Btn" type="button" data-i18n="btn.installYue2">安装 YuE2</button>
             <button id="installModelsBtn" class="primary" type="button" data-i18n="btn.installModels">安装运行时与模型</button>
           </div>
         </div>
@@ -127,6 +152,7 @@
         <div class="row">
           <input id="modelsDirInput" type="text" placeholder="选择存放模型权重的文件夹（默认位于数据目录下的 models）" data-i18n-placeholder="modelsDir.placeholder" style="flex:1" />
           <button id="browseModelsDirBtn" type="button" data-i18n="modelsDir.browse">浏览目录</button>
+          <button id="switchModelsDirBtn" type="button" data-i18n="dir.switchOnly">仅切换</button>
           <button id="moveModelsDirBtn" class="primary" type="button" data-i18n="modelsDir.apply">应用并移动</button>
           <button id="openModelsDirBtn" type="button" data-i18n="modelsDir.open">打开目录</button>
         </div>
@@ -181,6 +207,7 @@
           </div>
         </div>
 
+        <div id="nonFlashLaunchNotice" class="notice hidden"></div>
         <div class="launch-modes" id="launchModes">
           <label class="launch-radio">
             <input type="radio" name="launchMode" value="auto" checked />

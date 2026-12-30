@@ -51,8 +51,8 @@
         <button type="button" class="rail-btn" id="btn-lora-open" title="LoRA 挂载" data-i18n-title="ui.h026">
           <span class="rail-ico"><svg width="16" height="16" viewBox="0 0 24 24" fill="currentColor"><path d="M13 2 4 14h7l-1 8 10-12h-7l0-8Z"/></svg><span class="rail-badge-dot" id="dot-lora-active" hidden></span></span><span class="rail-lbl" data-i18n="ui.h026">LoRA 挂载</span>
         </button>
-        <button type="button" class="rail-btn" id="btn-logs-open" title="运行日志" data-i18n-title="ui.h399">
-          <span class="rail-ico"><svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8z"/><polyline points="14 2 14 8 20 8"/><line x1="8" y1="13" x2="16" y2="13"/><line x1="8" y1="17" x2="16" y2="17"/></svg></span><span class="rail-lbl" data-i18n="ui.h399">运行日志</span>
+        <button type="button" class="rail-btn" id="btn-guide-open" title="使用说明" data-i18n-title="guide.title">
+          <span class="rail-ico"><svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M2 3h6a4 4 0 0 1 4 4v14a3 3 0 0 0-3-3H2z"/><path d="M22 3h-6a4 4 0 0 0-4 4v14a3 3 0 0 1 3-3h7z"/></svg></span><span class="rail-lbl" data-i18n="guide.title">使用说明</span>
         </button>
         <button type="button" class="rail-btn" id="btn-settings-open" title="系统设置" data-i18n-title="ui.h361">
           <span class="rail-ico"><svg width="16" height="16" viewBox="0 0 24 24" fill="currentColor"><path d="M19.14 12.94c.04-.31.06-.63.06-.94s-.02-.63-.06-.94l2.03-1.58a.5.5 0 0 0 .12-.64l-1.92-3.32a.5.5 0 0 0-.6-.22l-2.39.96a7.2 7.2 0 0 0-1.63-.94l-.36-2.54a.5.5 0 0 0-.49-.42h-3.84a.5.5 0 0 0-.49.42l-.36 2.54c-.58.23-1.13.55-1.63.94l-2.39-.96a.5.5 0 0 0-.6.22L2.7 8.84a.5.5 0 0 0 .12.64l2.03 1.58c-.04.31-.06.63-.06.94s.02.63.06.94L2.82 14.52a.5.5 0 0 0-.12.64l1.92 3.32c.13.22.39.3.6.22l2.39-.96c.5.39 1.05.71 1.63.94l.36 2.54c.04.24.25.42.49.42h3.84c.24 0 .45-.18.49-.42l.36-2.54c.58-.23 1.13-.55 1.63-.94l2.39.96c.22.08.47 0 .6-.22l1.92-3.32a.5.5 0 0 0-.12-.64l-2.03-1.58ZM12 15.5a3.5 3.5 0 1 1 0-7 3.5 3.5 0 0 1 0 7Z"/></svg></span><span class="rail-lbl" data-i18n="ui.h361">系统设置</span>
@@ -218,8 +218,8 @@
           <div class="retake-launcher-card" id="retake-launcher-card" hidden>
             <div class="retake-launcher-desc" data-i18n="ui.h189">宽屏精剪支持 1x–16x 波形缩放、左右拖拽手柄、歌词逐句点选和实时 A/B 对比。</div>
             <div class="retake-launcher-btns">
-              <button type="button" class="pill-btn primary" id="btn-retake-open-modal-clone" data-i18n="ui.h230">打开宽屏精剪 · 同曲克隆修错字</button>
-              <button type="button" class="pill-btn" id="btn-retake-open-modal-ai" data-i18n="ui.h015">AI 局部重绘 (Retake)</button>
+              <button type="button" class="pill-btn primary" id="btn-retake-open-modal-ai" data-i18n="ui.h015">AI 局部重绘 (Retake)</button>
+              <button type="button" class="pill-btn" id="btn-retake-open-modal-clone" data-i18n="ui.h230">打开宽屏精剪 · 同曲克隆修错字</button>
               <button type="button" class="pill-btn" id="btn-retake-open-modal-slice" data-i18n="ui.h124">切分轨 / 导出参考音频</button>
             </div>
           </div>
@@ -366,6 +366,10 @@
                   </button>
                 </div>
                 <div class="ref-analysis-summary" id="ref-analysis-summary" hidden></div>
+                <div class="meter-warn-bar compact" id="ref-meter-warn" hidden>
+                  <span class="meter-warn-text" id="ref-meter-text"></span>
+                  <button type="button" class="pill-btn sm" id="btn-ref-normalize-meter"></button>
+                </div>
                 <div class="ref-wave-bars" id="ref-wave" aria-hidden="true"></div>
               </div>
             </div>
@@ -386,26 +390,19 @@
                 <button type="button" class="icon-mini-btn" id="btn-lyrics-redo" hidden title="重做歌词修改" data-i18n-title="ui.h411">
                   <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="m15 14 5-5-5-5"/><path d="M20 9H9.5A5.5 5.5 0 0 0 4 14.5A5.5 5.5 0 0 0 9.5 20H13"/></svg>
                 </button>
+                <span class="lyric-tags-tools">
+                  <button type="button" class="lyric-tool-icon-btn" id="btn-lyrics-upload" data-tooltip="上传歌词" aria-label="上传歌词" data-i18n-tooltip="comp.lyricsUpload" data-i18n-aria-label="comp.lyricsUpload">
+                    <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round"><path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"/><polyline points="17 8 12 3 7 8"/><line x1="12" y1="3" x2="12" y2="15"/></svg>
+                  </button>
+                  <input type="file" id="file-lyrics-upload" accept=".txt,.lrc,.srt,.vtt,.ass,.ssa,.md,text/plain" hidden>
+                  <button type="button" class="lyric-tool-icon-btn" id="btn-lyrics-format" data-tooltip="转为模型格式" aria-label="转为模型格式" data-i18n-tooltip="comp.lyricsFormat" data-i18n-aria-label="comp.lyricsFormat">
+                    <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round"><path d="M4 6h10"/><path d="M4 12h16"/><path d="M4 18h7"/><path d="m15 16 2 2 4-4"/></svg>
+                  </button>
+                  <button type="button" class="lyric-tool-icon-btn" id="btn-lyrics-optimize" data-tooltip="优化演唱标签" aria-label="优化演唱标签" data-i18n-tooltip="comp.lyricsOptimizeTags" data-i18n-aria-label="comp.lyricsOptimizeTags">
+                    <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round"><path d="M12 3l1.6 4.8L18.4 9.4l-4.8 1.6L12 15.8l-1.6-4.8L5.6 9.4l4.8-1.6L12 3z"/><path d="M19 16l.8 2.2L22 19l-2.2.8L19 22l-.8-2.2L16 19l2.2-.8L19 16z"/></svg>
+                  </button>
+                </span>
               </div>
-            </div>
-            <div class="mini-tags" id="lyric-tags">
-              <button type="button" class="mini-tag" data-insert="[Intro]">Intro</button>
-              <button type="button" class="mini-tag" data-insert="[Verse]">Verse</button>
-              <button type="button" class="mini-tag" data-insert="[Chorus]">Chorus</button>
-              <button type="button" class="mini-tag" data-insert="[Bridge]">Bridge</button>
-              <button type="button" class="mini-tag" data-insert="[Outro]">Outro</button>
-              <span class="lyric-tags-tools">
-                <button type="button" class="lyric-tool-icon-btn" id="btn-lyrics-upload" data-tooltip="上传歌词" aria-label="上传歌词" data-i18n-tooltip="comp.lyricsUpload" data-i18n-aria-label="comp.lyricsUpload">
-                  <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round"><path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"/><polyline points="17 8 12 3 7 8"/><line x1="12" y1="3" x2="12" y2="15"/></svg>
-                </button>
-                <input type="file" id="file-lyrics-upload" accept=".txt,.lrc,.srt,.vtt,.ass,.ssa,.md,text/plain" hidden>
-                <button type="button" class="lyric-tool-icon-btn" id="btn-lyrics-format" data-tooltip="转为模型格式" aria-label="转为模型格式" data-i18n-tooltip="comp.lyricsFormat" data-i18n-aria-label="comp.lyricsFormat">
-                  <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round"><path d="M4 6h10"/><path d="M4 12h16"/><path d="M4 18h7"/><path d="m15 16 2 2 4-4"/></svg>
-                </button>
-                <button type="button" class="lyric-tool-icon-btn" id="btn-lyrics-optimize" data-tooltip="优化演唱标签" aria-label="优化演唱标签" data-i18n-tooltip="comp.lyricsOptimizeTags" data-i18n-aria-label="comp.lyricsOptimizeTags">
-                  <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round"><path d="M12 3l1.6 4.8L18.4 9.4l-4.8 1.6L12 15.8l-1.6-4.8L5.6 9.4l4.8-1.6L12 3z"/><path d="M19 16l.8 2.2L22 19l-2.2.8L19 22l-.8-2.2L16 19l2.2-.8L19 16z"/></svg>
-                </button>
-              </span>
             </div>
             <div class="lyrics-editor-wrap">
               <textarea id="lyrics" rows="8" placeholder="输入歌词，点击上方标签插入段落；留空或 [Instrumental] 生成纯音乐" data-i18n-placeholder="ui.h398"></textarea>
@@ -446,9 +443,6 @@
               <div class="head-links">
                 <button type="button" class="link-btn" id="btn-restyle-prompt" title="打开弹窗，使用 AI 改写演唱者、曲风、情绪、配器等风格提示词" data-i18n-title="comp.restyleBtnTitle" data-i18n="comp.restyleBtn">AI 换风格</button>
                 <button type="button" class="link-btn" id="btn-optimize-style" title="使用 AI 优化风格提示词，减少齿音毛刺、湿混响与塑料感" data-i18n-title="comp.optimizeStyleTitle" data-i18n="comp.optimizeStyle">AI 优化提示词</button>
-                <input type="file" id="inputs-file" accept=".json,application/json" hidden>
-                <button type="button" class="link-btn" id="btn-import-inputs" title="导入表单 JSON" data-i18n-title="ui.h194" data-i18n="ui.h190">导入</button>
-                <button type="button" class="link-btn" id="btn-export-inputs" title="导出当前输入 JSON" data-i18n-title="ui.h196" data-i18n="ui.h195">导出</button>
                 <button type="button" class="link-btn" id="btn-reset-form" data-i18n="ui.h325">清空</button>
               </div>
             </div>
@@ -460,20 +454,6 @@
                 <div class="skeleton-bar" style="width:48%;"></div>
               </div>
               <div class="slash-menu" id="caption-slash-menu" role="listbox" aria-label="LoRA 触发词" hidden data-i18n-aria-label="ui.h029"></div>
-            </div>
-            <div class="chips-scroll-wrap">
-              <button type="button" class="chips-nav-btn left" id="style-chips-prev" aria-label="向左滚动" hidden><svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round"><path d="m15 18-6-6 6-6"/></svg></button>
-              <div class="mini-tags" id="style-chips">
-                <button type="button" class="mini-tag lora-trigger-chip" id="chip-lora-hoppouai" data-trigger="hoppouai" title="HoppouAI Flash LM LoRA 触发词（也可在输入框打 / 呼出）" hidden data-i18n-title="ui.h025">⚡ hoppouai</button>
-                <button type="button" class="mini-tag" data-tag="古风史诗" data-i18n="ui.h153">古风史诗</button>
-                <button type="button" class="mini-tag" data-tag="流行抒情" data-i18n="ui.h318">流行抒情</button>
-                <button type="button" class="mini-tag" data-tag="赛博电子" data-i18n="ui.h395">赛博电子</button>
-                <button type="button" class="mini-tag" data-tag="国风说唱" data-i18n="ui.h170">国风说唱</button>
-                <button type="button" class="mini-tag" data-tag="电影配乐" data-i18n="ui.h345">电影配乐</button>
-                <button type="button" class="mini-tag" data-tag="摇滚现场" data-i18n="ui.h256">摇滚现场</button>
-                <button type="button" class="mini-tag" data-tag="R&B">R&amp;B</button>
-              </div>
-              <button type="button" class="chips-nav-btn right" id="style-chips-next" aria-label="向右滚动" hidden><svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round"><path d="m9 18 6-6-6-6"/></svg></button>
             </div>
             <div class="box-resize-handle" data-resize-target="caption" data-tooltip="拖动调整大小"></div>
           </div>
@@ -545,10 +525,28 @@
             <span class="muted" id="sampling-subtitle" hidden></span>
           </summary>
           <div class="adv-body">
+            <div class="sampling-preset-bar flash-only-field" id="sampling-preset-bar">
+              <span class="muted" style="font-size:12px;" data-i18n="comp.qualityPreset">音质预设</span>
+              <span class="seed-acts" role="group" data-i18n-aria-label="comp.qualityPreset" aria-label="音质预设">
+                <button type="button" class="seed-mode-btn" data-sampling-preset="low_vram" aria-pressed="false" data-i18n="comp.presetLowVram" data-i18n-title="comp.presetLowVramTitle" title="16 步 · 16 帧 · CFG 1.0 · 关闭去嘶声（省显存、速度更快）">省显存</button>
+                <button type="button" class="seed-mode-btn" data-sampling-preset="high_quality" aria-pressed="false" data-i18n="comp.presetHighQuality" data-i18n-title="comp.presetHighQualityTitle" title="28 步 · 32 帧 · CFG 1.8 · 去嘶声 0.30（细节更清晰、底噪更少）">高音质</button>
+              </span>
+            </div>
+            <div class="preset-hint" id="sampling-preset-hint" hidden></div>
             <div class="grid-2">
-              <div class="field">
-                <label for="seed" data-i18n="ui.h034">Seed (-1 随机)</label>
-                <input type="number" id="seed" min="-1" value="-1">
+              <div class="field" id="field-seed">
+                <div class="field-head">
+                  <label for="seed" data-i18n="comp.seedLabel">种子</label>
+                  <span class="seed-acts" role="group" aria-label="种子模式" data-i18n-aria-label="comp.seedModeAria">
+                    <button type="button" class="seed-mode-btn on" data-seed-mode="random" aria-pressed="true" data-i18n="comp.seedRandom" data-i18n-title="comp.seedRandomTitle" title="每次生成随机新种子">随机</button>
+                    <button type="button" class="seed-mode-btn" data-seed-mode="fixed" aria-pressed="false" data-i18n="comp.seedFixed" data-i18n-title="comp.seedFixedTitle" title="固定使用当前种子">固定</button>
+                    <button type="button" class="seed-mode-btn" data-seed-mode="inc" aria-pressed="false" data-i18n="comp.seedInc" data-i18n-title="comp.seedIncTitle" title="每次生成后自动 +1">递增</button>
+                  </span>
+                </div>
+                <div class="seed-input-wrap">
+                  <input type="number" id="seed" min="0" step="1" placeholder="每次随机" data-i18n-placeholder="comp.seedPlaceholderRandom">
+                  <button type="button" class="seed-roll-btn" id="btn-seed-roll" title="立即随机一个新种子" data-i18n-title="comp.seedRollTitle">🎲</button>
+                </div>
               </div>
               <div class="field flash-only-field">
                 <label for="concurrency" data-i18n="ui.h211">并发数 (1-4)</label>
@@ -591,7 +589,10 @@
                   <span id="hissyfilter-val" class="muted" style="font-size:11px;">关闭</span>
                 </label>
                 <input type="range" id="hissyfilter" min="0" max="1" step="0.05" value="0">
-                <div class="muted" id="hissyfilter-hint" style="font-size:11px;margin-top:2px;" data-i18n="comp.hissyHint">需先安装 acemusic setup --audio-encoder</div>
+                <div class="hissy-hint-row" id="hissyfilter-hint" hidden>
+                  <span data-i18n="comp.hissyHint">未安装去嘶声滤镜组件</span>
+                  <button type="button" class="preset-action-btn" id="btn-hissy-install" data-i18n="comp.installAudioEncoderBtn">一键安装</button>
+                </div>
               </div>
               <div class="field flash-only-field" style="display:flex;align-items:flex-end;">
                 <button type="button" class="pill-btn sm" id="btn-sampling-reset" style="width:100%;" data-i18n="ui.h423">重置采样参数</button>
@@ -634,7 +635,8 @@
       <div class="generate-area">
         <div class="output-mode-row" id="output-mode-row">
           <div class="seg-choice-group" id="yue2-plan" hidden>
-            <label class="radio-pill"><input type="radio" name="yue2_cot" value="full" checked><span data-i18n="ui.h276">旋律+和弦</span></label>
+            <label class="radio-pill"><input type="radio" name="yue2_cot" value="flash_lm" id="yue2-flash-lm" checked><span data-i18n="ui.yue2FlashLm">Flash 作曲</span></label>
+            <label class="radio-pill"><input type="radio" name="yue2_cot" value="full"><span data-i18n="ui.h276">旋律+和弦</span></label>
             <label class="radio-pill"><input type="radio" name="yue2_cot" value="melody"><span data-i18n="ui.h071">仅旋律</span></label>
             <label class="radio-pill"><input type="radio" name="yue2_cot" value="off" id="yue2-direct"><span data-i18n="ui.h277">无 ABC</span></label>
           </div>
@@ -785,6 +787,7 @@
           <div class="detail-create-menu" id="detail-create-menu">
             <button type="button" class="ctx-item" id="detail-cover-btn"><svg width="14" height="14" viewBox="0 0 24 24" fill="currentColor"><path d="M12 14a3 3 0 0 0 3-3V6a3 3 0 0 0-6 0v5a3 3 0 0 0 3 3Zm5-3a1 1 0 1 1 2 0 7 7 0 0 1-6 6.92V21h3a1 1 0 1 1 0 2H8a1 1 0 1 1 0-2h3v-3.08A7 7 0 0 1 5 11a1 1 0 1 1 2 0 5 5 0 0 0 10 0Z"/></svg><span data-i18n="ui.h342">用于翻唱</span></button>
             <button type="button" class="ctx-item" id="btn-reuse-inputs"><svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M3 12a9 9 0 0 1 15-6.7L21 8"/><path d="M21 3v5h-5"/><path d="M21 12a9 9 0 0 1-15 6.7L3 16"/><path d="M3 21v-5h5"/></svg><span data-i18n="ui.h114">再创作 (复用输入)</span></button>
+            <button type="button" class="ctx-item" id="btn-render-with-yue2"><svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M9 18V5l12-2v13"/><circle cx="6" cy="18" r="3"/><circle cx="18" cy="16" r="3"/></svg><span data-i18n="detail.renderWithYue2">送 YuE2 渲染</span></button>
             <button type="button" class="ctx-item" id="btn-score-open"><svg width="14" height="14" viewBox="0 0 24 24" fill="currentColor"><path d="M12 3v10.55A4 4 0 1 0 14 17V7h4V3h-6Z"/></svg><span data-i18n="ui.h300">查看乐谱</span></button>
             <button type="button" class="ctx-item" id="btn-detail-stems"><svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><path d="M4 12h2m3-5v10m4-14v18m4-13v8m3-5v2"/></svg><span data-i18n="ui.h250">提取分轨</span></button>
             <button type="button" class="ctx-item" id="btn-song-prompt-save"><svg width="14" height="14" viewBox="0 0 24 24" fill="currentColor"><path d="M6 3h12a2 2 0 0 1 2 2v16l-8-4-8 4V5a2 2 0 0 1 2-2Z"/></svg><span data-i18n="ui.h185">存为词库</span></button>
@@ -1135,28 +1138,23 @@
     </div>
   </div>
 
-  <div class="modal-backdrop" id="modal-logs">
-    <div class="modal-card logs-modal-card">
+  <div class="modal-backdrop" id="modal-guide">
+    <div class="modal-card guide-modal-card">
       <div class="modal-head">
-        <h3 data-i18n="ui.h399">运行日志</h3>
+        <h3 data-i18n="guide.title">使用说明</h3>
         <button type="button" class="circle-btn modal-close" aria-label="关闭" data-i18n-aria-label="ui.h111"><svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round"><path d="M18 6 6 18M6 6l12 12"/></svg></button>
       </div>
       <div class="modal-body">
-        <div class="log-sources" id="logs-sources"></div>
-        <div class="log-toolbar">
-          <div class="log-filters" id="logs-filters">
-            <button type="button" class="log-filter-btn active" data-level="all" data-i18n="ui.h107">全部</button>
-            <button type="button" class="log-filter-btn" data-level="error" data-i18n="ui.h429">错误</button>
-            <button type="button" class="log-filter-btn" data-level="warn" data-i18n="ui.h382">警告</button>
-            <button type="button" class="log-filter-btn" data-level="info" data-i18n="ui.h099">信息</button>
-          </div>
-          <span class="muted" id="logs-summary"></span>
+        <div class="guide-tabs" id="guide-tabs" role="tablist">
+          <button type="button" class="guide-tab-btn active" data-tab="models" role="tab" aria-selected="true" data-i18n="guide.tabModels">模型与选择</button>
+          <button type="button" class="guide-tab-btn" data-tab="lyrics" role="tab" aria-selected="false" data-i18n="guide.tabLyrics">歌词与标签</button>
+          <button type="button" class="guide-tab-btn" data-tab="yue2" role="tab" aria-selected="false" data-i18n="guide.tabYue2">YuE2 技巧</button>
+          <button type="button" class="guide-tab-btn" data-tab="workflow" role="tab" aria-selected="false" data-i18n="guide.tabWorkflow">进阶与调优</button>
         </div>
-        <div class="log-list" id="logs-list" data-i18n="ui.h139">加载中...</div>
+        <div class="guide-content" id="guide-content"></div>
       </div>
       <div class="modal-foot">
-        <button type="button" class="pill-btn" id="btn-logs-copy" data-i18n="ui.h176">复制</button>
-        <button type="button" class="pill-btn primary" id="btn-logs-refresh" data-i18n="ui.h137">刷新</button>
+        <button type="button" class="pill-btn primary modal-close" data-i18n="ui.h111">关闭</button>
       </div>
     </div>
   </div>
@@ -1282,6 +1280,14 @@
                 <div class="lr-title" data-i18n="ui.h379">自己选择</div>
               </div>
             </label>
+          </div>
+
+          <div class="launch-preset-bar" id="cfg-launch-preset-row">
+            <span class="muted" style="font-size:12px;" data-i18n="cfg.launchPreset">快速预设</span>
+            <span class="seed-acts" role="group" data-i18n-aria-label="cfg.launchPreset" aria-label="快速预设">
+              <button type="button" class="seed-mode-btn" data-launch-preset="low_vram" aria-pressed="false" data-i18n="comp.presetLowVram" data-i18n-title="cfg.launchPresetLowVramTitle" title="开启低显存模式、词表拆分与半精度解码器">省显存</button>
+              <button type="button" class="seed-mode-btn" data-launch-preset="high_quality" aria-pressed="false" data-i18n="comp.presetHighQuality" data-i18n-title="cfg.launchPresetHighQualityTitle" title="关闭半精度解码器以提升音质（保留当前精度与低显存设置）">高音质</button>
+            </span>
           </div>
 
           <fieldset id="cfg-manual-fieldset" class="launch-fieldset" disabled>
@@ -1454,6 +1460,10 @@
         <button type="button" class="pill-btn" id="btn-apply-abc" data-i18n="ui.h212">应用 ABC</button>
         <button type="button" class="pill-btn" id="btn-score-retake" data-i18n="ui.h076">从播放头重绘</button>
         <button type="button" class="pill-btn primary" id="btn-score-audio" data-i18n="ui.h078">以此乐谱生成翻唱</button>
+      </div>
+      <div class="meter-warn-bar" id="score-meter-banner" hidden>
+        <span class="meter-warn-text" id="score-meter-text"></span>
+        <button type="button" class="pill-btn sm" id="btn-score-normalize-meter"></button>
       </div>
       <div class="score-views">
         <div class="sheet-wrap" id="sheet-view">
@@ -1758,7 +1768,7 @@
               <button type="button" class="circle-btn sm" id="btn-retake-play" title="播放/暂停选区 (Space)" data-i18n-title="ui.h260">▶</button>
               <button type="button" class="mini-pill" id="btn-retake-loop" title="循环试听当前选区" data-i18n-title="ui.h224" data-i18n="ui.h223">循环: 关</button>
               <button type="button" class="mini-pill active" id="btn-retake-snap" title="吸附到波形方块边界（拖动时按住 Alt 可临时自由微调）" data-i18n-title="ui.h162" data-i18n="ui.h161">吸附: 开</button>
-              <span class="retake-mark-clone" id="retake-mark-clone">
+              <span class="retake-mark-clone" id="retake-mark-clone" hidden>
                 <span class="retake-mark-group dst">
                   <span class="retake-mark-lbl"><span class="dot-tag dst"></span>坏段</span>
                   <button type="button" class="mini-pill" id="btn-mark-dst-in" title="将当前播放位置设为坏段起点" data-i18n-title="ui.h200" data-i18n="ui.h038">[ 起点</button>
@@ -1772,7 +1782,7 @@
                   <button type="button" class="mini-pill retake-lock-btn" id="btn-lock-src" title="锁定好段，防止误操作" data-i18n-title="ui.h428">🔓</button>
                 </span>
               </span>
-              <span class="retake-mark-single" id="retake-mark-single" hidden>
+              <span class="retake-mark-single" id="retake-mark-single">
                 <button type="button" class="mini-pill" id="btn-retake-mark-in" title="将当前播放位置设为选区起点 (快捷键 [)" data-i18n-title="ui.h204" data-i18n="ui.h037">[ 设起点</button>
                 <button type="button" class="mini-pill" id="btn-retake-mark-out" title="将当前播放位置设为选区终点 (快捷键 ])" data-i18n-title="ui.h203" data-i18n="ui.h040">] 设终点</button>
               </span>
@@ -1806,13 +1816,13 @@
           <!-- Right: Mode Switcher + Controls + A/B -->
           <div class="retake-tools-col">
             <div class="retake-subtabs" id="retake-subtabs">
-              <button type="button" class="retake-subtab active" data-rmode="clone" data-i18n="ui.h156">同曲克隆修复</button>
-              <button type="button" class="retake-subtab" data-rmode="ai" data-i18n="ui.h014">AI 局部重绘</button>
+              <button type="button" class="retake-subtab active" data-rmode="ai" data-i18n="ui.h014">AI 局部重绘</button>
+              <button type="button" class="retake-subtab" data-rmode="clone" data-i18n="ui.h156">同曲克隆修复</button>
               <button type="button" class="retake-subtab" data-rmode="slice" data-i18n="ui.h130">切片 / 参考</button>
             </div>
 
             <!-- Mode A: Same-Song Clone Repair -->
-            <div class="retake-card retake-pane" id="retake-pane-clone">
+            <div class="retake-card retake-pane" id="retake-pane-clone" hidden>
               <div class="retake-clone-pickers">
                 <button type="button" class="retake-region-btn dst active" id="btn-pick-dst">
                   <span><span class="dot-tag dst"></span>坏段（要修）<span class="retake-lock-badge" id="badge-lock-dst" hidden>🔒</span></span>
@@ -1898,9 +1908,9 @@
             </div>
 
             <!-- Mode B: AI Retake -->
-            <div class="retake-card retake-pane" id="retake-pane-ai" hidden>
+            <div class="retake-card retake-pane" id="retake-pane-ai">
               <div class="retake-warn" id="retake-ai-unsupported" hidden></div>
-              <div class="retake-inline-row">
+              <div class="retake-inline-row retake-inline-horiz">
                 <span class="retake-label" data-i18n="ui.h420">重绘方式</span>
                 <div class="retake-radio-group">
                   <label class="radio-pill"><input type="radio" name="ai_retake_scope" value="continue" checked><span data-i18n="ui.h077">从起点续写到结尾</span></label>
@@ -1926,12 +1936,22 @@
                   </div>
                 </div>
                 <div class="field" id="ai-retake-seed-field">
-                  <label for="ai-retake-seed" data-i18n="ui.h035">Seed (可选)</label>
-                  <input type="number" id="ai-retake-seed" placeholder="随机" data-i18n-placeholder="ui.h435">
+                  <div class="field-head">
+                    <label for="ai-retake-seed" data-i18n="comp.seedLabel">种子</label>
+                    <span class="seed-acts" role="group" aria-label="种子模式" data-i18n-aria-label="comp.seedModeAria">
+                      <button type="button" class="seed-mode-btn on" data-retake-seed-mode="random" aria-pressed="true" data-i18n="comp.seedRandom" data-i18n-title="comp.seedRandomTitle" title="每次生成随机新种子">随机</button>
+                      <button type="button" class="seed-mode-btn" data-retake-seed-mode="fixed" aria-pressed="false" data-i18n="comp.seedFixed" data-i18n-title="comp.seedFixedTitle" title="固定使用当前种子">固定</button>
+                      <button type="button" class="seed-mode-btn" data-retake-seed-mode="inc" aria-pressed="false" data-i18n="comp.seedInc" data-i18n-title="comp.seedIncTitle" title="每次生成后自动 +1">递增</button>
+                    </span>
+                  </div>
+                  <div class="seed-input-wrap">
+                    <input type="number" id="ai-retake-seed" min="0" step="1" placeholder="每次随机" data-i18n-placeholder="comp.seedPlaceholderRandom">
+                    <button type="button" class="seed-roll-btn" id="btn-ai-retake-seed-roll" title="立即随机一个新种子" data-i18n-title="comp.seedRollTitle">🎲</button>
+                  </div>
                 </div>
               </div>
 
-              <div id="ai-retake-range-opts" hidden>
+              <div id="ai-retake-range-opts" class="retake-grid-2 retake-range-opts" hidden>
                 <div class="retake-inline-row">
                   <span class="retake-label" data-i18n="ui.h237">拼回轨道</span>
                   <div class="retake-radio-group">

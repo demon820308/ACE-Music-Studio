@@ -1,4 +1,5 @@
 use serde::Serialize;
+use std::collections::BTreeMap;
 use std::fs::{self, OpenOptions};
 use std::net::{SocketAddr, TcpStream};
 use std::path::{Path, PathBuf};
@@ -24,6 +25,7 @@ pub struct EnvironmentCheck {
     pub python_path: Option<PathBuf>,
     pub ui_server_path: Option<PathBuf>,
     pub models_ready: bool,
+    pub installed_models: BTreeMap<String, bool>,
     pub lm_precisions: Vec<LmPrecisionStatus>,
     pub expected_asset: Result<String, String>,
     pub missing_items: Vec<String>,
@@ -61,6 +63,45 @@ pub fn inspect_lm_precisions(models_dir: &Path) -> Vec<LmPrecisionStatus> {
             installed: is_lm_dir_installed(&models_dir.join(dir_name)),
         })
         .collect()
+}
+
+fn has_profile_ready(data_dir: &Path, model_id: &str) -> bool {
+    let profiles_dir = data_dir.join("runtime").join("profiles");
+    let Ok(backends) = fs::read_dir(profiles_dir) else {
+        return false;
+    };
+    for backend in backends.flatten() {
+        let model_dir = backend.path().join(model_id);
+        let Ok(hashes) = fs::read_dir(model_dir) else {
+            continue;
+        };
+        if hashes.flatten().any(|h| h.path().join("ready").is_file()) {
+            return true;
+        }
+    }
+    false
+}
+
+pub fn inspect_installed_models(
+    data_dir: &Path,
+    models_dir: &Path,
+    flash_ready: bool,
+) -> BTreeMap<String, bool> {
+    let mut map = BTreeMap::new();
+    map.insert("flash".to_string(), flash_ready);
+    map.insert(
+        "yue2".to_string(),
+        is_non_empty_file(&models_dir.join("yue2").join("model.safetensors"))
+            && is_non_empty_file(&models_dir.join("yue2").join("config.json"))
+            && has_profile_ready(data_dir, "yue2"),
+    );
+    for id in ["ace-step-1.5", "ace-step-1.0"] {
+        map.insert(
+            id.to_string(),
+            models_dir.join(id).is_dir() && has_profile_ready(data_dir, id),
+        );
+    }
+    map
 }
 
 pub struct StopReport {
@@ -136,6 +177,12 @@ impl ServiceSupervisor {
                 python_path: None,
                 ui_server_path: None,
                 models_ready: false,
+                installed_models: BTreeMap::from([
+                    ("flash".to_string(), false),
+                    ("yue2".to_string(), false),
+                    ("ace-step-1.5".to_string(), false),
+                    ("ace-step-1.0".to_string(), false),
+                ]),
                 lm_precisions: LM_PRECISION_DIRS
                     .iter()
                     .map(|(id, dir_name)| LmPrecisionStatus {
@@ -157,6 +204,7 @@ impl ServiceSupervisor {
         let models_ready = models_dir.join("dit").join("weights.safetensors").is_file()
             && models_dir.join("decoder").join("weights.safetensors").is_file();
         let lm_precisions = inspect_lm_precisions(&models_dir);
+        let installed_models = inspect_installed_models(&data_dir, &models_dir, models_ready);
 
         let mut missing_items = Vec::new();
         if !engine_exists {
@@ -179,6 +227,7 @@ impl ServiceSupervisor {
             python_path,
             ui_server_path,
             models_ready,
+            installed_models,
             lm_precisions,
             expected_asset,
             missing_items,
@@ -300,6 +349,9 @@ impl ServiceSupervisor {
         let mut needs_model_wake = true;
         if !tcp_port_open(cfg.backend_port) {
             on_progress(15, "正在启动本地服务", "正在准备曲库与工作台界面...");
+            let active_model = current_active_model();
+            let engine_log_path = logs_dir.join("desktop-engine.log");
+            let log_offset = fs::metadata(&engine_log_path).map(|m| m.len()).unwrap_or(0);
             let mut cold_cmd = Command::new(&engine_path);
             cold_cmd
                 .arg("serve")
@@ -310,14 +362,39 @@ impl ServiceSupervisor {
                 .arg("--out")
                 .arg(&out_dir)
                 .env("ACEMUSIC_DEFER_MODELS", "1");
-            apply_engine_launch_options(&mut cold_cmd, cfg);
+            apply_engine_launch_options(&mut cold_cmd, cfg, &active_model);
             apply_portable_env(&mut cold_cmd, &data_dir, &out_dir, cfg);
-            attach_log(&mut cold_cmd, &logs_dir.join("desktop-engine.log"));
+            attach_log(&mut cold_cmd, &engine_log_path);
             let managed = ManagedProcess::spawn(cold_cmd)?;
             self.cold_engine_process = Some(managed);
-            if !wait_for_port(cfg.backend_port, Duration::from_secs(12)) {
-                self.stop_cold_engine_only();
-                return Err(format!("推理引擎冷启动在端口 {} 超时", cfg.backend_port));
+            let start = Instant::now();
+            let timeout = Duration::from_secs(12);
+            loop {
+                if tcp_port_open(cfg.backend_port) {
+                    break;
+                }
+                let exited = self
+                    .cold_engine_process
+                    .as_mut()
+                    .map(|p| !p.is_running())
+                    .unwrap_or(true);
+                if exited {
+                    self.stop_cold_engine_only();
+                    return Err(match last_log_error(&engine_log_path, log_offset) {
+                        Some(detail) => format!("推理引擎冷启动提前退出：{detail}"),
+                        None => "推理引擎冷启动提前退出".to_string(),
+                    });
+                }
+                if start.elapsed() >= timeout {
+                    self.stop_cold_engine_only();
+                    return Err(match last_log_error(&engine_log_path, log_offset) {
+                        Some(detail) => {
+                            format!("推理引擎冷启动在端口 {} 超时：{detail}", cfg.backend_port)
+                        }
+                        None => format!("推理引擎冷启动在端口 {} 超时", cfg.backend_port),
+                    });
+                }
+                std::thread::sleep(Duration::from_millis(150));
             }
             self.engine_sleeping = true;
         } else if is_backend_ready(cfg) {
@@ -701,7 +778,8 @@ fn start_engine_daemon(
         .arg(models_dir)
         .arg("--out")
         .arg(out_dir);
-    apply_engine_launch_options(&mut engine_cmd, cfg);
+    let active_model = current_active_model();
+    apply_engine_launch_options(&mut engine_cmd, cfg, &active_model);
     apply_portable_env(&mut engine_cmd, data_dir, out_dir, cfg);
     let engine_log_path = logs_dir.join("desktop-engine.log");
     attach_log(&mut engine_cmd, &engine_log_path);
@@ -849,7 +927,18 @@ pub(crate) fn register_sheetsage2_if_needed(
     let _ = reg_cmd.status();
 }
 
-fn apply_engine_launch_options(cmd: &mut Command, cfg: &StudioConfig) {
+fn current_active_model() -> String {
+    crate::acemusic_settings_path()
+        .map(|p| crate::read_active_model(&p))
+        .unwrap_or_else(|| "flash".to_string())
+}
+
+fn apply_engine_launch_options(cmd: &mut Command, cfg: &StudioConfig, active_model: &str) {
+    // These launch flags (`--staged`, `--precision`, vLLM memory overrides, low-VRAM envs) are Flash-only;
+    // non-Flash models (YuE2, ACE-Step 1.0/1.5) reject incompatible flags on startup.
+    if active_model != "flash" {
+        return;
+    }
     if cfg.launch_mode == "manual" {
         if cfg.staged {
             cmd.arg("--staged");
@@ -1088,5 +1177,59 @@ mod tests {
         assert!(!find("mxfp8"));
 
         let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn inspect_installed_models_checks_weights_and_ready_marker() {
+        let root = std::env::temp_dir().join(format!(
+            "acemusic-installed-models-test-{}",
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let data_dir = root.join("data");
+        let models_dir = root.join("models");
+        let yue2_dir = models_dir.join("yue2");
+        fs::create_dir_all(&yue2_dir).unwrap();
+        fs::write(yue2_dir.join("model.safetensors"), b"weights").unwrap();
+        fs::write(yue2_dir.join("config.json"), b"{}").unwrap();
+
+        // Without runtime ready marker, yue2 must report false.
+        let before = super::inspect_installed_models(&data_dir, &models_dir, true);
+        assert_eq!(before.get("flash"), Some(&true));
+        assert_eq!(before.get("yue2"), Some(&false));
+        assert_eq!(before.get("ace-step-1.5"), Some(&false));
+
+        let ready_dir = data_dir.join("runtime/profiles/cuda/yue2/abc123");
+        fs::create_dir_all(&ready_dir).unwrap();
+        fs::write(ready_dir.join("ready"), b"ok").unwrap();
+
+        let after = super::inspect_installed_models(&data_dir, &models_dir, false);
+        assert_eq!(after.get("flash"), Some(&false));
+        assert_eq!(after.get("yue2"), Some(&true));
+        assert_eq!(after.get("ace-step-1.0"), Some(&false));
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn apply_engine_launch_options_passes_flash_flags_only_for_flash() {
+        let mut cfg = crate::config::StudioConfig::default();
+        cfg.launch_mode = "manual".to_string();
+        cfg.staged = true;
+        cfg.lm_precision = Some("bf16".to_string());
+
+        let mut flash_cmd = std::process::Command::new("acemusic");
+        super::apply_engine_launch_options(&mut flash_cmd, &cfg, "flash");
+        let flash_args: Vec<_> = flash_cmd.get_args().map(|a| a.to_string_lossy().into_owned()).collect();
+        assert!(flash_args.iter().any(|a| a == "--staged"));
+        assert!(flash_args.windows(2).any(|w| w == ["--precision", "bf16"]));
+
+        for model in ["ace-step-1.5", "yue2", "ace-step-1.0"] {
+            let mut cmd = std::process::Command::new("acemusic");
+            super::apply_engine_launch_options(&mut cmd, &cfg, model);
+            assert_eq!(cmd.get_args().count(), 0, "unexpected Flash flags for {model}");
+        }
     }
 }

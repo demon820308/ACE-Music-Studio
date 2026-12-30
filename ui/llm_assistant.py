@@ -893,6 +893,23 @@ def optimize_prompts(
     return {"ok": True, "caption": out_cap, "lyrics": out_lyr, "summary": summary, "model": prof["model"]}
 
 
+_BRACKET_TAG_LINE_RE = re.compile(r"^\s*\[[^\r\n\[\]]+\]\s*$")
+
+
+def _extract_section_tag_lines(lyrics: str) -> list[tuple[int, str]]:
+    return [(i, line.strip()) for i, line in enumerate(lyrics.splitlines()) if _BRACKET_TAG_LINE_RE.match(line)]
+
+
+def _apply_section_tag_lines(lyrics: str, tag_positions: list[tuple[int, str]], new_tags: list) -> str:
+    if not isinstance(new_tags, list) or len(new_tags) != len(tag_positions):
+        return lyrics
+    lines = lyrics.splitlines()
+    for (idx, orig), raw_tag in zip(tag_positions, new_tags):
+        cand = str(raw_tag or "").strip()
+        lines[idx] = cand if _BRACKET_TAG_LINE_RE.match(cand) else orig
+    return "\n".join(lines)
+
+
 def rewrite_style_prompt(
     out_dir: Path,
     caption: str = "",
@@ -931,7 +948,9 @@ def rewrite_style_prompt(
         raise RuntimeError("尚未配置 AI 辅助模型")
 
     is_instrumental = "instrumental" in singer.lower()
-    do_sync_lyrics = bool(sync_lyrics and lyr and not is_instrumental)
+    is_flash = (target_model or "flash") == "flash"
+    tag_positions = _extract_section_tag_lines(lyr) if (sync_lyrics and is_flash and lyr and not is_instrumental) else []
+    do_sync_lyrics = bool(tag_positions)
 
     directives = []
     if singer:
@@ -967,14 +986,15 @@ def rewrite_style_prompt(
         "4. Write concise, cohesive, natural English music production terms that ACE Music follows reliably (avoid typos, duplicated words, or muddy contradictions).\n"
     )
     if do_sync_lyrics:
+        # Only pass bracketed tag lines so the LLM can never alter or misspell sung lyric lines.
         sys_prompt = (
             base_rules
-            + "5. Also update ONLY the bracketed section/vocal cue lines (e.g. [Verse 1 - ...], [Chorus - ...]) inside lyrics to match the new singer, style, and vocal space.\n"
-            + "6. NEVER change, translate, add, delete, or reorder ANY sung lyric line or word.\n"
-            + '7. Return ONLY a valid JSON object: {"caption": "...", "lyrics": "...", "summary": "简短中文说明改成了什么风格/唱法"}.'
+            + f"5. Also update ONLY the {len(tag_positions)} bracketed section/vocal cue tags in section_tags (e.g. [Verse 1 - ...], [Chorus - ...]) to match the new singer, style, and vocal space.\n"
+            + f"6. section_tags MUST be a JSON array of EXACTLY {len(tag_positions)} bracketed strings in the same order.\n"
+            + '7. Return ONLY a valid JSON object: {"caption": "...", "section_tags": ["[Verse - ...]", ...], "summary": "简短中文说明改成了什么风格/唱法"}.'
         )
         user_msg = json.dumps(
-            {"existing_caption": cap, "requested_changes": directives, "lyrics": lyr},
+            {"existing_caption": cap, "requested_changes": directives, "section_tags": [t for _, t in tag_positions]},
             ensure_ascii=False,
         )
     else:
@@ -992,13 +1012,7 @@ def rewrite_style_prompt(
     out_cap = str(parsed.get("caption") or "").strip()
     if not out_cap:
         raise ValueError("模型未返回有效风格描述")
-    out_lyr = (
-        _clean_lyrics(str(parsed.get("lyrics") or ""), instrumental=False, target_model=target_model)
-        if do_sync_lyrics
-        else lyr
-    )
-    if do_sync_lyrics and not out_lyr:
-        out_lyr = lyr
+    out_lyr = _apply_section_tag_lines(lyr, tag_positions, parsed.get("section_tags")) if do_sync_lyrics else lyr
     summary = str(parsed.get("summary") or "").strip()[:120]
     return {"ok": True, "caption": out_cap, "lyrics": out_lyr, "summary": summary, "model": prof["model"]}
 
@@ -1633,3 +1647,5 @@ assert _abc_meta["sections"] == ["Intro", "Chorus"] and _abc_meta["hasVocal"] is
 assert _supports_direct_audio({"provider": "openai", "model": "MiniMax-M3"}) is False
 assert _supports_direct_audio({"provider": "openai", "model": "qwen3.5-omni-flash"}) is True
 assert _supports_direct_audio({"provider": "gemini", "model": "gemini-2.5-flash"}) is True
+_tp = _extract_section_tag_lines("[Verse]\n我知道你很难过\n\n[Chorus]\n爱才能长久")
+assert _apply_section_tag_lines("[Verse]\n我知道你很难过\n\n[Chorus]\n爱才能长久", _tp, ["[Verse - Warm]", "[Chorus - Full]"]) == "[Verse - Warm]\n我知道你很难过\n\n[Chorus - Full]\n爱才能长久"

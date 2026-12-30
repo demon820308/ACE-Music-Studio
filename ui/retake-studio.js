@@ -58,7 +58,7 @@ const rs = {
   snap: true,
   dstLocked: false,
   srcLocked: false,
-  submode: "clone", // "clone" | "ai" | "slice"
+  submode: "ai", // "ai" | "clone" | "slice"
   activeRegion: "dst", // "dst" | "src"
   dstStart: 0,
   dstEnd: 4,
@@ -66,6 +66,7 @@ const rs = {
   srcEnd: 12,
   aiStart: 0,
   aiEnd: 8,
+  aiSeedMode: "random", // "random" | "fixed" | "inc"
   sliceStart: 0,
   sliceEnd: 10,
   lyrics: [], // [{ time, end, text }]
@@ -111,6 +112,7 @@ function saveRetakeStateNow() {
     aiRangeTrack: document.querySelector('input[name="ai_range_track"]:checked')?.value || "full",
     aiFade: $("ai-retake-fade")?.value ?? "80",
     aiSeed: $("ai-retake-seed")?.value ?? "",
+    aiSeedMode: rs.aiSeedMode,
     abResult: rs.abResult,
     abSource: rs.abSource,
   };
@@ -846,6 +848,30 @@ export function syncRetakeAiCompatibility() {
   if (scoreBtn) scoreBtn.hidden = !Boolean(check.ok && rs.detail?.abc);
 }
 
+const rollRetakeSeed = () => Math.floor(Math.random() * 2147483647);
+
+function setRetakeSeedMode(mode, { preserveInput = false } = {}) {
+  const next = mode === "fixed" || mode === "inc" ? mode : "random";
+  rs.aiSeedMode = next;
+  document.querySelectorAll("#ai-retake-seed-field [data-retake-seed-mode]").forEach((btn) => {
+    const active = btn.dataset.retakeSeedMode === next;
+    btn.classList.toggle("on", active);
+    btn.setAttribute("aria-pressed", String(active));
+  });
+  const seedEl = $("ai-retake-seed");
+  if (seedEl) {
+    seedEl.placeholder = next === "random" ? t("comp.seedPlaceholderRandom") : "0";
+    if (!preserveInput && (next === "fixed" || next === "inc")) {
+      const raw = seedEl.value.trim();
+      const num = Number(raw);
+      if (raw === "" || !Number.isFinite(num) || num < 0) {
+        seedEl.value = next === "fixed" ? String(rollRetakeSeed()) : "0";
+      }
+    }
+  }
+  scheduleSaveRetakeState();
+}
+
 function syncSubmodeUI() {
   document.querySelectorAll("#retake-subtabs [data-rmode]").forEach((b) => {
     b.classList.toggle("active", b.dataset.rmode === rs.submode);
@@ -859,6 +885,7 @@ function syncSubmodeUI() {
   const scope = document.querySelector('input[name="ai_retake_scope"]:checked')?.value || "continue";
   if ($("ai-retake-end-field")) $("ai-retake-end-field").hidden = scope !== "range";
   if ($("ai-retake-range-opts")) $("ai-retake-range-opts").hidden = scope !== "range";
+  if ($("ai-retake-seed-field")) $("ai-retake-seed-field").classList.toggle("span-full", scope === "range");
 
   renderLyricsLocator();
   syncInputsFromState();
@@ -932,6 +959,7 @@ export async function loadRetakeSong(song, opts = {}) {
     if ($("clone-match-loudness") && rest.cloneMatchLoudness != null) $("clone-match-loudness").checked = Boolean(rest.cloneMatchLoudness);
     if ($("ai-retake-fade") && rest.aiFade != null) { $("ai-retake-fade").value = rest.aiFade; $("ai-retake-fade-val").textContent = `${rest.aiFade}ms`; }
     if ($("ai-retake-seed") && rest.aiSeed != null) $("ai-retake-seed").value = rest.aiSeed;
+    setRetakeSeedMode(rest.aiSeedMode || (rest.aiSeed ? "fixed" : "random"), { preserveInput: true });
   } else {
     rs.dstStart = Math.min(d * 0.2, Math.max(0, d - 4));
     rs.dstEnd = Math.min(d, rs.dstStart + Math.min(4, d * 0.2));
@@ -941,6 +969,7 @@ export async function loadRetakeSong(song, opts = {}) {
     rs.aiEnd = Math.min(d, rs.aiStart + Math.min(8, d * 0.25));
     rs.sliceStart = 0;
     rs.sliceEnd = Math.min(d, 15);
+    rs.submode = "ai";
   }
 
   if (opts.submode) rs.submode = opts.submode;
@@ -1405,6 +1434,24 @@ function bindRetakeStudioEvents() {
     rs.submode = btn.dataset.rmode;
     syncSubmodeUI();
   });
+  document.querySelectorAll("#ai-retake-seed-field [data-retake-seed-mode]").forEach((btn) => {
+    btn.addEventListener("click", () => setRetakeSeedMode(btn.dataset.retakeSeedMode));
+  });
+  $("btn-ai-retake-seed-roll")?.addEventListener("click", () => {
+    const seedEl = $("ai-retake-seed");
+    if (!seedEl) return;
+    seedEl.value = String(rollRetakeSeed());
+    if (rs.aiSeedMode === "random") setRetakeSeedMode("fixed", { preserveInput: true });
+    else scheduleSaveRetakeState();
+  });
+  $("ai-retake-seed")?.addEventListener("input", () => {
+    const raw = $("ai-retake-seed").value.trim();
+    if (raw === "" || Number(raw) < 0) {
+      setRetakeSeedMode("random", { preserveInput: true });
+    } else if (Number.isFinite(Number(raw)) && rs.aiSeedMode === "random") {
+      setRetakeSeedMode("fixed", { preserveInput: true });
+    }
+  });
   if ($("btn-pick-dst")) {
     $("btn-pick-dst").onclick = () => {
       rs.activeRegion = "dst";
@@ -1665,8 +1712,23 @@ function bindRetakeStudioEvents() {
         return toast("区间重绘的结束秒数必须大于起始秒数至少 0.2 秒", "err");
       }
       const payload = { seconds: startSec };
-      const seedVal = $("ai-retake-seed")?.value?.trim();
-      if (seedVal) payload.seed = Number(seedVal);
+      const seedEl = $("ai-retake-seed");
+      if (rs.aiSeedMode === "random") {
+        const s = rollRetakeSeed();
+        if (seedEl) seedEl.value = String(s);
+        payload.seed = s;
+      } else if (rs.aiSeedMode === "inc") {
+        const raw = seedEl?.value?.trim() ?? "";
+        const num = Number(raw);
+        const s = raw !== "" && Number.isFinite(num) && num >= 0 ? Math.floor(num) : 0;
+        if (seedEl) seedEl.value = String(s);
+        payload.seed = s;
+      } else {
+        const seedVal = seedEl?.value?.trim() ?? "";
+        if (seedVal !== "" && Number.isFinite(Number(seedVal)) && Number(seedVal) >= 0) {
+          payload.seed = Math.floor(Number(seedVal));
+        }
+      }
 
       rs.busy = true;
       const btn = $("btn-ai-retake-run");
@@ -1681,6 +1743,10 @@ function bindRetakeStudioEvents() {
             ? `正在 AI 重绘 ${fmtPrecise(startSec)} - ${fmtPrecise(endSec)}...`
             : `正在从 ${fmtPrecise(startSec)} 续写重绘...`), null, null, "");
         const version = await api(`/api/sessions/${rs.song.id}/retake`, payload);
+        if (rs.aiSeedMode === "inc" && payload.seed != null && seedEl) {
+          seedEl.value = String(payload.seed + 1);
+          scheduleSaveRetakeState();
+        }
         if (wasSleeping) refreshStatus();
         state.runningId = version.id;
         state.pollToken++;

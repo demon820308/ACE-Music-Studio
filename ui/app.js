@@ -1,6 +1,6 @@
 import { $, state, api, showError } from "/core.js";
 import { initI18n, setLocale, getLocale, t } from "/i18n.js";
-import { setMode, syncInspireHint, syncInspireInstUI } from "/composer.js";
+import { setMode, setSeedMode, syncInspireHint, syncInspireInstUI } from "/composer.js";
 import { loadLlmConfig } from "/llm.js";
 import { refreshStatus, reportLaunchIssues } from "/settings.js";
 import { syncFilterUI, loadLibrary } from "/library.js";
@@ -67,11 +67,15 @@ document.querySelectorAll(".box-resize-handle").forEach((handle) => {
 // Init i18n first so DOM and dynamic modules render in the active locale.
 (async () => {
   await initI18n();
+  setSeedMode(state.seedMode, { preserveInput: true });
   initImmersivePlayer();
   const langSelect = $("ui-lang-select");
   if (langSelect) {
     langSelect.value = getLocale();
-    langSelect.addEventListener("change", () => setLocale(langSelect.value));
+    langSelect.addEventListener("change", async () => {
+      await setLocale(langSelect.value);
+      setSeedMode(state.seedMode, { preserveInput: true });
+    });
   }
   api("/api/studio-config")
     .then((cfg) => {

@@ -1,7 +1,7 @@
-import { state, $, activeModel, MODEL_LABELS, supportsReference, isEngineSleeping, startEngineBootPoll, showError, fmtTime, SOURCE_LABEL, closeAllModals, closeModal, onModalClose, openModal, api, SONG_DRAG_TYPE, isWholeSongModel, supportsStreaming, showDialog, toast, triggerDownload } from "/core.js";
+import { state, $, activeModel, MODEL_LABELS, supportsReference, isEngineSleeping, startEngineBootPoll, showError, fmtTime, SOURCE_LABEL, closeAllModals, closeModal, onModalClose, openModal, api, SONG_DRAG_TYPE, isWholeSongModel, supportsStreaming, showDialog, toast } from "/core.js";
 import { t } from "/i18n.js";
-import { syncYue2CoverState, openSettingsModal, refreshStatus } from "/settings.js";
-import { applyMashupSelection, openScoreUploadModal, renderMashupChips, openMediaSongModal, handleScoreUploadFile } from "/score-tools.js";
+import { syncYue2CoverState, openSettingsModal, refreshStatus, optimizeHighQualityAndRestart } from "/settings.js";
+import { applyMashupSelection, openScoreUploadModal, renderMashupChips, openMediaSongModal, handleScoreUploadFile, analyzeAbcMeters, normalizeAbcMeters } from "/score-tools.js";
 import { openRecordModal, makeWaveBars, openKeyboardModal } from "/audio-tools.js";
 import { loadLibrary } from "/library.js";
 import { openDetail } from "/player-detail.js";
@@ -668,13 +668,16 @@ function resetRestyleState() {
   restyleState.tempo = "";
   restyleState.era = "";
   restyleState.custom_note = "";
-  restyleState.sync_lyrics = true;
+  restyleState.sync_lyrics = activeModel() === "flash";
 }
 
 function renderRestyleModal() {
   const body = $("restyle-body");
   if (!body) return;
   const isInst = restyleState.singer.toLowerCase().includes("instrumental");
+  const isFlash = activeModel() === "flash";
+  if (!isFlash) restyleState.sync_lyrics = false;
+  const allowSync = isFlash && !isInst;
   const visibleGenres = restyleState.genreCat === "all"
     ? RESTYLE_GENRE_CATS.flatMap((c) => c.items)
     : (RESTYLE_GENRE_CATS.find((c) => c.id === restyleState.genreCat)?.items || []);
@@ -721,10 +724,11 @@ function renderRestyleModal() {
       <div class="restyle-group-head"><span>额外补充要求</span><span class="muted">可选</span></div>
       <input type="text" id="restyle-custom-note" value="${restyleState.custom_note.replace(/"/g, "&quot;")}" placeholder="${t("comp.restyleCustomPlaceholder")}" autocomplete="off">
     </div>
+    ${isFlash ? `
     <label class="restyle-sync-row">
-      <input type="checkbox" id="restyle-sync-lyrics"${restyleState.sync_lyrics ? " checked" : ""}${isInst ? " disabled" : ""}>
+      <input type="checkbox" id="restyle-sync-lyrics"${allowSync && restyleState.sync_lyrics ? " checked" : ""}${!allowSync ? " disabled" : ""}>
       <span>${t("comp.restyleSyncLyrics")}</span>
-    </label>
+    </label>` : ""}
   `;
 }
 
@@ -732,6 +736,7 @@ if ($("btn-restyle-prompt") && $("modal-restyle")) {
   $("btn-restyle-prompt").onclick = () => {
     const hint = $("restyle-cover-hint");
     if (hint) hint.hidden = state.composerTab !== "cover";
+    if (activeModel() !== "flash") restyleState.sync_lyrics = false;
     renderRestyleModal();
     openModal("modal-restyle");
   };
@@ -823,18 +828,19 @@ if ($("btn-restyle-prompt") && $("modal-restyle")) {
       const capEl = $("caption");
       const lyrEl = $("lyrics");
       const rawLyr = lyrEl ? lyrEl.value : "";
+      const doSync = Boolean(activeModel() === "flash" && restyleState.sync_lyrics && rawLyr.trim());
       const res = await api("/api/studio/llm/rewrite-style", {
         caption: capEl ? capEl.value.trim() : "",
         lyrics: rawLyr,
         options: opts,
-        syncLyrics: Boolean(restyleState.sync_lyrics && rawLyr.trim()),
+        syncLyrics: doSync,
         targetModel: activeModel(),
       });
       if (res?.caption && capEl) {
         capEl.value = String(res.caption).trim();
         syncStyleChips();
       }
-      if (restyleState.sync_lyrics && res?.lyrics && lyrEl && rawLyr.trim()) {
+      if (doSync && res?.lyrics && lyrEl && rawLyr.trim()) {
         const nextLyr = String(res.lyrics).trim();
         if (nextLyr && nextLyr !== rawLyr) {
           pushLyricsUndo(rawLyr);
@@ -902,70 +908,7 @@ const LORA_TRIGGERS = [
   },
 ];
 
-function toggleLeadingTrigger(trigger) {
-  const box = $("caption");
-  if (!box || box.readOnly) return;
-  const parts = box.value.split(/[,，]/).map((s) => s.trim()).filter(Boolean);
-  const idx = parts.findIndex((p) => p.toLowerCase() === trigger.toLowerCase());
-  if (idx >= 0) {
-    parts.splice(idx, 1);
-    box.value = parts.join(", ");
-  } else {
-    box.value = parts.length ? `${trigger}, ${parts.join(", ")}` : `${trigger}, `;
-  }
-  syncStyleChips();
-}
-
-$("style-chips").onclick = (e) => {
-  const triggerBtn = e.target.closest("[data-trigger]");
-  if (triggerBtn) {
-    toggleLeadingTrigger(triggerBtn.dataset.trigger);
-    return;
-  }
-  const btn = e.target.closest(".mini-tag[data-tag]");
-  if (!btn) return;
-  const tag = btn.dataset.tag;
-  const box = $("caption");
-  if (box.readOnly) return;
-  const parts = box.value.split(/[,，]/).map((s) => s.trim()).filter(Boolean);
-  const idx = parts.indexOf(tag);
-  if (idx >= 0) parts.splice(idx, 1);
-  else parts.push(tag);
-  box.value = parts.join(", ");
-  syncStyleChips();
-};
-
-const styleChipsEl = $("style-chips");
-const styleChipsPrev = $("style-chips-prev");
-const styleChipsNext = $("style-chips-next");
-function syncStyleChipsNav() {
-  if (!styleChipsEl || !styleChipsPrev || !styleChipsNext) return;
-  styleChipsPrev.hidden = styleChipsEl.scrollLeft <= 1;
-  styleChipsNext.hidden = styleChipsEl.scrollLeft + styleChipsEl.clientWidth >= styleChipsEl.scrollWidth - 1;
-}
-if (styleChipsEl) {
-  styleChipsEl.addEventListener("scroll", syncStyleChipsNav, { passive: true });
-  styleChipsPrev?.addEventListener("click", () => styleChipsEl.scrollBy({ left: -180, behavior: "smooth" }));
-  styleChipsNext?.addEventListener("click", () => styleChipsEl.scrollBy({ left: 180, behavior: "smooth" }));
-  if (typeof ResizeObserver !== "undefined") new ResizeObserver(syncStyleChipsNav).observe(styleChipsEl);
-  requestAnimationFrame(syncStyleChipsNav);
-}
-
-export function syncStyleChips() {
-  const parts = $("caption").value.split(/[,，]/).map((s) => s.trim()).filter(Boolean);
-  const partSet = new Set(parts);
-  const lowerSet = new Set(parts.map((p) => p.toLowerCase()));
-  document.querySelectorAll("#style-chips .mini-tag[data-tag]").forEach((c) => {
-    c.classList.toggle("active", partSet.has(c.dataset.tag));
-  });
-  document.querySelectorAll("#style-chips .mini-tag[data-trigger]").forEach((c) => {
-    const trig = c.dataset.trigger.toLowerCase();
-    const loadedName = (state.modelInfo?.lora?.name || "").toLowerCase();
-    c.hidden = !loadedName.includes(trig);
-    c.classList.toggle("active", !c.hidden && lowerSet.has(trig));
-  });
-  requestAnimationFrame(syncStyleChipsNav);
-}
+export function syncStyleChips() {}
 
 const slashMenuState = { open: false, items: [], activeIdx: 0, matchStart: 0, matchEnd: 0 };
 
@@ -1091,20 +1034,6 @@ document.addEventListener("click", (e) => {
   if (e.target === $("caption") || $("caption-slash-menu")?.contains(e.target)) return;
   closeCaptionSlashMenu();
 });
-
-$("lyric-tags").onclick = (e) => {
-  const btn = e.target.closest(".mini-tag");
-  if (!btn || !btn.dataset.insert) return;
-  const marker = btn.dataset.insert;
-  const ta = $("lyrics");
-  const start = ta.selectionStart ?? ta.value.length;
-  const end = ta.selectionEnd ?? start;
-  const prefix = start > 0 && ta.value[start - 1] !== "\n" ? "\n" : "";
-  const insert = `${prefix}${marker}\n`;
-  ta.value = ta.value.slice(0, start) + insert + ta.value.slice(end);
-  ta.focus();
-  ta.selectionStart = ta.selectionEnd = start + insert.length;
-};
 
 const LYRICS_EXT_RE = /\.(txt|lrc|srt|vtt|ass|ssa|md)$/i;
 
@@ -1235,6 +1164,7 @@ $("btn-reset-form").onclick = () => {
   $("bpm").value = "";
   $("keyscale").value = "";
   $("seed").value = "";
+  setSeedMode("random");
   $("plan_caption").value = "";
   $("batch").value = "1";
   $("streaming").checked = true;
@@ -1268,6 +1198,29 @@ export function renderRefCardVisuals(ref) {
       ? "当前模型直传原音频，不支持旋律编辑"
       : (ref.abc ? "编辑旋律" : "等待扒谱完成后可编辑旋律");
   }
+  const meterWarn = $("ref-meter-warn");
+  if (meterWarn) {
+    const meterInfo = !ref.direct && ref.abc ? analyzeAbcMeters(ref.abc) : { count: 0 };
+    if (meterInfo.count > 0) {
+      meterWarn.hidden = false;
+      if ($("ref-meter-text")) $("ref-meter-text").textContent = t("comp.refMeterWarn", { count: meterInfo.count, meters: meterInfo.anomalies.join("、") });
+      if ($("btn-ref-normalize-meter")) $("btn-ref-normalize-meter").textContent = t("score.meterNormalizeBtn", { main: meterInfo.mainMeter });
+    } else {
+      meterWarn.hidden = true;
+    }
+  }
+}
+
+if ($("btn-ref-normalize-meter")) {
+  $("btn-ref-normalize-meter").onclick = () => {
+    const ref = state.reference;
+    if (!ref || ref.direct || !ref.abc) return;
+    const res = normalizeAbcMeters(ref.abc);
+    if (!res.changed) return;
+    ref.abc = res.abc;
+    renderRefCardVisuals(ref);
+    toast(t("score.meterNormalized", { main: res.mainMeter, count: res.changed }), "ok");
+  };
 }
 
 export function clearReference() {
@@ -1276,6 +1229,7 @@ export function clearReference() {
   if (typeof renderMashupChips === "function") renderMashupChips();
   $("ref-active").hidden = true;
   $("ref-shift-row").hidden = true;
+  if ($("ref-meter-warn")) $("ref-meter-warn").hidden = true;
   $("cover-dropzone").hidden = false;
   $("ref-shift").value = "0";
   renderRefCardVisuals(null);
@@ -2526,7 +2480,7 @@ export async function pollEvents(id, token) {
 }
 
 export async function runStudioTask(endpoint, body, opts = {}) {
-  const { fallbackLabel = "任务处理中...", onUpdate = null } = opts;
+  const { fallbackLabel = "任务处理中...", onUpdate = null, onTaskId = null } = opts;
   const startedAt = Date.now();
   let stageTiming = { stage: null, stageStartedAt: null, stageStartCurrent: 0 };
   const pushProgress = (task) => {
@@ -2557,6 +2511,7 @@ export async function runStudioTask(endpoint, body, opts = {}) {
   try {
     const initial = await api(endpoint, { ...(body || {}), async: true });
     if (!initial?.task_id) return initial;
+    onTaskId?.(initial.task_id);
     pushProgress(initial);
     const tid = initial.task_id;
     while (true) {
@@ -2585,8 +2540,62 @@ $("btn-plan-clear").onclick = () => {
   $("bpm").value = "";
   $("keyscale").value = "";
 };
+const SEED_MODE_KEY = "acemusic_seed_mode";
+const rollRandomSeed = () => Math.floor(Math.random() * 2147483647);
+
+export function setSeedMode(mode, { preserveInput = false } = {}) {
+  const next = mode === "fixed" || mode === "inc" ? mode : "random";
+  state.seedMode = next;
+  try { localStorage.setItem(SEED_MODE_KEY, next); } catch {}
+  document.querySelectorAll("[data-seed-mode]").forEach((btn) => {
+    const active = btn.dataset.seedMode === next;
+    btn.classList.toggle("on", active);
+    btn.setAttribute("aria-pressed", String(active));
+  });
+  const seedEl = $("seed");
+  if (seedEl) {
+    seedEl.placeholder = next === "random" ? t("comp.seedPlaceholderRandom") : "0";
+    if (!preserveInput && (next === "fixed" || next === "inc")) {
+      const raw = seedEl.value.trim();
+      const num = Number(raw);
+      if (raw === "" || !Number.isFinite(num) || num < 0) {
+        seedEl.value = next === "fixed" ? String(rollRandomSeed()) : "0";
+      }
+    }
+  }
+}
+
+document.querySelectorAll("[data-seed-mode]").forEach((btn) => {
+  btn.addEventListener("click", () => setSeedMode(btn.dataset.seedMode));
+});
+if ($("btn-seed-roll")) {
+  $("btn-seed-roll").addEventListener("click", () => {
+    const seedEl = $("seed");
+    if (!seedEl) return;
+    seedEl.value = String(rollRandomSeed());
+    if (state.seedMode === "random") setSeedMode("fixed", { preserveInput: true });
+  });
+}
+if ($("seed")) {
+  $("seed").addEventListener("input", () => {
+    const raw = $("seed").value.trim();
+    if (raw === "" || Number(raw) < 0) {
+      setSeedMode("random", { preserveInput: true });
+    } else if (Number.isFinite(Number(raw)) && state.seedMode === "random") {
+      setSeedMode("fixed", { preserveInput: true });
+    }
+  });
+}
+try {
+  const savedSeedMode = localStorage.getItem(SEED_MODE_KEY);
+  setSeedMode(savedSeedMode, { preserveInput: savedSeedMode !== "fixed" && savedSeedMode !== "inc" });
+} catch {
+  setSeedMode("random", { preserveInput: true });
+}
+
 $("btn-sampling-reset").onclick = () => {
-  $("seed").value = "-1";
+  $("seed").value = "";
+  setSeedMode("random");
   $("concurrency").value = "1";
   $("sampler").value = "midpoint";
   $("steps").value = "16";
@@ -2598,7 +2607,153 @@ $("btn-sampling-reset").onclick = () => {
     $("hissyfilter").dispatchEvent(new Event("input"));
   }
   document.querySelectorAll("[data-samp]").forEach((el) => { el.value = ""; });
+  pendingPresetHissy = null;
+  try { localStorage.removeItem(SAMPLING_PRESET_KEY); } catch {}
+  syncSamplingPresetUI();
 };
+
+const SAMPLING_PRESET_KEY = "acemusic_sampling_preset";
+const SAMPLING_PRESETS = {
+  low_vram: { steps: 16, redo: 16, cfg_scale: 1, hissyfilter: 0 },
+  high_quality: { steps: 28, redo: 32, cfg_scale: 1.8, hissyfilter: 0.3 },
+};
+let pendingPresetHissy = null;
+
+function isHissyfilterAvailable(info = state.modelInfo) {
+  return Boolean(info?.hissyfilter) || (info?.readiness === "cold" && state.audioEncoderInstalled === true);
+}
+
+function syncSamplingPresetUI() {
+  const steps = Number($("steps")?.value);
+  const redo = Number($("redo")?.value);
+  const cfg = Number($("cfg_scale")?.value);
+  const hissyAvail = isHissyfilterAvailable();
+  const hissy = Number($("hissyfilter")?.value) || 0;
+  let active = null;
+  for (const [key, p] of Object.entries(SAMPLING_PRESETS)) {
+    const hissyOk = !hissyAvail || Math.abs(hissy - p.hissyfilter) < 0.01;
+    if (steps === p.steps && redo === p.redo && Math.abs(cfg - p.cfg_scale) < 0.01 && hissyOk) {
+      active = key;
+      break;
+    }
+  }
+  document.querySelectorAll("[data-sampling-preset]").forEach((btn) => {
+    const on = btn.dataset.samplingPreset === active;
+    btn.classList.toggle("on", on);
+    btn.setAttribute("aria-pressed", String(on));
+  });
+  const hint = $("sampling-preset-hint");
+  if (!hint) return;
+  const isWhole = Boolean(state.modelInfo?.model && state.modelInfo.model !== "flash");
+  const needDisableHalf = state.launchDecoderHalf === true;
+  const addonUnknownCold = state.modelInfo?.readiness === "cold" && state.audioEncoderInstalled === undefined;
+  const needInstallAddon = !hissyAvail && state.audioEncoderInstalled !== true && !addonUnknownCold;
+  if (!isWhole && active === "high_quality" && (needDisableHalf || needInstallAddon)) {
+    const textKey = (needDisableHalf && needInstallAddon)
+      ? "comp.presetHqBothHint"
+      : (needDisableHalf ? "comp.presetDecoderHalfHint" : "comp.presetHissyUnavailable");
+    const btnKey = (needDisableHalf && needInstallAddon)
+      ? "comp.presetHqOptimizeBtn"
+      : (needDisableHalf ? "comp.presetDisableDecoderHalf" : "comp.installAudioEncoderBtn");
+    const fallbackText = t(textKey);
+    hint.innerHTML =
+      `<div class="preset-hint-row">` +
+        `<span class="preset-hint-text"><span class="preset-hint-dot"></span><span id="preset-hq-status">${fallbackText}</span></span>` +
+        `<button type="button" class="preset-action-btn" id="btn-preset-hq-optimize">${t(btnKey)}</button>` +
+      `</div>`;
+    hint.hidden = false;
+    $("btn-preset-hq-optimize").onclick = () =>
+      runHighQualityOptimize(
+        $("btn-preset-hq-optimize"),
+        $("preset-hq-status"),
+        fallbackText,
+        { disableDecoderHalf: needDisableHalf, installAudioEncoder: needInstallAddon }
+      );
+  } else {
+    hint.hidden = true;
+    hint.innerHTML = "";
+  }
+  return active;
+}
+
+async function runHighQualityOptimize(btn, statusEl, fallbackText, opts) {
+  if (!btn || btn.disabled) return;
+  const origLabel = btn.textContent;
+  btn.disabled = true;
+  btn.textContent = opts.installAudioEncoder ? t("comp.installAudioEncoderInstalling") : t("comp.presetHqOptimizing");
+  const ok = await optimizeHighQualityAndRestart({
+    ...opts,
+    onStatus: (label) => {
+      if (statusEl && label) statusEl.textContent = label;
+    },
+  });
+  if (!ok) {
+    btn.disabled = false;
+    btn.textContent = origLabel;
+    if (statusEl && fallbackText) statusEl.textContent = fallbackText;
+  }
+}
+
+if ($("btn-hissy-install")) {
+  $("btn-hissy-install").addEventListener("click", () => {
+    const statusEl = $("hissyfilter-hint")?.querySelector("span") || null;
+    runHighQualityOptimize($("btn-hissy-install"), statusEl, t("comp.hissyHint"), {
+      disableDecoderHalf: false,
+      installAudioEncoder: true,
+    });
+  });
+}
+
+function applySamplingPreset(key) {
+  const p = SAMPLING_PRESETS[key];
+  if (!p) return;
+  if ($("steps")) $("steps").value = String(p.steps);
+  if ($("redo")) $("redo").value = String(p.redo);
+  if ($("cfg_scale")) $("cfg_scale").value = String(p.cfg_scale);
+  if ($("hissyfilter")) {
+    const avail = isHissyfilterAvailable();
+    $("hissyfilter").value = avail ? String(p.hissyfilter) : "0";
+    pendingPresetHissy = !avail && p.hissyfilter > 0 ? key : null;
+    $("hissyfilter").dispatchEvent(new Event("input"));
+  }
+  try { localStorage.setItem(SAMPLING_PRESET_KEY, key); } catch {}
+  syncSamplingPresetUI();
+}
+
+document.querySelectorAll("[data-sampling-preset]").forEach((btn) => {
+  btn.addEventListener("click", () => applySamplingPreset(btn.dataset.samplingPreset));
+});
+const onSamplingInput = (e) => {
+  const active = syncSamplingPresetUI();
+  if (e.isTrusted) {
+    pendingPresetHissy = null;
+    try {
+      if (active) localStorage.setItem(SAMPLING_PRESET_KEY, active);
+      else localStorage.removeItem(SAMPLING_PRESET_KEY);
+    } catch {}
+  }
+};
+for (const id of ["steps", "redo", "cfg_scale", "hissyfilter"]) {
+  if ($(id)) {
+    $(id).addEventListener("input", onSamplingInput);
+    $(id).addEventListener("change", onSamplingInput);
+  }
+}
+window.addEventListener("studio-launch-updated", () => {
+  if (pendingPresetHissy && isHissyfilterAvailable()) {
+    const p = SAMPLING_PRESETS[pendingPresetHissy];
+    const steps = Number($("steps")?.value);
+    const redo = Number($("redo")?.value);
+    const cfg = Number($("cfg_scale")?.value);
+    const hissy = Number($("hissyfilter")?.value) || 0;
+    if (p && steps === p.steps && redo === p.redo && Math.abs(cfg - p.cfg_scale) < 0.01 && hissy === 0 && $("hissyfilter")) {
+      $("hissyfilter").value = String(p.hissyfilter);
+      $("hissyfilter").dispatchEvent(new Event("input"));
+    }
+    pendingPresetHissy = null;
+  }
+  syncSamplingPresetUI();
+});
 
 if ($("hissyfilter")) {
   const syncHissyfilterVal = () => {
@@ -2609,6 +2764,16 @@ if ($("hissyfilter")) {
   };
   $("hissyfilter").addEventListener("input", syncHissyfilterVal);
   syncHissyfilterVal();
+}
+try {
+  const savedPreset = localStorage.getItem(SAMPLING_PRESET_KEY);
+  if (savedPreset && SAMPLING_PRESETS[savedPreset]) {
+    applySamplingPreset(savedPreset);
+  } else {
+    syncSamplingPresetUI();
+  }
+} catch {
+  syncSamplingPresetUI();
 }
 
 function buildGeneratePayload(info, mode, ref, override = null) {
@@ -2644,8 +2809,12 @@ function buildGeneratePayload(info, mode, ref, override = null) {
   if (langVal) payload.language = langVal;
   if ($("duration").value) payload.duration = Number($("duration").value);
   if ($("max_duration").value) payload.max_duration = Number($("max_duration").value);
-  const seedVal = Number($("seed").value);
-  if ($("seed").value !== "" && Number.isFinite(seedVal) && seedVal >= 0) payload.seed = seedVal;
+  // Delegate per-track random seeding to the engine when batch > 1 in random mode to avoid duplicate tracks.
+  if (!(state.seedMode === "random" && payload.batch > 1)) {
+    const rawSeed = $("seed").value.trim();
+    const seedVal = Math.trunc(Number(rawSeed));
+    if (rawSeed !== "" && Number.isFinite(seedVal) && seedVal >= 0) payload.seed = seedVal;
+  }
 
   if (!hideTheory) {
     const bpmVal = override?.bpm ?? ($("bpm").value ? Number($("bpm").value) : null);
@@ -2657,8 +2826,8 @@ function buildGeneratePayload(info, mode, ref, override = null) {
   }
 
   if (isYue2) {
-    let cot = document.querySelector('input[name="yue2_cot"]:checked')?.value || "full";
-    if (useRef && cot === "off") cot = "melody";
+    let cot = document.querySelector('input[name="yue2_cot"]:checked')?.value || "flash_lm";
+    if (useRef && (cot === "off" || cot === "flash_lm")) cot = "full";
     payload.yue2_cot = cot;
   }
 
@@ -2681,7 +2850,7 @@ function buildGeneratePayload(info, mode, ref, override = null) {
       samp[stage][key] = Number(el.value);
     });
     if (Object.keys(samp).length) payload.sampling = samp;
-    if (model === "flash" && Boolean(info?.hissyfilter)) {
+    if (model === "flash" && isHissyfilterAvailable(info)) {
       const hfVal = Number($("hissyfilter")?.value);
       if (Number.isFinite(hfVal) && hfVal > 0) payload.hissyfilter = hfVal;
     }
@@ -2801,12 +2970,63 @@ $("btn-generate").onclick = async () => {
     }
   }
 
+  const batchCount = Math.max(1, Math.min(8, Number($("batch").value) || 1));
+  if (state.seedMode === "random" && batchCount === 1) {
+    $("seed").value = String(rollRandomSeed());
+  } else if (state.seedMode === "inc") {
+    const rawSeed = $("seed").value.trim();
+    if (rawSeed === "" || !Number.isFinite(Number(rawSeed)) || Number(rawSeed) < 0) {
+      $("seed").value = "0";
+    }
+  }
   const payload = buildGeneratePayload(state.modelInfo, state.mode, needsRef ? state.reference : null, inspireOverride);
+  const isYue2AutoFlash = model === "yue2" && !needsRef && payload.yue2_cot === "flash_lm";
+  if (isYue2AutoFlash) {
+    try {
+      const res = await runStudioTask("/api/studio/yue2/auto-compose", payload, {
+        fallbackLabel: "第 1/2 步：正在切换到 Flash LM...",
+        onTaskId: (tid) => { state.activeStudioTaskId = tid; },
+        onUpdate: (snap) => {
+          if (genToken === state.pendingGenToken) {
+            setProgress(snap.label, snap.current, snap.total, null, {
+              stage: snap.stage,
+              elapsedSec: snap.elapsedSec,
+              etaText: snap.etaText,
+              indeterminate: snap.total == null,
+            });
+          }
+        },
+      });
+      const version = res?.session;
+      if (!version?.id) throw new Error("YuE2 渲染任务提交失败");
+      if (state.seedMode === "inc" && payload.seed != null) {
+        $("seed").value = String(payload.seed + 1);
+      }
+      refreshStatus();
+      if (genToken !== state.pendingGenToken) {
+        setRunningUI(false);
+        return;
+      }
+      state.runningId = version.id;
+      state.pollToken++;
+      loadLibrary();
+      pollEvents(version.id, state.pollToken);
+    } catch (err) {
+      setRunningUI(false);
+      showError(err.message);
+    } finally {
+      state.activeStudioTaskId = null;
+    }
+    return;
+  }
   const wasSleeping = isEngineSleeping();
   if (wasSleeping) startEngineBootPoll();
   try {
     setProgress(wasSleeping ? t("boot.loading") : "正在提交任务...", null, null, "");
     const version = await api("/api/sessions", payload);
+    if (state.seedMode === "inc" && payload.seed != null) {
+      $("seed").value = String(payload.seed + 1);
+    }
     if (wasSleeping) refreshStatus();
     if (genToken !== state.pendingGenToken) return;
     state.runningId = version.id;
@@ -2823,6 +3043,12 @@ for (const [btnId, action] of [["btn-pause", "pause"], ["btn-resume", "resume"],
   $(btnId).onclick = async () => {
     if (!state.runningId) {
       if (action === "stop" && state.isRunning) {
+        if (state.activeStudioTaskId) {
+          api(`/api/studio/tasks/${encodeURIComponent(state.activeStudioTaskId)}/cancel`, {}).catch(() => {});
+          setProgress("正在停止并恢复 YuE2...", null, null, "");
+          state.pendingGenToken++;
+          return;
+        }
         state.pendingGenToken++;
         setRunningUI(false);
       } else if (action === "pause" && state.isRunning) {
@@ -2986,47 +3212,6 @@ $("btn-prompt-save").onclick = async () => {
     await api("/api/prompts", { name, caption: cap, lyrics: $("lyrics").value });
     state.promptMine = [];
   } catch (err) { showError(err.message); }
-};
-
-$("btn-export-inputs").onclick = () => {
-  const data = {
-    format: "acemusic-generation-inputs",
-    caption: $("caption").value,
-    lyrics: $("lyrics").value,
-    language: $("language").value || undefined,
-    duration: $("duration").value ? Number($("duration").value) : undefined,
-    bpm: $("bpm").value ? Number($("bpm").value) : undefined,
-    keyscale: $("keyscale").value.trim() || undefined,
-    plan_caption: $("plan_caption").value.trim() || undefined,
-  };
-  const blob = new Blob([JSON.stringify(data, null, 2)], { type: "application/json" });
-  triggerDownload(blob, "acemusic-inputs.json");
-};
-async function importGenerationInputs(f) {
-  if (!f) return;
-  try {
-    if (f.size > 65536) throw new Error("size");
-    const data = JSON.parse(await f.text());
-    if (data.caption !== undefined) $("caption").value = data.caption;
-    if (data.lyrics !== undefined) $("lyrics").value = data.lyrics;
-    if (data.language !== undefined) {
-      $("language").value = data.language || "";
-      syncInspireLangUI();
-    }
-    if (data.duration !== undefined) $("duration").value = data.duration || "";
-    if (data.bpm !== undefined) $("bpm").value = data.bpm || "";
-    if (data.keyscale !== undefined) $("keyscale").value = data.keyscale || "";
-    if (data.plan_caption !== undefined) $("plan_caption").value = data.plan_caption || "";
-    syncStyleChips();
-    showError("");
-    toast("已导入创作参数");
-  } catch { showError("导入 JSON 失败，请检查文件格式"); }
-}
-$("btn-import-inputs").onclick = () => $("inputs-file").click();
-$("inputs-file").onchange = (e) => {
-  const f = e.target.files?.[0];
-  e.target.value = "";
-  if (f) importGenerationInputs(f);
 };
 
 $("btn-plan-preview").onclick = async () => {
