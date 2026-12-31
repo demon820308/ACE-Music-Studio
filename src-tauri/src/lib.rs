@@ -1,9 +1,13 @@
+pub mod adapters;
 pub mod audiocpp;
+pub mod catalog;
 pub mod config;
 pub mod diagnostics;
 pub mod installer;
 pub mod menu_text;
 pub mod model_hub;
+pub mod model_roles;
+pub mod model_storage;
 pub mod models_mover;
 pub mod platform;
 pub mod supervisor;
@@ -21,8 +25,8 @@ use config::{config_file_path, load_or_bootstrap_config, save_config_atomic, Stu
 use diagnostics::{CacheStats, CleanCacheResult};
 use installer::NetworkProbeResult;
 use models_mover::ModelsMoveProgress;
-use platform::system::PathHealth;
-use supervisor::{EnvironmentCheck, LaunchStatus, ServiceSupervisor};
+use platform::system::{HardwareProfile, PathHealth};
+use supervisor::{EnvironmentCheck, LaunchStatus, LaunchStep, ServiceSupervisor};
 use updater::AppUpdateInfo;
 
 pub struct AppState {
@@ -32,9 +36,47 @@ pub struct AppState {
     pub pending_app_update: Mutex<Option<AppUpdateInfo>>,
     pub audiocpp: audiocpp::AudioCppManager,
     pub model_hub: model_hub::ModelHubManager,
+    pub catalog: catalog::CatalogStore,
     pub launch_status: Mutex<LaunchStatus>,
     pub models_moving: AtomicBool,
+    pub installer_busy: AtomicBool,
     pub model_waking: AtomicBool,
+}
+
+fn build_launch_steps(phase: &str, percent: u8) -> Vec<LaunchStep> {
+    let step = |id: &str, label: &str, state: &str| LaunchStep {
+        id: id.to_string(),
+        label: label.to_string(),
+        state: state.to_string(),
+    };
+    match phase {
+        "ready" => vec![
+            step("models", "检查模型与环境", "done"),
+            step("engine", "启动推理引擎", "done"),
+            step("ui", "启动本地工作台", "done"),
+        ],
+        "error" => vec![
+            step("models", "检查模型与环境", "done"),
+            step("engine", "启动推理引擎", "error"),
+            step("ui", "启动本地工作台", "pending"),
+        ],
+        _ if percent < 28 => vec![
+            step("models", "检查模型与环境", "done"),
+            step("engine", "启动推理引擎", "active"),
+            step("ui", "启动本地工作台", "pending"),
+        ],
+        _ => vec![
+            step("models", "检查模型与环境", "done"),
+            step("engine", "启动推理引擎", "done"),
+            step("ui", "启动本地工作台", "active"),
+        ],
+    }
+}
+
+fn current_engine_log_lines(cfg: &StudioConfig) -> Vec<String> {
+    supervisor::engine_log_path_for(cfg)
+        .map(|p| supervisor::read_log_tail_lines(&p, 40))
+        .unwrap_or_default()
 }
 
 fn set_launch_status(
@@ -47,7 +89,22 @@ fn set_launch_status(
     eta_secs: Option<u64>,
 ) {
     let title = title.into();
+    let raw_detail = detail.into();
+    let (foreign_port, clean_detail) = if phase == "error" {
+        if let Some(rest) = raw_detail.strip_prefix("PORT_IN_USE:") {
+            let msg = rest.split_once('|').map(|(_, m)| m).unwrap_or(rest).to_string();
+            (Some(msg.clone()), msg)
+        } else {
+            (None, raw_detail)
+        }
+    } else {
+        (None, raw_detail)
+    };
     let state = app.state::<AppState>();
+    let log_lines = {
+        let cfg = state.config.lock().unwrap().clone();
+        current_engine_log_lines(&cfg)
+    };
     let mut guard = state.launch_status.lock().unwrap();
     let eta_deadline_ms = eta_secs.map(|secs| {
         if guard.phase == "booting" && guard.title == title && guard.eta_deadline_ms.is_some() {
@@ -60,13 +117,18 @@ fn set_launch_status(
             now_ms.saturating_add(secs.saturating_mul(1000))
         }
     });
+    let last_error = (phase == "error").then(|| clean_detail.clone()).filter(|s| !s.is_empty());
     let status = LaunchStatus {
         phase: phase.to_string(),
         percent,
         title,
-        detail: detail.into(),
+        detail: clean_detail,
         ui_url,
         eta_deadline_ms,
+        steps: build_launch_steps(phase, percent),
+        log_lines,
+        foreign_port,
+        last_error,
     };
     *guard = status.clone();
     drop(guard);
@@ -225,6 +287,7 @@ pub struct BootstrapState {
     pub cache_stats: Option<CacheStats>,
     pub resolved_models_dir: Option<PathBuf>,
     pub active_model: String,
+    pub hardware: HardwareProfile,
     pub config: StudioConfig,
     pub check: EnvironmentCheck,
 }
@@ -249,6 +312,7 @@ pub struct DeferredState {
 #[derive(Debug, Deserialize)]
 pub struct SettingsPatch {
     pub model_source: Option<String>,
+    pub hf_mirror: Option<bool>,
     pub http_proxy: Option<String>,
     pub audio_vram_gib: Option<String>,
     pub model_load_mode: Option<String>,
@@ -283,6 +347,7 @@ fn build_bootstrap_state(
     let active_model = acemusic_settings_path()
         .map(|p| read_active_model(&p))
         .unwrap_or_else(|| "flash".to_string());
+    let hardware = platform::system::detect_hardware(resolved_models_dir.as_deref().or(cfg.data_dir.as_deref()));
     BootstrapState {
         app_version: env!("CARGO_PKG_VERSION").to_string(),
         os: platform::current_os(),
@@ -297,6 +362,7 @@ fn build_bootstrap_state(
         cache_stats: None,
         resolved_models_dir,
         active_model,
+        hardware,
         config: cfg,
         check,
     }
@@ -712,12 +778,20 @@ async fn set_models_dir(
         }
 
         let cfg_snapshot = state.config.lock().unwrap().clone();
-        if state.audiocpp.status(&cfg_snapshot).job.active {
-            return Err("正在下载 Studio 模型，请等待下载完成后再移动模型目录".to_string());
-        }
-
+        let active_flags = model_storage::ActiveDownloadFlags {
+            audiocpp_active: state.audiocpp.status(&cfg_snapshot).job.active,
+            hub_active: state.model_hub.is_busy(),
+            installer_active: state.installer_busy.load(Ordering::SeqCst),
+        };
         let old_dir = cfg_snapshot.resolved_models_dir();
-        let plan = models_mover::validate_dir_change(old_dir.as_deref(), &path, should_move)?;
+        let plan = model_storage::preflight_move(
+            old_dir.as_deref(),
+            &path,
+            should_move,
+            &cfg_snapshot,
+            active_flags,
+        )?
+        .plan;
 
         let emit = |p: ModelsMoveProgress| {
             let _ = app.emit("models-move-progress", &p);
@@ -901,6 +975,9 @@ fn update_settings(
             other => return Err(format!("不支持的模型源：{other}")),
         }
     }
+    if let Some(hm) = patch.hf_mirror {
+        cfg.hf_mirror = hm;
+    }
     if let Some(proxy) = patch.http_proxy {
         let trimmed = proxy.trim();
         cfg.http_proxy = if trimmed.is_empty() {
@@ -1028,10 +1105,46 @@ fn update_settings(
 
 #[tauri::command]
 async fn probe_network(state: State<'_, AppState>) -> Result<NetworkProbeResult, String> {
-    let proxy = state.config.lock().unwrap().http_proxy.clone();
-    tauri::async_runtime::spawn_blocking(move || installer::probe_network(proxy.as_deref()))
-        .await
-        .map_err(|e| format!("网络探测任务异常：{e}"))?
+    let (proxy, hf_mirror) = {
+        let cfg = state.config.lock().unwrap();
+        (cfg.http_proxy.clone(), cfg.hf_mirror)
+    };
+    tauri::async_runtime::spawn_blocking(move || {
+        installer::probe_network_with_mirror(proxy.as_deref(), hf_mirror)
+    })
+    .await
+    .map_err(|e| format!("网络探测任务异常：{e}"))?
+}
+
+#[tauri::command]
+fn list_manual_downloads(state: State<'_, AppState>) -> Vec<model_hub::ManualDownloadEntry> {
+    let cfg = state.config.lock().unwrap().clone();
+    model_hub::manual_downloads(&cfg)
+}
+
+#[tauri::command]
+fn list_partial_files(state: State<'_, AppState>) -> Vec<model_hub::PartialFileEntry> {
+    let cfg = state.config.lock().unwrap().clone();
+    model_hub::scan_partial_files(&cfg)
+}
+
+#[tauri::command]
+fn discard_partial_file(path: String, state: State<'_, AppState>) -> Result<u64, String> {
+    let cfg = state.config.lock().unwrap().clone();
+    model_hub::discard_partial_file(&cfg, &path)
+}
+
+#[tauri::command]
+async fn adopt_models_from_dir(
+    path: String,
+    state: State<'_, AppState>,
+) -> Result<model_hub::AdoptReport, String> {
+    let cfg = state.config.lock().unwrap().clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        model_hub::adopt_local_weights(&cfg, std::path::Path::new(&path))
+    })
+    .await
+    .map_err(|e| format!("导入本地模型任务异常：{e}"))?
 }
 
 #[tauri::command]
@@ -1039,6 +1152,17 @@ async fn install_engine(
     app: AppHandle,
     state: State<'_, AppState>,
 ) -> Result<BootstrapState, String> {
+    if state.models_moving.load(Ordering::SeqCst) {
+        return Err("正在迁移模型目录，请等待完成后再安装或更新引擎".to_string());
+    }
+    if state
+        .installer_busy
+        .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
+        .is_err()
+    {
+        return Err("已有引擎或模型安装任务正在进行中".to_string());
+    }
+    let _busy = MoveBusyGuard(&state.installer_busy);
     let cfg = state.config.lock().unwrap().clone();
     let cfg_clone = cfg.clone();
     let app_clone = app.clone();
@@ -1075,6 +1199,17 @@ async fn install_models(
     app: AppHandle,
     state: State<'_, AppState>,
 ) -> Result<BootstrapState, String> {
+    if state.models_moving.load(Ordering::SeqCst) {
+        return Err("正在迁移模型目录，请等待完成后再下载模型".to_string());
+    }
+    if state
+        .installer_busy
+        .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
+        .is_err()
+    {
+        return Err("已有引擎或模型安装任务正在进行中".to_string());
+    }
+    let _busy = MoveBusyGuard(&state.installer_busy);
     let cfg = state.config.lock().unwrap().clone();
     tauri::async_runtime::spawn_blocking(move || {
         installer::setup_runtime_and_models(&app, &cfg, precision.as_deref(), model.as_deref())
@@ -1112,7 +1247,12 @@ async fn export_diagnostics(state: State<'_, AppState>) -> Result<String, String
 
 #[tauri::command]
 fn get_launch_status(state: State<'_, AppState>) -> LaunchStatus {
-    state.launch_status.lock().unwrap().clone()
+    let cfg = state.config.lock().unwrap().clone();
+    let mut st = state.launch_status.lock().unwrap().clone();
+    if st.phase == "booting" || st.phase == "error" {
+        st.log_lines = current_engine_log_lines(&cfg);
+    }
+    st
 }
 
 #[tauri::command]
@@ -1408,16 +1548,23 @@ fn start_update_bridge(app: AppHandle) -> Option<String> {
                     }
                     ("POST", "/audiocpp/install") => {
                         let state = app.state::<AppState>();
-                        let cfg = state.config.lock().unwrap().clone();
-                        let model_id = serde_json::from_str::<serde_json::Value>(req_body)
-                            .ok()
-                            .and_then(|v| v.get("model_id").and_then(|m| m.as_str()).map(String::from));
-                        match state.audiocpp.start_install(cfg, model_id) {
-                            Ok(()) => ("200 OK", serde_json::json!({ "ok": true }).to_string()),
-                            Err(err) => (
+                        if state.models_moving.load(Ordering::SeqCst) {
+                            (
                                 "409 Conflict",
-                                serde_json::json!({ "error": err }).to_string(),
-                            ),
+                                serde_json::json!({ "error": "正在迁移模型目录，请等待完成后再下载模型" }).to_string(),
+                            )
+                        } else {
+                            let cfg = state.config.lock().unwrap().clone();
+                            let model_id = serde_json::from_str::<serde_json::Value>(req_body)
+                                .ok()
+                                .and_then(|v| v.get("model_id").and_then(|m| m.as_str()).map(String::from));
+                            match state.audiocpp.start_install(cfg, model_id) {
+                                Ok(()) => ("200 OK", serde_json::json!({ "ok": true }).to_string()),
+                                Err(err) => (
+                                    "409 Conflict",
+                                    serde_json::json!({ "error": err }).to_string(),
+                                ),
+                            }
                         }
                     }
                     ("POST", "/audiocpp/cancel") => {
@@ -1489,18 +1636,132 @@ fn start_update_bridge(app: AppHandle) -> Option<String> {
                             serde_json::to_string(&catalog).unwrap_or_else(|_| "{}".to_string()),
                         )
                     }
-                    ("POST", "/models/hub/install") => {
+                    ("GET", "/models/hub/manual") => {
                         let state = app.state::<AppState>();
                         let cfg = state.config.lock().unwrap().clone();
-                        match serde_json::from_str::<model_hub::HubInstallRequest>(req_body) {
-                            Ok(install_req) => {
-                                match state.model_hub.enqueue_install(app.clone(), cfg, install_req, &state.audiocpp) {
-                                    Ok(()) => ("200 OK", serde_json::json!({ "ok": true }).to_string()),
-                                    Err(err) => ("409 Conflict", serde_json::json!({ "error": err }).to_string()),
-                                }
-                            }
-                            Err(e) => ("400 Bad Request", serde_json::json!({ "error": format!("参数无效：{e}") }).to_string()),
+                        let items = model_hub::manual_downloads(&cfg);
+                        (
+                            "200 OK",
+                            serde_json::to_string(&items).unwrap_or_else(|_| "[]".to_string()),
+                        )
+                    }
+                    ("GET", "/models/hub/partials") => {
+                        let state = app.state::<AppState>();
+                        let cfg = state.config.lock().unwrap().clone();
+                        let items = model_hub::scan_partial_files(&cfg);
+                        (
+                            "200 OK",
+                            serde_json::to_string(&items).unwrap_or_else(|_| "[]".to_string()),
+                        )
+                    }
+                    ("POST", "/models/hub/partials/discard") => {
+                        let state = app.state::<AppState>();
+                        let cfg = state.config.lock().unwrap().clone();
+                        let target = serde_json::from_str::<serde_json::Value>(req_body)
+                            .ok()
+                            .and_then(|v| v.get("path").and_then(|s| s.as_str()).map(str::to_string))
+                            .unwrap_or_default();
+                        match model_hub::discard_partial_file(&cfg, &target) {
+                            Ok(freed) => ("200 OK", serde_json::json!({ "ok": true, "freed_bytes": freed }).to_string()),
+                            Err(err) => ("400 Bad Request", serde_json::json!({ "error": err }).to_string()),
                         }
+                    }
+                    ("POST", "/models/hub/adopt") => {
+                        let state = app.state::<AppState>();
+                        let cfg = state.config.lock().unwrap().clone();
+                        let folder = serde_json::from_str::<serde_json::Value>(req_body)
+                            .ok()
+                            .and_then(|v| v.get("path").and_then(|s| s.as_str()).map(str::trim).filter(|s| !s.is_empty()).map(str::to_string));
+                        match folder {
+                            Some(p) => match model_hub::adopt_local_weights(&cfg, std::path::Path::new(&p)) {
+                                Ok(report) => ("200 OK", serde_json::to_string(&report).unwrap_or_else(|_| "{}".to_string())),
+                                Err(err) => ("400 Bad Request", serde_json::json!({ "error": err }).to_string()),
+                            },
+                            None => ("400 Bad Request", serde_json::json!({ "error": "请提供要扫描导入的本地目录路径 path" }).to_string()),
+                        }
+                    }
+                    ("POST", "/models/hub/install") => {
+                        let state = app.state::<AppState>();
+                        if state.models_moving.load(Ordering::SeqCst) {
+                            (
+                                "409 Conflict",
+                                serde_json::json!({ "error": "正在迁移模型目录，请等待完成后再下载模型" }).to_string(),
+                            )
+                        } else {
+                            let cfg = state.config.lock().unwrap().clone();
+                            match serde_json::from_str::<model_hub::HubInstallRequest>(req_body) {
+                                Ok(install_req) => {
+                                    match state.model_hub.enqueue_install(app.clone(), cfg, install_req, &state.audiocpp) {
+                                        Ok(()) => ("200 OK", serde_json::json!({ "ok": true }).to_string()),
+                                        Err(err) => ("409 Conflict", serde_json::json!({ "error": err }).to_string()),
+                                    }
+                                }
+                                Err(e) => ("400 Bad Request", serde_json::json!({ "error": format!("参数无效：{e}") }).to_string()),
+                            }
+                        }
+                    }
+                    ("GET", "/models/hub/catalog") => {
+                        let state = app.state::<AppState>();
+                        let st = state.catalog.state();
+                        ("200 OK", serde_json::to_string(&st).unwrap_or_else(|_| "{}".to_string()))
+                    }
+                    ("POST", "/models/hub/catalog/refresh") => {
+                        let state = app.state::<AppState>();
+                        let cfg = state.config.lock().unwrap().clone();
+                        match state.catalog.refresh(&cfg) {
+                            Ok(st) => ("200 OK", serde_json::to_string(&st).unwrap_or_else(|_| "{}".to_string())),
+                            Err(err) => ("502 Bad Gateway", serde_json::json!({ "error": err, "state": state.catalog.state() }).to_string()),
+                        }
+                    }
+                    ("POST", "/models/hub/catalog/apply") => {
+                        let state = app.state::<AppState>();
+                        let seq = serde_json::from_str::<serde_json::Value>(req_body)
+                            .ok()
+                            .and_then(|v| v.get("sequence").and_then(|s| s.as_u64()))
+                            .unwrap_or(0);
+                        match state.catalog.accept_pending(seq, &catalog::default_catalog_dir()) {
+                            Ok(st) => ("200 OK", serde_json::to_string(&st).unwrap_or_else(|_| "{}".to_string())),
+                            Err(err) => ("409 Conflict", serde_json::json!({ "error": err }).to_string()),
+                        }
+                    }
+                    ("POST", "/models/hub/catalog/skip") => {
+                        let state = app.state::<AppState>();
+                        let seq = serde_json::from_str::<serde_json::Value>(req_body)
+                            .ok()
+                            .and_then(|v| v.get("sequence").and_then(|s| s.as_u64()))
+                            .unwrap_or(0);
+                        match state.catalog.skip_sequence(seq, &catalog::default_catalog_dir()) {
+                            Ok(st) => ("200 OK", serde_json::to_string(&st).unwrap_or_else(|_| "{}".to_string())),
+                            Err(err) => ("400 Bad Request", serde_json::json!({ "error": err }).to_string()),
+                        }
+                    }
+                    ("POST", "/models/hub/catalog/reset") => {
+                        let state = app.state::<AppState>();
+                        match state.catalog.reset_to_builtin(&catalog::default_catalog_dir()) {
+                            Ok(st) => ("200 OK", serde_json::to_string(&st).unwrap_or_else(|_| "{}".to_string())),
+                            Err(err) => ("500 Internal Server Error", serde_json::json!({ "error": err }).to_string()),
+                        }
+                    }
+                    ("GET", "/models/hub/loras/installed") => {
+                        let state = app.state::<AppState>();
+                        let cfg = state.config.lock().unwrap().clone();
+                        let items = cfg
+                            .resolved_models_dir()
+                            .map(|md| adapters::list_installed_adapters(&md.join("loras")))
+                            .unwrap_or_default();
+                        ("200 OK", serde_json::to_string(&items).unwrap_or_else(|_| "[]".to_string()))
+                    }
+                    ("GET", "/models/hub/storage") => {
+                        let state = app.state::<AppState>();
+                        let cfg = state.config.lock().unwrap().clone();
+                        let flags = model_storage::ActiveDownloadFlags {
+                            audiocpp_active: state.audiocpp.status(&cfg).job.active,
+                            hub_active: state.model_hub.is_busy(),
+                            installer_active: state.installer_busy.load(Ordering::SeqCst),
+                        };
+                        let active = model_storage::collect_active_downloads(&cfg, flags);
+                        let bd = model_storage::inspect_storage_breakdown(&cfg, active);
+                        ("200 OK", serde_json::to_string(&bd).unwrap_or_else(|_| "{}".to_string()))
                     }
                     ("POST", "/models/hub/cancel") => {
                         let state = app.state::<AppState>();
@@ -1721,6 +1982,24 @@ fn start_update_bridge(app: AppHandle) -> Option<String> {
                             }
                         }
                     }
+                    ("POST", "/engine/sleep") => {
+                        let state = app.state::<AppState>();
+                        if state.launch_status.lock().unwrap().phase == "booting" {
+                            (
+                                "409 Conflict",
+                                serde_json::json!({ "ok": false, "error": "引擎正在启动中，请稍候再释放显存" }).to_string(),
+                            )
+                        } else {
+                            let cfg = state.config.lock().unwrap().clone();
+                            let mut sup = state.supervisor.lock().unwrap();
+                            let stopped = sup.stop_backend_only(&cfg, Duration::from_secs(20));
+                            sup.set_engine_sleeping(true);
+                            (
+                                "200 OK",
+                                serde_json::json!({ "ok": true, "stopped": stopped, "state": "sleeping" }).to_string(),
+                            )
+                        }
+                    }
                     _ => (
                         "404 Not Found",
                         serde_json::json!({ "error": "Not found" }).to_string(),
@@ -1761,6 +2040,9 @@ pub fn run() {
         }
     }
 
+    let catalog_store = catalog::CatalogStore::new();
+    let _ = catalog_store.load_cached(&catalog::default_catalog_dir());
+
     tauri::Builder::default()
         .plugin(tauri_plugin_dialog::init())
         .manage(AppState {
@@ -1770,8 +2052,10 @@ pub fn run() {
             pending_app_update: Mutex::new(None),
             audiocpp: audiocpp::AudioCppManager::default(),
             model_hub: model_hub::ModelHubManager::default(),
+            catalog: catalog_store,
             launch_status: Mutex::new(LaunchStatus::default()),
             models_moving: AtomicBool::new(false),
+            installer_busy: AtomicBool::new(false),
             model_waking: AtomicBool::new(false),
         })
         .invoke_handler(tauri::generate_handler![
@@ -1782,6 +2066,10 @@ pub fn run() {
             set_active_model,
             update_settings,
             probe_network,
+            list_manual_downloads,
+            list_partial_files,
+            discard_partial_file,
+            adopt_models_from_dir,
             check_app_update,
             get_pending_app_update,
             install_app_update,

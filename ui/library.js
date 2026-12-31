@@ -2,7 +2,7 @@ import { state, $, api, fmtTime, audio, SVG_PAUSE, SVG_PLAY, SOURCE_LABEL, fmtMe
 import { t } from "/i18n.js";
 import { openDetail, playAudioSafe } from "/player-detail.js";
 import { setRunningUI, pollEvents, songDrag, setReference } from "/composer.js";
-import { openStemsModal } from "/audio-tools.js";
+import { openStemsModal, openEvidenceModal } from "/audio-tools.js";
 import { openRetakeWorkspace, syncRetakeSessionState } from "/retake-studio.js";
 
 export function syncFilterUI() {
@@ -412,6 +412,14 @@ function openDownloadFormatMenu(song, anchorEl) {
   positionFloatingMenu(menu, anchorEl);
 }
 $("song-dl-menu")?.addEventListener("click", (e) => {
+  const evBtn = e.target.closest("[data-dl-evidence]");
+  if (evBtn) {
+    e.preventDefault();
+    const song = dlMenuSong;
+    closeDownloadFormatMenu();
+    if (song) openEvidenceModal(song);
+    return;
+  }
   const link = e.target.closest("[data-dl-fmt]");
   if (!link) return;
   e.preventDefault();
@@ -462,6 +470,8 @@ $("song-ctx-menu")?.addEventListener("click", async (e) => {
   } else if (action === "download") {
     const fmt = $("dl-format").value || "mp3";
     triggerDownload(`/api/sessions/${song.id}/${fmt}`, `${song.title || "未命名作品"}.${fmt}`);
+  } else if (action === "evidence") {
+    openEvidenceModal(song);
   } else if (action === "detail") {
     await openDetail(song.id, false);
   } else if (action === "delete") {

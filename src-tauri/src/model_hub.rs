@@ -7,9 +7,11 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 use tauri::AppHandle;
 
+use crate::adapters;
 use crate::audiocpp::{self, AudioCppManager, AudioCppStatus};
 use crate::config::StudioConfig;
 use crate::installer::{self, SetupOptions};
+use crate::model_roles;
 use crate::platform;
 use crate::supervisor;
 
@@ -172,6 +174,11 @@ pub struct HubSubItem {
     pub approx_download_bytes: u64,
     pub license: Option<String>,
     pub note: Option<String>,
+    pub role: Option<String>,
+    pub advanced: bool,
+    pub shared_by: Vec<String>,
+    pub protected: bool,
+    pub delete_reason: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -181,6 +188,10 @@ pub struct HubMainModel {
     pub installed: bool,
     pub active: bool,
     pub size_bytes: u64,
+    pub scene_group: String,
+    pub advanced: bool,
+    pub protected: bool,
+    pub delete_reason: Option<String>,
     pub sub_items: Vec<HubSubItem>,
 }
 
@@ -232,6 +243,54 @@ pub struct ModelHubSnapshot {
     pub picture: Option<serde_json::Value>,
     pub job: HubJobState,
     pub queue_len: usize,
+}
+
+#[derive(Debug, Clone, Serialize, PartialEq, Eq)]
+pub struct AdoptRefusal {
+    pub file: String,
+    pub path: String,
+    /// "size" | "sha256" | "invalid" | "unknown" | "io"
+    pub kind: String,
+    pub reason: String,
+    pub size: u64,
+    pub expected_bytes: Option<u64>,
+    pub expected_sha256: Option<String>,
+    pub source: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct AdoptReport {
+    pub picked: bool,
+    pub adopted: Vec<String>,
+    pub skipped_existing: Vec<String>,
+    pub refused: Vec<AdoptRefusal>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct ManualDownloadEntry {
+    pub id: String,
+    pub label: String,
+    pub group: String,
+    pub filename: String,
+    pub url: String,
+    pub mirror_url: Option<String>,
+    pub target_path: String,
+    pub bytes: Option<u64>,
+    pub sha256: Option<String>,
+    pub installed: bool,
+    pub partial_bytes: u64,
+    pub partial_path: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct PartialFileEntry {
+    pub id: String,
+    pub label: String,
+    pub path: String,
+    pub bytes: u64,
+    pub expected_bytes: Option<u64>,
+    pub resume_kind: Option<String>,
+    pub resume_id: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -437,6 +496,11 @@ fn inspect_generation_models(data_dir: &Path, models_dir: &Path, active_model: &
                 approx_download_bytes: approx_prec_bytes(&p.id),
                 license: None,
                 note: None,
+                role: Some("lm".to_string()),
+                advanced: p.id != "bf16",
+                shared_by: Vec::new(),
+                protected: false,
+                delete_reason: None,
             }
         })
         .collect();
@@ -452,6 +516,11 @@ fn inspect_generation_models(data_dir: &Path, models_dir: &Path, active_model: &
         approx_download_bytes: 600_000_000,
         license: None,
         note: Some("用于加速 Flash LM 生成吞吐".to_string()),
+        role: Some("drafter".to_string()),
+        advanced: true,
+        shared_by: Vec::new(),
+        protected: false,
+        delete_reason: None,
     });
 
     let flash_size = dir_size_bytes(&models_dir.join("dit"))
@@ -485,6 +554,17 @@ fn inspect_generation_models(data_dir: &Path, models_dir: &Path, active_model: &
             approx_download_bytes: approx,
             license: None,
             note: None,
+            role: Some(match group {
+                "shared" => "tokenizer",
+                "step_lm" => "lm",
+                "step_vae" => "vae",
+                "step_dit" => "backbone",
+                _ => "backbone",
+            }.to_string()),
+            advanced: matches!(id, "lm-0.6B" | "vae-scragvae" | "dit-sft" | "dit-turbo" | "dit-xl-turbo"),
+            shared_by: Vec::new(),
+            protected: false,
+            delete_reason: None,
         }
     })
     .collect();
@@ -498,6 +578,10 @@ fn inspect_generation_models(data_dir: &Path, models_dir: &Path, active_model: &
             installed: installed_map.get("flash").copied().unwrap_or(false),
             active: active_model == "flash",
             size_bytes: flash_size,
+            scene_group: "vocals".to_string(),
+            advanced: false,
+            protected: false,
+            delete_reason: None,
             sub_items: flash_subs,
         },
         HubMainModel {
@@ -506,6 +590,10 @@ fn inspect_generation_models(data_dir: &Path, models_dir: &Path, active_model: &
             installed: installed_map.get("yue2").copied().unwrap_or(false),
             active: active_model == "yue2",
             size_bytes: yue2_size,
+            scene_group: "vocals".to_string(),
+            advanced: false,
+            protected: false,
+            delete_reason: None,
             sub_items: Vec::new(),
         },
         HubMainModel {
@@ -514,6 +602,10 @@ fn inspect_generation_models(data_dir: &Path, models_dir: &Path, active_model: &
             installed: installed_map.get("ace-step-1.5").copied().unwrap_or(false),
             active: active_model == "ace-step-1.5",
             size_bytes: dir_size_bytes(&step15_dir),
+            scene_group: "vocals".to_string(),
+            advanced: false,
+            protected: false,
+            delete_reason: None,
             sub_items: step15_subs,
         },
         HubMainModel {
@@ -522,6 +614,10 @@ fn inspect_generation_models(data_dir: &Path, models_dir: &Path, active_model: &
             installed: installed_map.get("ace-step-1.0").copied().unwrap_or(false),
             active: active_model == "ace-step-1.0",
             size_bytes: dir_size_bytes(&step10_dir),
+            scene_group: "vocals".to_string(),
+            advanced: true,
+            protected: false,
+            delete_reason: None,
             sub_items: Vec::new(),
         },
     ]
@@ -674,7 +770,11 @@ const LORA_HUB_SOURCE_URL: &str = "https://huggingface.co/models?other=ACE-Step/
 const MAX_LORA_BYTES: u64 = 2 * 1024 * 1024 * 1024;
 
 fn hf_api_bases(cfg: &StudioConfig) -> Vec<&'static str> {
-    if cfg.model_source == "huggingface" || cfg.http_proxy.as_deref().map(str::trim).is_some_and(|s| !s.is_empty()) {
+    if cfg.hf_mirror {
+        vec!["https://hf-mirror.com", "https://huggingface.co"]
+    } else if cfg.model_source == "huggingface"
+        || cfg.http_proxy.as_deref().map(str::trim).is_some_and(|s| !s.is_empty())
+    {
         vec!["https://huggingface.co", "https://hf-mirror.com"]
     } else {
         vec!["https://hf-mirror.com", "https://huggingface.co"]
@@ -1099,14 +1199,36 @@ fn download_lora(
                 return Err(format!("SHA-256 校验失败（期望 {}，实际 {}）", &expected[..expected.len().min(12)], &actual[..actual.len().min(12)]));
             }
         }
-        if let Err(e) = validate_safetensors_file(&part) {
-            let _ = fs::remove_file(&part);
-            return Err(e);
-        }
+        let insp = match adapters::inspect_safetensors_header(&part) {
+            Ok(i) => i,
+            Err(e) => {
+                let _ = fs::remove_file(&part);
+                return Err(e);
+            }
+        };
         if dest.exists() {
             let _ = fs::remove_file(&dest);
         }
         fs::rename(&part, &dest).map_err(|e| format!("发布权重文件失败：{e}"))?;
+        let file_bytes = fs::metadata(&dest).map(|m| m.len()).unwrap_or(0);
+        let meta = adapters::AdapterMeta {
+            id: repo_id.to_string(),
+            name: req.id.clone(),
+            filename: dest_name.clone(),
+            family: insp.family,
+            format: insp.format,
+            input_width: insp.input_width,
+            rank: insp.rank,
+            slots: insp.slots,
+            trigger: None,
+            repo_id: Some(repo_id.to_string()),
+            sha256: expected_sha256.clone(),
+            bytes: file_bytes,
+            installed_at: adapters::now_unix_secs(),
+            compatible_models: insp.compatible_models,
+            legacy: false,
+        };
+        let _ = adapters::write_adapter_meta_atomic(&dest, &meta);
         return Ok(());
     }
     Err(if last_err.is_empty() { format!("下载 {repo_id} 失败") } else { last_err })
@@ -1122,6 +1244,10 @@ pub struct ModelHubManager {
 }
 
 impl ModelHubManager {
+    pub fn is_busy(&self) -> bool {
+        self.job.lock().unwrap().active
+    }
+
     pub fn lora_catalog(&self, cfg: &StudioConfig, refresh: bool) -> LoraCatalogResponse {
         use std::time::{SystemTime, UNIX_EPOCH};
         let models_dir = cfg.resolved_models_dir();
@@ -1186,7 +1312,7 @@ impl ModelHubManager {
     ) -> ModelHubSnapshot {
         let data_dir = cfg.data_dir.clone();
         let models_dir = cfg.resolved_models_dir();
-        let (total_used_bytes, available_bytes, generation, addons, python_tools) =
+        let (total_used_bytes, available_bytes, mut generation, addons, python_tools) =
             match (data_dir.as_deref(), models_dir.as_deref()) {
                 (Some(dd), Some(md)) => (
                     dir_size_bytes(md),
@@ -1197,6 +1323,30 @@ impl ModelHubManager {
                 ),
                 _ => (0, None, Vec::new(), Vec::new(), Vec::new()),
             };
+
+        if let Some(md) = models_dir.as_deref() {
+            let refs = model_roles::build_role_refs(md, &generation);
+            for m in &mut generation {
+                if let Err(reason) = model_roles::check_delete_guard("generation", &m.id, active_model, cfg, md, &refs) {
+                    m.protected = true;
+                    m.delete_reason = Some(reason);
+                }
+                for s in &mut m.sub_items {
+                    let (kind, asset_id) = if s.group == "precision" {
+                        ("precision", format!("precision:{}", s.id))
+                    } else if s.group == "drafter" {
+                        ("drafter", "drafter:drafter".to_string())
+                    } else {
+                        ("step15_part", format!("step15_part:{}", s.id))
+                    };
+                    s.shared_by = model_roles::shared_by_for(&asset_id, &refs);
+                    if let Err(reason) = model_roles::check_delete_guard(kind, &s.id, active_model, cfg, md, &refs) {
+                        s.protected = true;
+                        s.delete_reason = Some(reason);
+                    }
+                }
+            }
+        }
 
         let storage = HubStorageInfo {
             models_dir: models_dir.as_ref().map(|p| p.display().to_string()),
@@ -1334,6 +1484,15 @@ impl ModelHubManager {
             return Err("当前有下载任务正在进行，请等待完成或取消后再删除".to_string());
         }
         let models_dir = cfg.resolved_models_dir().ok_or_else(|| "尚未配置模型目录".to_string())?;
+        let gen_for_refs = cfg
+            .data_dir
+            .as_deref()
+            .map(|dd| inspect_generation_models(dd, &models_dir, active_model))
+            .unwrap_or_default();
+        let role_refs = model_roles::build_role_refs(&models_dir, &gen_for_refs);
+        if matches!(req.kind.as_str(), "precision" | "generation" | "step15_part") {
+            model_roles::check_delete_guard(&req.kind, &req.id, active_model, cfg, &models_dir, &role_refs)?;
+        }
         match req.kind.as_str() {
             "audiocpp" => audiocpp::AudioCppManager::delete_model(cfg, &req.id),
             "python_tool" => {
@@ -1812,4 +1971,602 @@ mod tests {
         let _ = fs::remove_file(&ok_path);
         let _ = fs::remove_file(&bad_path);
     }
+
+    #[test]
+    fn adopt_checks_sha256_and_reports_exact_refusal_reasons() {
+        let base = std::env::temp_dir().join(format!("ace_music_adopt_test_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&base);
+        let src = base.join("src");
+        let models = base.join("models");
+        fs::create_dir_all(&src).unwrap();
+        fs::create_dir_all(&models).unwrap();
+
+        let cfg = StudioConfig {
+            data_dir: Some(base.clone()),
+            models_dir: Some(models.clone()),
+            ..Default::default()
+        };
+
+        let unknown = src.join("random-other.gguf");
+        fs::write(&unknown, b"abc").unwrap();
+
+        let spec = &audiocpp::STUDIO_MODELS[0];
+        let spec_name = audiocpp::filename_from_url(spec.file.url);
+        let bad_size = src.join(&spec_name);
+        fs::write(&bad_size, b"tiny-wrong-size").unwrap();
+
+        let report = adopt_local_weights(&cfg, &src).unwrap();
+        assert!(report.picked);
+        assert!(report.adopted.is_empty());
+        assert_eq!(report.refused.len(), 2);
+        assert!(report.refused.iter().any(|r| r.file == "random-other.gguf" && r.kind == "unknown"));
+        assert!(report.refused.iter().any(|r| r.file == spec_name && r.kind == "size" && r.expected_bytes == Some(spec.file.size)));
+
+        assert_eq!(
+            installer::sha256_file_hex(&unknown).unwrap(),
+            "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
+        );
+
+        // Safe discard rejects path outside managed roots and accepts .part inside models_dir.
+        let part_in = models.join("audio.cpp").join("demo.gguf.part");
+        fs::create_dir_all(part_in.parent().unwrap()).unwrap();
+        fs::write(&part_in, b"partial-data").unwrap();
+        assert!(discard_partial_file(&cfg, &unknown.display().to_string()).is_err());
+        let freed = discard_partial_file(&cfg, &part_in.display().to_string()).unwrap();
+        assert_eq!(freed, 12);
+        assert!(!part_in.exists());
+
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn manual_downloads_expose_pinned_urls_bytes_and_hashes() {
+        let cfg = StudioConfig {
+            data_dir: Some(PathBuf::from("D:/ACE-Music-Test")),
+            models_dir: Some(PathBuf::from("D:/ACE-Music-Test/models")),
+            ..Default::default()
+        };
+        let entries = manual_downloads(&cfg);
+        assert!(entries.len() >= audiocpp::STUDIO_MODELS.len());
+        let bs = entries.iter().find(|e| e.id == "audiocpp:bs-roformer").unwrap();
+        assert_eq!(bs.sha256.as_deref(), Some(audiocpp::STUDIO_MODELS[0].file.sha256));
+        assert_eq!(bs.bytes, Some(audiocpp::STUDIO_MODELS[0].file.size));
+        assert!(bs.mirror_url.as_deref().unwrap_or("").starts_with("https://hf-mirror.com/"));
+    }
+}
+
+fn hf_mirror_for(url: &str) -> Option<String> {
+    url.strip_prefix("https://huggingface.co/")
+        .map(|rest| format!("https://hf-mirror.com/{rest}"))
+}
+
+fn audiocpp_part_path(dest_path: &Path) -> PathBuf {
+    dest_path.with_extension(format!(
+        "{}.part",
+        dest_path.extension().and_then(|s| s.to_str()).unwrap_or("bin")
+    ))
+}
+
+fn collect_part_files(dir: &Path, depth: usize, out: &mut Vec<PathBuf>) {
+    let Ok(entries) = fs::read_dir(dir) else { return };
+    for entry in entries.flatten() {
+        let path = entry.path();
+        if path.is_file() {
+            if path.extension().and_then(|s| s.to_str()).is_some_and(|e| e.eq_ignore_ascii_case("part")) {
+                out.push(path);
+            }
+        } else if depth > 0 && path.is_dir() {
+            collect_part_files(&path, depth - 1, out);
+        }
+    }
+}
+
+pub fn scan_partial_files(cfg: &StudioConfig) -> Vec<PartialFileEntry> {
+    let mut results = Vec::new();
+    let mut seen = std::collections::HashSet::new();
+
+    // 1) Engine archive .part under data_dir/tmp
+    if let Some(data_dir) = &cfg.data_dir {
+        if let Ok(asset) = platform::upstream::resolve_engine_asset(platform::current_os(), platform::current_arch()) {
+            let eng_part = data_dir.join("tmp").join(format!("{}.part", asset.archive_name));
+            if eng_part.is_file() {
+                if let Ok(meta) = fs::metadata(&eng_part) {
+                    if seen.insert(eng_part.clone()) {
+                        results.push(PartialFileEntry {
+                            id: format!("engine:{}", asset.archive_name),
+                            label: format!("推理引擎 ({})", asset.archive_name),
+                            path: eng_part.display().to_string(),
+                            bytes: meta.len(),
+                            expected_bytes: None,
+                            resume_kind: Some("engine".to_string()),
+                            resume_id: Some("engine".to_string()),
+                        });
+                    }
+                }
+            }
+        }
+    }
+
+    let Some(models_dir) = cfg.resolved_models_dir() else {
+        return results;
+    };
+
+    // 2) Known audio.cpp model & aligner .part files
+    if let Some(ac_dir) = audiocpp::audiocpp_models_dir(cfg) {
+        for spec in audiocpp::STUDIO_MODELS {
+            for (file, tag) in std::iter::once((spec.file, spec.id.to_string())).chain(
+                spec.aligner.map(|a| (a, format!("{} aligner", spec.id))),
+            ) {
+                let fname = audiocpp::filename_from_url(file.url);
+                let part = audiocpp_part_path(&ac_dir.join(&fname));
+                if part.is_file() {
+                    if let Ok(meta) = fs::metadata(&part) {
+                        if seen.insert(part.clone()) {
+                            results.push(PartialFileEntry {
+                                id: format!("audiocpp:{tag}"),
+                                label: format!("{tag} ({fname})"),
+                                path: part.display().to_string(),
+                                bytes: meta.len(),
+                                expected_bytes: Some(file.size),
+                                resume_kind: Some("audiocpp".to_string()),
+                                resume_id: Some(spec.id.to_string()),
+                            });
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    // 3) Python tool checkpoints .part
+    let torch_dir = torch_checkpoints_dir(&models_dir);
+    for (id, fname, expected) in [
+        ("mms-fa", "model.pt", 1_260_000_000u64),
+        ("hdemucs", "hdemucs_high_trained.pt", 335_000_000u64),
+    ] {
+        let part = torch_dir.join(format!("{fname}.part"));
+        if part.is_file() {
+            if let Ok(meta) = fs::metadata(&part) {
+                if seen.insert(part.clone()) {
+                    results.push(PartialFileEntry {
+                        id: format!("python_tool:{id}"),
+                        label: format!("{id} ({fname})"),
+                        path: part.display().to_string(),
+                        bytes: meta.len(),
+                        expected_bytes: Some(expected),
+                        resume_kind: Some("python_tool".to_string()),
+                        resume_id: Some(id.to_string()),
+                    });
+                }
+            }
+        }
+    }
+
+    // 4) Any other leftover .part files inside models_dir or data_dir/tmp
+    let mut extras = Vec::new();
+    collect_part_files(&models_dir, 3, &mut extras);
+    if let Some(data_dir) = &cfg.data_dir {
+        collect_part_files(&data_dir.join("tmp"), 2, &mut extras);
+    }
+    for path in extras {
+        if !seen.insert(path.clone()) {
+            continue;
+        }
+        let Ok(meta) = fs::metadata(&path) else { continue };
+        let fname = path.file_name().and_then(|s| s.to_str()).unwrap_or("unknown.part");
+        results.push(PartialFileEntry {
+            id: format!("file:{fname}"),
+            label: fname.to_string(),
+            path: path.display().to_string(),
+            bytes: meta.len(),
+            expected_bytes: None,
+            resume_kind: None,
+            resume_id: None,
+        });
+    }
+    results
+}
+
+pub fn discard_partial_file(cfg: &StudioConfig, target: &str) -> Result<u64, String> {
+    let raw = PathBuf::from(target.trim());
+    if !raw.is_file() {
+        return Err("目标 .part 文件不存在".to_string());
+    }
+    if !raw
+        .extension()
+        .and_then(|s| s.to_str())
+        .is_some_and(|e| e.eq_ignore_ascii_case("part"))
+    {
+        return Err("出于安全考虑，只允许丢弃扩展名为 .part 的未完成下载文件".to_string());
+    }
+    let canon = fs::canonicalize(&raw).map_err(|e| format!("无法解析文件路径：{e}"))?;
+    let mut roots = Vec::new();
+    if let Some(md) = cfg.resolved_models_dir() {
+        if let Ok(c) = fs::canonicalize(md) {
+            roots.push(c);
+        }
+    }
+    if let Some(dd) = &cfg.data_dir {
+        if let Ok(c) = fs::canonicalize(dd.join("tmp")) {
+            roots.push(c);
+        }
+    }
+    if !roots.iter().any(|r| canon.starts_with(r)) {
+        return Err("拒绝删除：目标文件不在受控的 models 或 tmp 目录内".to_string());
+    }
+    let bytes = fs::metadata(&canon).map(|m| m.len()).unwrap_or(0);
+    fs::remove_file(&canon).map_err(|e| format!("删除 .part 文件失败：{e}"))?;
+    Ok(bytes)
+}
+
+pub fn manual_downloads(cfg: &StudioConfig) -> Vec<ManualDownloadEntry> {
+    let mut items = Vec::new();
+    let models_dir = cfg.resolved_models_dir();
+
+    // 1) Engine archive (pinned release version & .sha256 sidecar URL)
+    if let Ok(asset) = platform::upstream::resolve_engine_asset(platform::current_os(), platform::current_arch()) {
+        let base = platform::upstream::engine_release_base();
+        let installed = cfg
+            .data_dir
+            .as_ref()
+            .is_some_and(|d| platform::paths::engine_path_in(d, platform::current_os()).is_file());
+        let part = cfg
+            .data_dir
+            .as_ref()
+            .map(|d| d.join("tmp").join(format!("{}.part", asset.archive_name)));
+        let partial_bytes = part.as_ref().and_then(|p| fs::metadata(p).ok().map(|m| m.len())).unwrap_or(0);
+        let target_path = cfg
+            .data_dir
+            .as_ref()
+            .map(|d| d.join("tmp").join(asset.archive_name).display().to_string())
+            .unwrap_or_else(|| format!("<data_dir>/tmp/{}", asset.archive_name));
+        items.push(ManualDownloadEntry {
+            id: "engine".to_string(),
+            label: format!("推理引擎 {}（含 .sha256 清单）", platform::upstream::SUPPORTED_ENGINE_VERSION),
+            group: "engine".to_string(),
+            filename: asset.archive_name.to_string(),
+            url: format!("{base}/{}", asset.archive_name),
+            mirror_url: Some(format!("{}/{base}/{}", installer::GH_MIRRORS[0], asset.archive_name)),
+            target_path,
+            bytes: None,
+            sha256: None,
+            installed,
+            partial_bytes,
+            partial_path: (partial_bytes > 0).then(|| part.unwrap().display().to_string()),
+        });
+    }
+
+    // 2) audio.cpp pinned GGUF models (exact URL, bytes, and authoritative SHA-256)
+    let ac_dir = audiocpp::audiocpp_models_dir(cfg);
+    let mut seen_files = std::collections::HashSet::new();
+    for spec in audiocpp::STUDIO_MODELS {
+        let fname = audiocpp::filename_from_url(spec.file.url);
+        let dest = ac_dir
+            .as_ref()
+            .map(|d| d.join(&fname))
+            .unwrap_or_else(|| PathBuf::from("<models_dir>/audio.cpp").join(&fname));
+        let part = audiocpp_part_path(&dest);
+        let installed = ac_dir.as_ref().is_some_and(|d| d.join(format!("{}.json", spec.id)).is_file());
+        let partial_bytes = fs::metadata(&part).map(|m| m.len()).unwrap_or(0);
+        if seen_files.insert(fname.clone()) {
+            items.push(ManualDownloadEntry {
+                id: format!("audiocpp:{}", spec.id),
+                label: format!("audio.cpp · {}", spec.id),
+                group: "audiocpp".to_string(),
+                filename: fname,
+                url: spec.file.url.to_string(),
+                mirror_url: hf_mirror_for(spec.file.url),
+                target_path: dest.display().to_string(),
+                bytes: Some(spec.file.size),
+                sha256: Some(spec.file.sha256.to_string()),
+                installed,
+                partial_bytes,
+                partial_path: (partial_bytes > 0).then(|| part.display().to_string()),
+            });
+        }
+        if let Some(aligner) = spec.aligner {
+            let afname = audiocpp::filename_from_url(aligner.url);
+            if seen_files.insert(afname.clone()) {
+                let adest = ac_dir
+                    .as_ref()
+                    .map(|d| d.join(&afname))
+                    .unwrap_or_else(|| PathBuf::from("<models_dir>/audio.cpp").join(&afname));
+                let apart = audiocpp_part_path(&adest);
+                let apbytes = fs::metadata(&apart).map(|m| m.len()).unwrap_or(0);
+                items.push(ManualDownloadEntry {
+                    id: format!("audiocpp:{}-aligner", spec.id),
+                    label: format!("audio.cpp · {} aligner", spec.id),
+                    group: "audiocpp".to_string(),
+                    filename: afname,
+                    url: aligner.url.to_string(),
+                    mirror_url: hf_mirror_for(aligner.url),
+                    target_path: adest.display().to_string(),
+                    bytes: Some(aligner.size),
+                    sha256: Some(aligner.sha256.to_string()),
+                    installed: adest.is_file(),
+                    partial_bytes: apbytes,
+                    partial_path: (apbytes > 0).then(|| apart.display().to_string()),
+                });
+            }
+        }
+    }
+
+    // 3) Python tool checkpoints (fixed upstream URLs; no bundled SHA-256 manifest)
+    let torch_dir = models_dir.as_ref().map(|m| torch_checkpoints_dir(m));
+    for (id, label, fname, url, approx) in [
+        (
+            "mms-fa",
+            "MMS_FA 歌词对齐模型",
+            "model.pt",
+            "https://dl.fbaipublicfiles.com/mms/torchaudio/ctc_alignment_mling_uroman/model.pt",
+            1_260_000_000u64,
+        ),
+        (
+            "hdemucs",
+            "HDemucs 四轨分离模型",
+            "hdemucs_high_trained.pt",
+            "https://download.pytorch.org/torchaudio/models/hdemucs_high_trained.pt",
+            335_000_000u64,
+        ),
+    ] {
+        let dest = torch_dir
+            .as_ref()
+            .map(|d| d.join(fname))
+            .unwrap_or_else(|| PathBuf::from("<models_dir>/torch-cache/hub/checkpoints").join(fname));
+        let part = dest.with_file_name(format!("{fname}.part"));
+        let pbytes = fs::metadata(&part).map(|m| m.len()).unwrap_or(0);
+        let installed = models_dir
+            .as_ref()
+            .is_some_and(|m| find_torch_checkpoint(m, fname).is_some());
+        items.push(ManualDownloadEntry {
+            id: format!("python_tool:{id}"),
+            label: label.to_string(),
+            group: "python_tool".to_string(),
+            filename: fname.to_string(),
+            url: url.to_string(),
+            mirror_url: None,
+            target_path: dest.display().to_string(),
+            bytes: Some(approx),
+            sha256: None,
+            installed,
+            partial_bytes: pbytes,
+            partial_path: (pbytes > 0).then(|| part.display().to_string()),
+        });
+    }
+
+    items
+}
+
+fn collect_adoptable_files(dir: &Path, depth: usize, out: &mut Vec<PathBuf>) {
+    let Ok(entries) = fs::read_dir(dir) else { return };
+    for entry in entries.flatten() {
+        let path = entry.path();
+        let name = path.file_name().and_then(|s| s.to_str()).unwrap_or("");
+        if name.starts_with('.') {
+            continue;
+        }
+        if path.is_file() {
+            out.push(path);
+        } else if depth > 0 && path.is_dir() {
+            collect_adoptable_files(&path, depth - 1, out);
+        }
+    }
+}
+
+fn link_or_copy_atomic(src: &Path, dest: &Path) -> Result<(), String> {
+    if let Some(parent) = dest.parent() {
+        fs::create_dir_all(parent).map_err(|e| format!("创建目标目录失败：{e}"))?;
+    }
+    if fs::hard_link(src, dest).is_ok() {
+        return Ok(());
+    }
+    let tmp = dest.with_extension(format!(
+        "{}.adopt.tmp",
+        dest.extension().and_then(|s| s.to_str()).unwrap_or("bin")
+    ));
+    let mut reader = fs::File::open(src).map_err(|e| format!("读取源文件失败：{e}"))?;
+    let mut writer = fs::File::create(&tmp).map_err(|e| format!("创建临时文件失败：{e}"))?;
+    std::io::copy(&mut reader, &mut writer).map_err(|e| format!("复制文件失败：{e}"))?;
+    writer.sync_all().map_err(|e| format!("落盘临时文件失败：{e}"))?;
+    drop(writer);
+    if dest.exists() {
+        let _ = fs::remove_file(dest);
+    }
+    fs::rename(&tmp, dest).map_err(|e| {
+        let _ = fs::remove_file(&tmp);
+        format!("发布文件失败：{e}")
+    })
+}
+
+pub fn adopt_local_weights(cfg: &StudioConfig, source_dir: &Path) -> Result<AdoptReport, String> {
+    if !source_dir.is_dir() {
+        return Err("所选路径不是有效文件夹".to_string());
+    }
+    let models_dir = cfg.resolved_models_dir().ok_or_else(|| "尚未配置模型目录".to_string())?;
+    let ac_dir = models_dir.join("audio.cpp");
+
+    let mut entries = Vec::new();
+    collect_adoptable_files(source_dir, 6, &mut entries);
+
+    let mut adopted = Vec::new();
+    let mut skipped_existing = Vec::new();
+    let mut refused = Vec::new();
+
+    // Build pinned lookup table for audio.cpp GGUFs + aligners
+    let mut pinned: Vec<(&str, audiocpp::StudioModelFile, Option<&audiocpp::StudioModelSpec>, String)> = Vec::new();
+    for spec in audiocpp::STUDIO_MODELS {
+        pinned.push((spec.id, spec.file, Some(spec), audiocpp::filename_from_url(spec.file.url)));
+        if let Some(aligner) = spec.aligner {
+            pinned.push((spec.id, aligner, None, audiocpp::filename_from_url(aligner.url)));
+        }
+    }
+
+    for path in entries {
+        let fname = path.file_name().and_then(|s| s.to_str()).unwrap_or("").to_string();
+        let ext = path.extension().and_then(|s| s.to_str()).unwrap_or("").to_ascii_lowercase();
+        let size = fs::metadata(&path).map(|m| m.len()).unwrap_or(0);
+
+        if ext == "gguf" {
+            let Some((_id, file, spec_opt, expected_name)) = pinned.iter().find(|(_, _, _, n)| n == &fname) else {
+                refused.push(AdoptRefusal {
+                    file: fname,
+                    path: path.display().to_string(),
+                    kind: "unknown".to_string(),
+                    reason: "未在本地音频工具清单中找到该 GGUF 文件名，已跳过。".to_string(),
+                    size,
+                    expected_bytes: None,
+                    expected_sha256: None,
+                    source: None,
+                });
+                continue;
+            };
+            if size != file.size {
+                refused.push(AdoptRefusal {
+                    file: fname,
+                    path: path.display().to_string(),
+                    kind: "size".to_string(),
+                    reason: format!("文件字节数不匹配（当前 {size} 字节，要求精确 {} 字节）。", file.size),
+                    size,
+                    expected_bytes: Some(file.size),
+                    expected_sha256: Some(file.sha256.to_string()),
+                    source: Some(file.url.to_string()),
+                });
+                continue;
+            }
+            let dest = ac_dir.join(expected_name);
+            if dest.is_file() {
+                if let Ok(existing_sha) = installer::sha256_file_hex(&dest) {
+                    if existing_sha.eq_ignore_ascii_case(file.sha256) {
+                        skipped_existing.push(fname);
+                        continue;
+                    }
+                }
+            }
+            let actual_sha = match installer::sha256_file_hex(&path) {
+                Ok(h) => h,
+                Err(e) => {
+                    refused.push(AdoptRefusal {
+                        file: fname,
+                        path: path.display().to_string(),
+                        kind: "io".to_string(),
+                        reason: e,
+                        size,
+                        expected_bytes: Some(file.size),
+                        expected_sha256: Some(file.sha256.to_string()),
+                        source: Some(file.url.to_string()),
+                    });
+                    continue;
+                }
+            };
+            if !actual_sha.eq_ignore_ascii_case(file.sha256) {
+                refused.push(AdoptRefusal {
+                    file: fname,
+                    path: path.display().to_string(),
+                    kind: "sha256".to_string(),
+                    reason: format!("SHA-256 校验失败（期望 {}，实际 {actual_sha}），拒绝导入。", file.sha256),
+                    size,
+                    expected_bytes: Some(file.size),
+                    expected_sha256: Some(file.sha256.to_string()),
+                    source: Some(file.url.to_string()),
+                });
+                continue;
+            }
+            if let Err(e) = link_or_copy_atomic(&path, &dest) {
+                refused.push(AdoptRefusal {
+                    file: fname,
+                    path: path.display().to_string(),
+                    kind: "io".to_string(),
+                    reason: e,
+                    size,
+                    expected_bytes: Some(file.size),
+                    expected_sha256: Some(file.sha256.to_string()),
+                    source: Some(file.url.to_string()),
+                });
+                continue;
+            }
+            if let Some(spec) = spec_opt {
+                let aligner_dest = spec.aligner.map(|a| ac_dir.join(audiocpp::filename_from_url(a.url)));
+                let aligner_ready = aligner_dest.as_ref().filter(|p| p.is_file()).map(PathBuf::as_path);
+                let _ = audiocpp::write_recipe_atomic(&ac_dir, spec, &dest, aligner_ready);
+            } else {
+                // If an aligner was adopted after its parent model, refresh matching recipes.
+                for s in audiocpp::STUDIO_MODELS {
+                    if let Some(a) = s.aligner {
+                        if audiocpp::filename_from_url(a.url) == *expected_name {
+                            let model_dest = ac_dir.join(audiocpp::filename_from_url(s.file.url));
+                            if model_dest.is_file() {
+                                let _ = audiocpp::write_recipe_atomic(&ac_dir, s, &model_dest, Some(&dest));
+                            }
+                        }
+                    }
+                }
+            }
+            adopted.push(format!("{fname}（SHA-256 已校验）"));
+            continue;
+        }
+
+        if ext == "safetensors" {
+            // Only adopt recognized ACE-Music core subdirectories; reject ambiguous weights with clear reason.
+            let parent_name = path
+                .parent()
+                .and_then(|p| p.file_name())
+                .and_then(|s| s.to_str())
+                .unwrap_or("");
+            let known_dir = matches!(
+                parent_name,
+                "dit" | "decoder" | "lm" | "lm-int4" | "lm-int8" | "lm-fp8" | "lm-mxfp8" | "drafter"
+            );
+            if !known_dir || !matches!(fname.as_str(), "weights.safetensors" | "model.safetensors") {
+                refused.push(AdoptRefusal {
+                    file: fname,
+                    path: path.display().to_string(),
+                    kind: "unknown".to_string(),
+                    reason: "未位于已知核心模型子目录（dit/decoder/lm*/drafter），请手动确认或直接使用模型目录切换。".to_string(),
+                    size,
+                    expected_bytes: None,
+                    expected_sha256: None,
+                    source: None,
+                });
+                continue;
+            }
+            if let Err(err) = validate_safetensors_file(&path) {
+                refused.push(AdoptRefusal {
+                    file: fname,
+                    path: path.display().to_string(),
+                    kind: "invalid".to_string(),
+                    reason: format!("safetensors 头校验失败：{err}"),
+                    size,
+                    expected_bytes: None,
+                    expected_sha256: None,
+                    source: None,
+                });
+                continue;
+            }
+            let dest = models_dir.join(parent_name).join(&fname);
+            if dest.is_file() {
+                skipped_existing.push(format!("{parent_name}/{fname}"));
+                continue;
+            }
+            match link_or_copy_atomic(&path, &dest) {
+                Ok(()) => adopted.push(format!("{parent_name}/{fname}（已校验 safetensors 头，无上游固定 SHA-256）")),
+                Err(e) => refused.push(AdoptRefusal {
+                    file: fname,
+                    path: path.display().to_string(),
+                    kind: "io".to_string(),
+                    reason: e,
+                    size,
+                    expected_bytes: None,
+                    expected_sha256: None,
+                    source: None,
+                }),
+            }
+        }
+    }
+
+    Ok(AdoptReport {
+        picked: true,
+        adopted,
+        skipped_existing,
+        refused,
+    })
 }

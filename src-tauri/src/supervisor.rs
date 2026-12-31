@@ -117,6 +117,14 @@ impl StopReport {
 }
 
 #[derive(Debug, Clone, Serialize)]
+pub struct LaunchStep {
+    pub id: String,
+    pub label: String,
+    /// "pending" | "active" | "done" | "error"
+    pub state: String,
+}
+
+#[derive(Debug, Clone, Serialize)]
 pub struct LaunchStatus {
     /// "idle" | "booting" | "ready" | "error"
     pub phase: String,
@@ -125,6 +133,10 @@ pub struct LaunchStatus {
     pub detail: String,
     pub ui_url: Option<String>,
     pub eta_deadline_ms: Option<u64>,
+    pub steps: Vec<LaunchStep>,
+    pub log_lines: Vec<String>,
+    pub foreign_port: Option<String>,
+    pub last_error: Option<String>,
 }
 
 impl Default for LaunchStatus {
@@ -136,6 +148,10 @@ impl Default for LaunchStatus {
             detail: String::new(),
             ui_url: None,
             eta_deadline_ms: None,
+            steps: Vec::new(),
+            log_lines: Vec::new(),
+            foreign_port: None,
+            last_error: None,
         }
     }
 }
@@ -401,6 +417,14 @@ impl ServiceSupervisor {
         } else if is_backend_ready(cfg) {
             needs_model_wake = false;
             self.engine_sleeping = false;
+        } else if !is_acemusic_backend(cfg) {
+            let owner = platform::system::describe_port_owner(cfg.backend_port)
+                .map(|o| format!("（占用进程：{o}）"))
+                .unwrap_or_default();
+            return Err(format!(
+                "PORT_IN_USE:{}|端口 {} 已被外部程序占用{owner}。请关闭该程序，或在「设置与维护」中修改引擎端口。",
+                cfg.backend_port, cfg.backend_port
+            ));
         }
 
         self.ensure_ui_server(
@@ -658,13 +682,13 @@ pub(crate) struct EngineStage {
     pub is_first_compile: bool,
 }
 
-struct LogTailer {
+pub(crate) struct LogTailer {
     path: PathBuf,
     offset: u64,
 }
 
 impl LogTailer {
-    fn from_end(path: &Path) -> Self {
+    pub(crate) fn from_end(path: &Path) -> Self {
         let offset = fs::metadata(path).map(|m| m.len()).unwrap_or(0);
         Self {
             path: path.to_path_buf(),
@@ -672,7 +696,7 @@ impl LogTailer {
         }
     }
 
-    fn read_new(&mut self) -> String {
+    pub(crate) fn read_new(&mut self) -> String {
         use std::io::{Read, Seek, SeekFrom};
         let Ok(mut file) = fs::File::open(&self.path) else {
             return String::new();
@@ -697,6 +721,43 @@ impl LogTailer {
         self.offset = len;
         String::from_utf8_lossy(&buf).into_owned()
     }
+}
+
+pub(crate) fn engine_log_path_for(cfg: &StudioConfig) -> Option<PathBuf> {
+    let out_dir = cfg.resolved_out_dir()?;
+    Some(out_dir.join("logs").join("desktop-engine.log"))
+}
+
+pub(crate) fn read_log_tail_lines(path: &Path, max_lines: usize) -> Vec<String> {
+    use std::io::{Read, Seek, SeekFrom};
+    const MAX_TAIL_BYTES: u64 = 32 * 1024;
+    let Ok(mut file) = fs::File::open(path) else {
+        return Vec::new();
+    };
+    let Ok(meta) = file.metadata() else {
+        return Vec::new();
+    };
+    let len = meta.len();
+    if len == 0 {
+        return Vec::new();
+    }
+    let start = len.saturating_sub(MAX_TAIL_BYTES);
+    if file.seek(SeekFrom::Start(start)).is_err() {
+        return Vec::new();
+    }
+    let mut buf = Vec::new();
+    if file.read_to_end(&mut buf).is_err() {
+        return Vec::new();
+    }
+    let text = String::from_utf8_lossy(&buf);
+    let lines: Vec<String> = text
+        .lines()
+        .map(str::trim_end)
+        .filter(|l| !l.is_empty())
+        .map(str::to_string)
+        .collect();
+    let keep_from = lines.len().saturating_sub(max_lines);
+    lines[keep_from..].to_vec()
 }
 
 pub(crate) fn normal_eta_secs(last_startup_secs: Option<u64>) -> u64 {
@@ -1051,6 +1112,8 @@ fn apply_engine_launch_options(cmd: &mut Command, cfg: &StudioConfig, active_mod
 
 pub(crate) fn apply_portable_env(cmd: &mut Command, data_dir: &Path, out_dir: &Path, cfg: &StudioConfig) {
     let models_dir = cfg.resolved_models_dir().unwrap_or_else(|| data_dir.join("models"));
+    let tmp_dir = platform::paths::portable_temp_dir(data_dir);
+    let _ = fs::create_dir_all(&tmp_dir);
     cmd.env("ACEMUSIC_APP_VERSION", env!("CARGO_PKG_VERSION"))
         .env("ACEMUSIC_BACKEND_PORT", cfg.backend_port.to_string())
         .env("ACEMUSIC_BACKEND_URL", cfg.backend_url())
@@ -1062,6 +1125,9 @@ pub(crate) fn apply_portable_env(cmd: &mut Command, data_dir: &Path, out_dir: &P
         .env("UV_CACHE_DIR", data_dir.join("uv-cache"))
         .env("HF_HOME", out_dir.join(".hf-cache"))
         .env("TORCH_HOME", models_dir.join("torch-cache"))
+        .env("TEMP", &tmp_dir)
+        .env("TMP", &tmp_dir)
+        .env("TMPDIR", &tmp_dir)
         .env("PYTORCH_CUDA_ALLOC_CONF", "expandable_segments:True");
 
     if let Some(proxy) = &cfg.http_proxy {
@@ -1080,6 +1146,23 @@ pub(crate) fn apply_portable_env(cmd: &mut Command, data_dir: &Path, out_dir: &P
 pub(crate) fn tcp_port_open(port: u16) -> bool {
     let addr = SocketAddr::from(([127, 0, 0, 1], port));
     TcpStream::connect_timeout(&addr, Duration::from_millis(200)).is_ok()
+}
+
+pub(crate) fn is_acemusic_backend(cfg: &StudioConfig) -> bool {
+    let Ok(client) = reqwest::blocking::Client::builder()
+        .timeout(Duration::from_secs(2))
+        .no_proxy()
+        .build()
+    else {
+        return false;
+    };
+    let Ok(resp) = client.get(format!("{}/api/info", cfg.backend_url())).send() else {
+        return false;
+    };
+    let Ok(info) = resp.json::<serde_json::Value>() else {
+        return false;
+    };
+    info.get("readiness").is_some() || info.get("service").is_some() || info.get("version").is_some()
 }
 
 pub(crate) fn is_backend_ready(cfg: &StudioConfig) -> bool {
@@ -1113,7 +1196,7 @@ fn attach_log(cmd: &mut Command, log_path: &Path) {
     }
 }
 
-fn last_log_error(log_path: &Path, start_offset: u64) -> Option<String> {
+pub(crate) fn last_log_error(log_path: &Path, start_offset: u64) -> Option<String> {
     use std::io::{Read, Seek, SeekFrom};
 
     const MAX_TAIL_BYTES: u64 = 16 * 1024;

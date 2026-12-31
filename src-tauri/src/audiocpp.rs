@@ -281,6 +281,13 @@ pub fn resolve_audiocpp_asset(os: TargetOs, arch: TargetArch) -> Result<AudioCpp
     }
 }
 
+pub fn default_backend(os: TargetOs, arch: TargetArch) -> &'static str {
+    match (os, arch) {
+        (TargetOs::Macos, TargetArch::Aarch64) => "metal",
+        _ => "cpu",
+    }
+}
+
 pub fn find_model_spec(id: &str) -> Option<&'static StudioModelSpec> {
     STUDIO_MODELS.iter().find(|m| m.id == id)
 }
@@ -353,6 +360,9 @@ impl AudioCppManager {
     pub fn status(&self, cfg: &StudioConfig) -> AudioCppStatus {
         let server_path = resolve_server_path(cfg);
         let models_dir = audiocpp_models_dir(cfg);
+        if let Some(ref dir) = models_dir {
+            repair_legacy_recipes(dir);
+        }
         let models = STUDIO_MODELS
             .iter()
             .map(|m| {
@@ -408,7 +418,7 @@ impl AudioCppManager {
                 }
                 if let Ok(raw) = fs::read_to_string(&p) {
                     if let Ok(val) = serde_json::from_str::<serde_json::Value>(&raw) {
-                        for k in ["model", "aligner"] {
+                        for k in ["path", "model", "aligner"] {
                             if let Some(name) = val.get(k).and_then(|v| v.as_str()) {
                                 still_used.insert(name.to_string());
                             }
@@ -596,15 +606,23 @@ fn download_with_cancel(
     Ok(())
 }
 
-fn candidate_urls(official_url: &str, has_proxy: bool) -> Vec<String> {
-    let mut urls = vec![official_url.to_string()];
+fn candidate_urls(official_url: &str, has_proxy: bool, hf_mirror: bool) -> Vec<String> {
+    let mut urls = Vec::new();
+    if hf_mirror {
+        if let Some(rest) = official_url.strip_prefix("https://huggingface.co/") {
+            urls.push(format!("https://hf-mirror.com/{rest}"));
+        }
+    }
+    urls.push(official_url.to_string());
     if !has_proxy {
         if official_url.starts_with("https://github.com/") {
             for m in GH_MIRRORS {
                 urls.push(format!("{m}/{official_url}"));
             }
-        } else if let Some(rest) = official_url.strip_prefix("https://huggingface.co/") {
-            urls.push(format!("https://hf-mirror.com/{rest}"));
+        } else if !hf_mirror {
+            if let Some(rest) = official_url.strip_prefix("https://huggingface.co/") {
+                urls.push(format!("https://hf-mirror.com/{rest}"));
+            }
         }
     }
     urls
@@ -618,6 +636,7 @@ fn download_verified_file(
     stage: &str,
     label: &str,
     has_proxy: bool,
+    hf_mirror: bool,
     cancel: &AtomicBool,
     job: &Mutex<AudioCppJobState>,
 ) -> Result<(), String> {
@@ -636,7 +655,7 @@ fn download_verified_file(
         dest_path.extension().and_then(|s| s.to_str()).unwrap_or("bin")
     ));
     let mut last_err = String::new();
-    for url in candidate_urls(official_url, has_proxy) {
+    for url in candidate_urls(official_url, has_proxy, hf_mirror) {
         if cancel.load(Ordering::Relaxed) {
             return Err("下载已取消".to_string());
         }
@@ -670,22 +689,29 @@ fn download_verified_file(
     })
 }
 
-fn filename_from_url(url: &str) -> String {
+pub(crate) fn filename_from_url(url: &str) -> String {
     url.rsplit('/').next().unwrap_or("model.gguf").to_string()
 }
 
-fn write_recipe_atomic(models_dir: &Path, spec: &StudioModelSpec, model_file: &Path, aligner_file: Option<&Path>) -> Result<(), String> {
+pub(crate) fn write_recipe_atomic(models_dir: &Path, spec: &StudioModelSpec, model_file: &Path, aligner_file: Option<&Path>) -> Result<(), String> {
     let mut recipe = json!({
         "family": spec.family,
         "kind": spec.kind,
         "license": spec.license,
-        "model": model_file.file_name().and_then(|s| s.to_str()).unwrap_or_default(),
+        "path": model_file.file_name().and_then(|s| s.to_str()).unwrap_or_default(),
+        "backend": default_backend(platform::current_os(), platform::current_arch()),
+        "mode": "offline",
     });
     if spec.id == "dettato" {
         recipe["sample_rate"] = json!(44100);
     }
     if let Some(aligner) = aligner_file {
         recipe["aligner"] = json!(aligner.file_name().and_then(|s| s.to_str()).unwrap_or_default());
+        if spec.family == "qwen3_asr" {
+            recipe["session_options"] = json!({
+                "qwen3_asr.aligner_model_path": aligner.display().to_string(),
+            });
+        }
     }
     let out = models_dir.join(format!("{}.json", spec.id));
     let tmp = models_dir.join(format!("{}.json.tmp", spec.id));
@@ -696,6 +722,54 @@ fn write_recipe_atomic(models_dir: &Path, spec: &StudioModelSpec, model_file: &P
     }
     fs::rename(&tmp, &out).map_err(|e| format!("发布模型清单失败：{e}"))?;
     Ok(())
+}
+
+fn repair_legacy_recipes(models_dir: &Path) {
+    if !models_dir.is_dir() {
+        return;
+    }
+    let backend = default_backend(platform::current_os(), platform::current_arch());
+    for spec in STUDIO_MODELS {
+        let path = models_dir.join(format!("{}.json", spec.id));
+        if !path.is_file() {
+            continue;
+        }
+        let Ok(raw) = fs::read_to_string(&path) else {
+            continue;
+        };
+        let Ok(mut val) = serde_json::from_str::<serde_json::Value>(&raw) else {
+            continue;
+        };
+        let Some(obj) = val.as_object_mut() else {
+            continue;
+        };
+        let mut changed = false;
+        if !obj.contains_key("path") {
+            if let Some(model_name) = obj.get("model").and_then(|v| v.as_str()).map(str::to_string) {
+                obj.insert("path".to_string(), json!(model_name));
+                obj.remove("model");
+                changed = true;
+            }
+        }
+        if !obj.contains_key("backend") {
+            obj.insert("backend".to_string(), json!(backend));
+            changed = true;
+        }
+        if !obj.contains_key("mode") {
+            obj.insert("mode".to_string(), json!("offline"));
+            changed = true;
+        }
+        if !changed {
+            continue;
+        }
+        let tmp = models_dir.join(format!("{}.json.tmp", spec.id));
+        if let Ok(data) = serde_json::to_vec_pretty(&val) {
+            if fs::write(&tmp, data).is_ok() {
+                let _ = fs::remove_file(&path);
+                let _ = fs::rename(&tmp, &path);
+            }
+        }
+    }
 }
 
 fn install_server(
@@ -722,6 +796,7 @@ fn install_server(
         "audiocpp_server",
         "audiocpp_server",
         has_proxy,
+        cfg.hf_mirror,
         cancel,
         job,
     )?;
@@ -819,6 +894,7 @@ fn run_install(
         "model_download",
         spec.id,
         has_proxy,
+        cfg.hf_mirror,
         cancel,
         job,
     )?;
@@ -834,6 +910,7 @@ fn run_install(
             "model_download",
             &format!("{}-aligner", spec.id),
             has_proxy,
+            cfg.hf_mirror,
             cancel,
             job,
         )?;
@@ -895,7 +972,33 @@ mod tests {
         let val: serde_json::Value = serde_json::from_str(&raw).unwrap();
         assert_eq!(val["family"], "htdemucs");
         assert_eq!(val["kind"], "sep");
-        assert_eq!(val["model"], "htdemucs-q8_0.gguf");
+        assert_eq!(val["path"], "htdemucs-q8_0.gguf");
+        assert!(val["backend"] == "cpu" || val["backend"] == "metal");
+        assert_eq!(val["mode"], "offline");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn repairs_legacy_recipe_format() {
+        let dir = std::env::temp_dir().join(format!("ace-audiocpp-repair-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let legacy = json!({
+            "family": "bs_roformer",
+            "kind": "sep",
+            "model": "bs-roformer-ep368-q8_0.gguf",
+        });
+        let p = dir.join("bs-roformer.json");
+        fs::write(&p, serde_json::to_vec_pretty(&legacy).unwrap()).unwrap();
+        repair_legacy_recipes(&dir);
+        let raw = fs::read_to_string(&p).unwrap();
+        let val: serde_json::Value = serde_json::from_str(&raw).unwrap();
+        assert_eq!(val["family"], "bs_roformer");
+        assert_eq!(val["kind"], "sep");
+        assert_eq!(val["path"], "bs-roformer-ep368-q8_0.gguf");
+        assert!(val.get("model").is_none());
+        assert!(val["backend"] == "cpu" || val["backend"] == "metal");
+        assert_eq!(val["mode"], "offline");
         let _ = fs::remove_dir_all(&dir);
     }
 }

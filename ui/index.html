@@ -374,6 +374,10 @@
                   <span class="meter-warn-text" id="ref-meter-text"></span>
                   <button type="button" class="pill-btn sm" id="btn-ref-normalize-meter"></button>
                 </div>
+                <div class="meter-warn-bar compact" id="ref-score-check-warn" hidden>
+                  <span class="meter-warn-text" id="ref-score-check-text"></span>
+                  <button type="button" class="pill-btn sm" id="btn-ref-fix-score" hidden></button>
+                </div>
                 <div class="ref-wave-bars" id="ref-wave" aria-hidden="true"></div>
               </div>
             </div>
@@ -387,6 +391,7 @@
                 <span id="cover-lyrics-tools" class="head-links" hidden>
                   <button type="button" class="link-btn" id="btn-clear-keep-tags" title="清空原歌词内容，只保留 [Verse] / [Chorus] 等段落骨架方便填词" data-i18n-title="ui.h326" data-i18n="ui.h098">保留段落清空原词</button>
                   <button type="button" class="link-btn" id="btn-restore-ref-lyrics" hidden title="重新填入参考歌曲的原始歌词" data-i18n-title="ui.h414" data-i18n="ui.h168">回填原词</button>
+                  <button type="button" class="link-btn" id="btn-match-sections" hidden data-i18n="score.matchSectionsBtn">对齐乐谱段落</button>
                 </span>
                 <button type="button" class="icon-mini-btn" id="btn-lyrics-undo" hidden title="撤销上次歌词修改" data-i18n-title="ui.h257">
                   <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M9 14 4 9l5-5"/><path d="M4 9h10.5a5.5 5.5 0 0 1 5.5 5.5a5.5 5.5 0 0 1-5.5 5.5H11"/></svg>
@@ -502,11 +507,21 @@
                 <label for="timesignature" data-i18n="ui.h235">拍号 (Time Sig)</label>
                 <input type="text" id="timesignature" placeholder="如 4/4, 3/4, 6/8" data-i18n-placeholder="ui.h183">
               </div>
-              <div class="field">
+              <div class="field" style="grid-column:1/-1;" id="field-duration-mode">
+                <div class="field-head">
+                  <span class="muted" style="font-size:12px;" data-i18n="dur.label">时长模式</span>
+                  <span class="seed-acts" role="group" data-i18n-aria-label="dur.label" aria-label="时长模式">
+                    <button type="button" class="seed-mode-btn on" data-dur-mode="auto" aria-pressed="true" data-i18n="dur.auto">自动</button>
+                    <button type="button" class="seed-mode-btn" data-dur-mode="about" aria-pressed="false" data-i18n="dur.about">大约</button>
+                    <button type="button" class="seed-mode-btn" data-dur-mode="at_most" aria-pressed="false" data-i18n="dur.atMost">不超过</button>
+                  </span>
+                </div>
+              </div>
+              <div class="field" id="field-duration" hidden>
                 <label for="duration" data-i18n="ui.h351">目标时长 (秒)</label>
                 <input type="number" id="duration" min="0.08" max="600" step="0.01" placeholder="自动" data-i18n-placeholder="ui.h373">
               </div>
-              <div class="field">
+              <div class="field" id="field-max-duration" hidden>
                 <label for="max_duration" data-i18n="ui.h288">最大时长 (秒)</label>
                 <input type="number" id="max_duration" min="0.08" max="600" step="0.01" placeholder="自动" data-i18n-placeholder="ui.h373">
               </div>
@@ -519,6 +534,32 @@
                 <input type="text" id="keyscale" placeholder="如 F minor" data-i18n-placeholder="ui.h184">
               </div>
             </div>
+          </div>
+        </details>
+
+        <!-- Chinese Pronunciation Helper (all models) -->
+        <details class="adv-box" id="yue2-pron-box">
+          <summary>
+            <span class="adv-title"><svg class="adv-chevron" width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><path d="m6 9 6 6 6-6"/></svg><span data-i18n="yue2Pron.title">中文发音优化</span></span>
+            <span class="muted" id="yue2-pron-subtitle"></span>
+          </summary>
+          <div class="adv-body">
+            <label class="switch-line">
+              <span data-i18n="yue2Pron.enable">启用多音字/同音字发音替换</span>
+              <input type="checkbox" id="yue2-pron-enabled" checked>
+            </label>
+            <div class="field">
+              <div class="section-head">
+                <label for="yue2-pron-custom" style="margin:0;" data-i18n="yue2Pron.customLabel">自定义替换词（每行一条，原词=同音词）</label>
+                <div class="head-links">
+                  <button type="button" class="link-btn" id="btn-yue2-pron-scan" data-i18n="yue2Pron.scanBtn">扫描多音字</button>
+                  <button type="button" class="link-btn" id="btn-yue2-pron-ai" data-i18n="yue2Pron.aiBtn">AI 识别易错音</button>
+                </div>
+              </div>
+              <textarea id="yue2-pron-custom" rows="2" placeholder="重来=虫来&#10;行走=形走" data-i18n-placeholder="yue2Pron.customPlaceholder"></textarea>
+              <div class="pron-scan-list" id="yue2-pron-scan-results" hidden></div>
+            </div>
+            <div class="muted" style="font-size:12px;line-height:1.45;" data-i18n="yue2Pron.hint">已内置常见中文多音词映射；仅在提交生成时替换歌词副本，不改动原歌词，自动跳过 [Verse] 等标签。</div>
           </div>
         </details>
 
@@ -736,6 +777,7 @@
         </div>
         <button type="button" class="pill-toggle" id="quick-liked" data-i18n="ui.h209">已喜欢</button>
         <button type="button" class="pill-toggle" id="quick-upload" data-i18n="ui.h050">上传</button>
+        <button type="button" class="pill-toggle" id="btn-blind-compare" data-i18n="ab.btn">盲听 A/B</button>
       </div>
 
       <div class="lib-list" id="lib-list"></div>
@@ -747,11 +789,18 @@
         <button type="button" class="circle-btn detail-close-float" id="detail-close" title="关闭" data-i18n-title="ui.h111"><svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round"><path d="M18 6 6 18M6 6l12 12"/></svg></button>
 
         <div class="detail-hero">
-          <div class="detail-cover-box" id="detail-cover-box">
-            <img id="detail-cover" src="/logo.jpg" alt="" onerror="this.style.visibility='hidden'">
+          <div class="detail-cover-box mode-cover" id="detail-cover-box">
+            <img id="detail-cover" class="detail-cover-bg" src="/logo.jpg" alt="" onerror="this.style.visibility='hidden'">
+            <div class="detail-hero-scrim"></div>
             <input type="file" id="cover-upload-input" accept="image/*" hidden>
-            <button type="button" class="cover-lyric-btn" id="btn-show-lyrics" title="显示滚动歌词" hidden data-i18n-title="ui.h280" data-i18n="ui.h308">歌词</button>
-            <button type="button" class="cover-edit-btn" id="btn-change-cover" title="更换封面" data-i18n-title="ui.h286" data-i18n="ui.h242">换封面</button>
+            <div class="detail-hero-top">
+              <div class="hero-pills" id="detail-hero-pills">
+                <button type="button" class="active" data-hmode="cover" data-i18n="ui.h198">封面</button>
+                <button type="button" data-hmode="lyrics" data-i18n="ui.h308">歌词</button>
+                <button type="button" data-hmode="edit" data-i18n="ui.h367">编辑</button>
+              </div>
+              <button type="button" class="lyric-tool-btn" id="btn-change-cover" title="更换封面" data-i18n-title="ui.h286" data-i18n="ui.h242">换封面</button>
+            </div>
             <div class="detail-lyrics-card" id="detail-lyrics-card" hidden>
               <div class="detail-lyrics-bar">
                 <span class="detail-lyrics-badge" id="detail-lyrics-badge" title="智能估算 · 双击正在唱的句子校准" data-i18n-title="ui.h282" data-i18n="ui.h281">智能估算 · 双击校准</span>
@@ -761,13 +810,20 @@
                   <button type="button" class="lyric-tool-btn" id="btn-lyric-plus" title="歌词延后 0.5 秒" data-i18n-title="ui.h311">+0.5s</button>
                   <button type="button" class="lyric-tool-btn" id="btn-lyric-reset" title="重置校准" hidden data-i18n-title="ui.h422" data-i18n="ui.h421">重置</button>
                   <button type="button" class="lyric-tool-btn" id="btn-lyric-expand" title="放大歌词" aria-label="放大歌词" data-i18n-title="ui.h270" data-i18n-aria-label="ui.h270"><svg width="11" height="11" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><path d="M15 3h6v6M9 21H3v-6M21 3l-7 7M3 21l7-7"/></svg></button>
-                  <button type="button" class="lyric-tool-btn" id="btn-show-cover" title="切回封面" data-i18n-title="ui.h125" data-i18n="ui.h198">封面</button>
                 </div>
               </div>
               <div class="detail-lyrics-scroll" id="detail-lyrics-scroll">
                 <div class="detail-lyrics-track" id="detail-lyrics-track"></div>
               </div>
               <div class="detail-lyrics-resize" id="detail-lyrics-resize" title="点击放大/恢复 · 向下拖动调整高度" data-i18n-title="ui.h332"></div>
+            </div>
+            <div class="detail-lyrics-editor-card" id="detail-hero-editor" hidden>
+              <textarea id="detail-hero-lyrics-input" placeholder="粘贴或输入歌词（支持纯文本或 LRC 时间戳）" data-i18n-placeholder="ui.h360"></textarea>
+              <div class="detail-hero-editor-actions">
+                <button type="button" class="lyric-tool-btn" id="btn-hero-import-lyrics" title="导入 .txt 或 .lrc 歌词文件" data-i18n-title="ui.h191" data-i18n="ui.h190">导入</button>
+                <input type="file" id="file-import-lyrics" accept=".txt,.lrc,text/plain" hidden>
+                <button type="button" class="lyric-tool-btn active" id="btn-hero-save-lyrics" style="flex:1" data-i18n="ui.h093">保存</button>
+              </div>
             </div>
           </div>
           <div class="detail-hero-btns">
@@ -795,8 +851,11 @@
             <button type="button" class="ctx-item" id="btn-render-with-yue2"><svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M9 18V5l12-2v13"/><circle cx="6" cy="18" r="3"/><circle cx="18" cy="16" r="3"/></svg><span data-i18n="detail.renderWithYue2">送 YuE2 渲染</span></button>
             <button type="button" class="ctx-item" id="btn-score-open"><svg width="14" height="14" viewBox="0 0 24 24" fill="currentColor"><path d="M12 3v10.55A4 4 0 1 0 14 17V7h4V3h-6Z"/></svg><span data-i18n="ui.h300">查看乐谱</span></button>
             <button type="button" class="ctx-item" id="btn-detail-stems"><svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><path d="M4 12h2m3-5v10m4-14v18m4-13v8m3-5v2"/></svg><span data-i18n="ui.h250">提取分轨</span></button>
+            <button type="button" class="ctx-item" id="btn-save-plan-codes"><svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M19 21H5a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h11l5 5v11a2 2 0 0 1-2 2Z"/><path d="M17 21v-8H7v8M7 3v5h8"/></svg><span data-i18n="pc.saveMenu">保存 Plan / Codes</span></button>
+            <button type="button" class="ctx-item" id="btn-rerender-session"><svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M21 12a9 9 0 0 0-9-9 9.75 9.75 0 0 0-6.74 2.74L3 8"/><path d="M3 3v5h5"/><path d="M3 12a9 9 0 0 0 9 9 9.75 9.75 0 0 0 6.74-2.74L21 16"/><path d="M16 16h5v5"/></svg><span data-i18n="pc.rerenderMenu">一键重渲染</span></button>
             <button type="button" class="ctx-item" id="btn-song-prompt-save"><svg width="14" height="14" viewBox="0 0 24 24" fill="currentColor"><path d="M6 3h12a2 2 0 0 1 2 2v16l-8-4-8 4V5a2 2 0 0 1 2-2Z"/></svg><span data-i18n="ui.h185">存为词库</span></button>
             <button type="button" class="ctx-item" id="btn-song-export"><svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M12 17V4"/><path d="m7 9 5-5 5 5"/><path d="M4 20h16"/></svg><span data-i18n="ui.h197">导出输入</span></button>
+            <button type="button" class="ctx-item" id="btn-song-evidence"><svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M12 22s8-4 8-10V5l-8-3-8 3v7c0 6 8 10 8 10Z"/><path d="m9 12 2 2 4-4"/></svg><span data-i18n="ev.menuBtn">导出权属证据包</span></button>
             <hr class="pop-sep">
             <div class="detail-menu-dl">
               <select id="dl-format">
@@ -850,21 +909,9 @@
           <div class="detail-block">
             <div class="detail-block-head">
               <span data-i18n="ui.h308">歌词</span>
-              <div class="detail-lyrics-tools">
-                <button type="button" class="lyric-tool-btn" id="btn-edit-lyrics" title="手动输入或修改歌词" data-i18n-title="ui.h227" data-i18n="ui.h367">编辑</button>
-                <button type="button" class="lyric-tool-btn" id="btn-import-lyrics" title="导入 .txt 或 .lrc 歌词文件" data-i18n-title="ui.h191" data-i18n="ui.h190">导入</button>
-                <input type="file" id="file-import-lyrics" accept=".txt,.lrc,text/plain" hidden>
-                <button type="button" class="icon-copy-btn" id="copy-lyrics" title="复制" data-i18n-title="ui.h176"><svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect width="14" height="14" x="8" y="8" rx="2"/><path d="M4 16c-1.1 0-2-.9-2-2V4c0-1.1.9-2 2-2h10c1.1 0 2 .9 2 2"/></svg></button>
-              </div>
+              <button type="button" class="icon-copy-btn" id="copy-lyrics" title="复制" data-i18n-title="ui.h176"><svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect width="14" height="14" x="8" y="8" rx="2"/><path d="M4 16c-1.1 0-2-.9-2-2V4c0-1.1.9-2 2-2h10c1.1 0 2 .9 2 2"/></svg></button>
             </div>
             <div class="detail-block-body" id="detail-lyrics"></div>
-            <div id="detail-lyrics-editor" hidden>
-              <textarea id="detail-lyrics-input" rows="8" style="width:100%;margin-top:6px;" placeholder="粘贴或输入歌词（支持纯文本或 LRC 时间戳）" data-i18n-placeholder="ui.h360"></textarea>
-              <div class="detail-lyrics-tools" style="margin-top:6px;justify-content:flex-end;">
-                <button type="button" class="lyric-tool-btn" id="btn-cancel-lyrics" data-i18n="ui.h151">取消</button>
-                <button type="button" class="lyric-tool-btn active" id="btn-save-lyrics" data-i18n="ui.h093">保存</button>
-              </div>
-            </div>
           </div>
 
           <div class="detail-block" id="detail-comment-block">
@@ -1164,11 +1211,15 @@
         <button type="button" class="circle-btn modal-close" aria-label="关闭" data-i18n-aria-label="ui.h111"><svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round"><path d="M18 6 6 18M6 6l12 12"/></svg></button>
       </div>
       <div class="modal-body">
-        <div class="guide-tabs" id="guide-tabs" role="tablist">
-          <button type="button" class="guide-tab-btn active" data-tab="models" role="tab" aria-selected="true" data-i18n="guide.tabModels">模型与选择</button>
-          <button type="button" class="guide-tab-btn" data-tab="lyrics" role="tab" aria-selected="false" data-i18n="guide.tabLyrics">歌词与标签</button>
-          <button type="button" class="guide-tab-btn" data-tab="yue2" role="tab" aria-selected="false" data-i18n="guide.tabYue2">YuE2 技巧</button>
-          <button type="button" class="guide-tab-btn" data-tab="workflow" role="tab" aria-selected="false" data-i18n="guide.tabWorkflow">进阶与调优</button>
+        <div class="guide-toolbar">
+          <div class="guide-tabs" id="guide-tabs" role="tablist">
+            <button type="button" class="guide-tab-btn active" data-tab="quickstart" role="tab" aria-selected="true" data-i18n="guide.tabQuickstart">快速上手</button>
+            <button type="button" class="guide-tab-btn" data-tab="models" role="tab" aria-selected="false" data-i18n="guide.tabModels">模型与选型</button>
+            <button type="button" class="guide-tab-btn" data-tab="lyrics" role="tab" aria-selected="false" data-i18n="guide.tabLyrics">歌词与风格</button>
+            <button type="button" class="guide-tab-btn" data-tab="score" role="tab" aria-selected="false" data-i18n="guide.tabScore">乐谱与 YuE2</button>
+            <button type="button" class="guide-tab-btn" data-tab="post" role="tab" aria-selected="false" data-i18n="guide.tabPost">后期与进阶</button>
+          </div>
+          <input type="search" class="guide-search" id="guide-search" autocomplete="off" placeholder="搜索关键词，如 变拍、LUFS、LoRA、Intro..." data-i18n-placeholder="guide.searchPlaceholder">
         </div>
         <div class="guide-content" id="guide-content"></div>
       </div>
@@ -1456,40 +1507,40 @@
 
   <div class="modal-backdrop" id="modal-score">
     <div class="modal-card modal-xl" id="score-modal-card">
-      <div class="modal-head">
-        <div class="inline-field">
-          <h3 data-i18n="ui.h300">查看乐谱</h3>
-          <div class="seg-tabs">
-            <button type="button" class="seg-tab active" data-sview="sheet" data-i18n="ui.h063">五线谱</button>
-            <button type="button" class="seg-tab" data-sview="roll" data-i18n="ui.h424">钢琴卷帘</button>
-            <button type="button" class="seg-tab" data-sview="source" data-i18n="ui.h009">ABC 源码</button>
+      <div class="score-modal-head" id="score-modal-head">
+        <div class="score-head-left">
+          <h3 id="score-modal-title" data-i18n="ui.h300">查看乐谱</h3>
+        </div>
+        <div class="score-seg-tabs" role="tablist">
+          <button type="button" class="score-seg-tab active" data-sview="roll" data-i18n="ui.h424">钢琴卷帘</button>
+          <button type="button" class="score-seg-tab" data-sview="sheet" data-i18n="ui.h063">五线谱</button>
+          <button type="button" class="score-seg-tab" data-sview="jianpu" data-i18n="score.jianpu">简谱</button>
+          <button type="button" class="score-seg-tab" data-sview="source" data-i18n="ui.h009">ABC 源码</button>
+        </div>
+        <div class="score-head-right">
+          <div class="score-export-wrap">
+            <button type="button" class="score-export-btn" id="btn-score-export-toggle"><span data-i18n="score.export">导出</span> ▾</button>
+            <div class="score-export-menu" id="score-export-menu" hidden>
+              <button type="button" id="btn-sheet-download-jianpu"><span data-i18n="score.exportJianpu">导出简谱</span><small>.html</small></button>
+              <button type="button" id="btn-sheet-download"><span data-i18n="score.exportSvg">导出五线谱</span><small>.svg</small></button>
+              <button type="button" id="btn-sheet-download-midi"><span data-i18n="score.exportMidi">导出 MIDI</span><small>.mid</small></button>
+              <button type="button" id="btn-sheet-download-abc"><span data-i18n="score.exportAbc">导出 ABC</span><small>.abc</small></button>
+            </div>
           </div>
+          <button type="button" class="circle-btn sm" id="btn-score-full" title="切换全屏" data-i18n-title="ui.h126"><svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M15 3h6v6M9 21H3v-6M21 3l-7 7M3 21l7-7"/></svg></button>
+          <button type="button" class="circle-btn sm modal-close" aria-label="关闭" data-i18n-aria-label="ui.h111"><svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round"><path d="M18 6 6 18M6 6l12 12"/></svg></button>
         </div>
-        <div class="inline-field">
-          <button type="button" class="pill-btn sm" id="btn-score-full" title="切换全屏" data-i18n-title="ui.h126" data-i18n="ui.h105">全屏</button>
-          <button type="button" class="circle-btn modal-close" aria-label="关闭" data-i18n-aria-label="ui.h111"><svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round"><path d="M18 6 6 18M6 6l12 12"/></svg></button>
-        </div>
-      </div>
-      <div class="score-toolbar">
-        <button type="button" class="pill-btn" id="btn-score-play"><svg width="12" height="12" viewBox="0 0 24 24" fill="currentColor"><path d="M8 5.14v13.72a1 1 0 0 0 1.52.85l11-6.86a1 1 0 0 0 0-1.7l-11-6.86a1 1 0 0 0-1.52.85Z"/></svg><span data-i18n="ui.h386">试听乐谱</span></button>
-        <input type="range" id="seek-score" min="0" max="100" step="0.1" value="0" style="width:140px;accent-color:var(--main);">
-        <span class="muted" id="score-time" style="font-size:11px;min-width:36px;">0:00</span>
-        <input type="file" id="abc-import-file" accept=".abc,.mid,.midi,.txt" hidden>
-        <button type="button" class="pill-btn" id="btn-import-abc" data-i18n="ui.h192">导入 ABC/MIDI</button>
-        <button type="button" class="pill-btn" id="btn-apply-abc" data-i18n="ui.h212">应用 ABC</button>
-        <button type="button" class="pill-btn" id="btn-score-retake" data-i18n="ui.h076">从播放头重绘</button>
-        <button type="button" class="pill-btn primary" id="btn-score-audio" data-i18n="ui.h078">以此乐谱生成翻唱</button>
       </div>
       <div class="meter-warn-bar" id="score-meter-banner" hidden>
         <span class="meter-warn-text" id="score-meter-text"></span>
         <button type="button" class="pill-btn sm" id="btn-score-normalize-meter"></button>
       </div>
+      <div class="meter-warn-bar" id="score-check-banner" hidden>
+        <span class="meter-warn-text" id="score-check-text"></span>
+        <button type="button" class="pill-btn sm" id="btn-score-fix-problem" hidden></button>
+      </div>
       <div class="score-views">
-        <div class="sheet-wrap" id="sheet-view">
-          <div class="sheet-paper-actions">
-            <button type="button" class="sheet-ghost-btn" id="btn-sheet-to-roll" title="切换到钢琴卷帘 / 编辑" data-i18n-title="ui.h127" data-i18n="ui.h424">钢琴卷帘</button>
-            <button type="button" class="sheet-ghost-close modal-close" aria-label="关闭" data-i18n-aria-label="ui.h111"><svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round"><path d="M18 6 6 18M6 6l12 12"/></svg></button>
-          </div>
+        <div class="sheet-wrap" id="sheet-view" hidden>
           <div class="sheet-paper">
             <div class="sheet-paper-head">
               <h2 class="sheet-paper-title" id="sheet-paper-title">—</h2>
@@ -1499,23 +1550,48 @@
             <div id="sheet-paper-notation"></div>
           </div>
         </div>
-        <div class="score-canvas-wrap" id="roll-view" hidden>
+        <div class="sheet-wrap" id="jianpu-view" hidden>
+          <div class="jianpu-toolbar">
+            <label class="jp-ctrl">
+              <span data-i18n="score.jianpuVoice">声部</span>
+              <select id="jianpu-voice-select" class="compact-select"></select>
+            </label>
+            <div class="jp-ctrl jp-stepper">
+              <span data-i18n="score.jianpuTranspose">移调</span>
+              <button type="button" id="btn-jp-tr-dec">−</button>
+              <b id="jp-tr-val">0</b>
+              <button type="button" id="btn-jp-tr-inc">+</button>
+            </div>
+            <div class="jp-ctrl jp-stepper">
+              <span data-i18n="score.jianpuCapo">变调夹</span>
+              <button type="button" id="btn-jp-capo-dec">−</button>
+              <b id="jp-capo-val">0</b>
+              <button type="button" id="btn-jp-capo-inc">+</button>
+            </div>
+            <select id="jianpu-instrument-select" class="compact-select jp-ctrl">
+              <option value="guitar" data-i18n="score.jianpuGuitar">吉他</option>
+              <option value="ukulele" data-i18n="score.jianpuUkulele">尤克里里</option>
+            </select>
+            <label class="jp-ctrl jp-check"><input type="checkbox" id="jianpu-show-notes" checked><span data-i18n="score.jianpu">简谱</span></label>
+            <label class="jp-ctrl jp-check"><input type="checkbox" id="jianpu-show-lyrics" checked><span data-i18n="score.jianpuShowLyrics">歌词</span></label>
+            <label class="jp-ctrl jp-check"><input type="checkbox" id="jianpu-show-bars" checked><span data-i18n="score.jianpuShowBars">小节线</span></label>
+            <button type="button" class="pill-btn sm" id="btn-jianpu-print" data-i18n="score.jianpuPrint">打印 / PDF</button>
+          </div>
+          <div class="sheet-paper jianpu-paper">
+            <div class="sheet-paper-head">
+              <h2 class="sheet-paper-title" id="jianpu-paper-title">—</h2>
+              <div class="sheet-paper-meta" id="jianpu-paper-meta"></div>
+            </div>
+            <div id="jianpu-paper-notation"></div>
+          </div>
+        </div>
+        <div class="score-canvas-wrap" id="roll-view">
           <div id="score-melody-host" class="me-host-fill"></div>
           <canvas id="score-canvas" hidden></canvas>
         </div>
         <div class="source-wrap" id="source-view" hidden>
           <textarea id="abc-source" class="abc-editor" placeholder="ABC 乐谱源码..." data-i18n-placeholder="ui.h008"></textarea>
         </div>
-      </div>
-      <div class="sheet-dl-float" id="sheet-dl-float" style="display:flex;gap:8px;">
-        <button type="button" class="sheet-dl-btn" id="btn-sheet-download-abc">
-          <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><path d="M12 4v13"/><path d="m7 12 5 5 5-5"/><path d="M4 20h16"/></svg>
-          <span data-i18n="score.exportAbc">导出 ABC</span>
-        </button>
-        <button type="button" class="sheet-dl-btn" id="btn-sheet-download">
-          <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><path d="M12 4v13"/><path d="m7 12 5 5 5-5"/><path d="M4 20h16"/></svg>
-          <span data-i18n="score.exportSvg">导出五线谱</span>
-        </button>
       </div>
     </div>
   </div>
@@ -1561,6 +1637,58 @@
           <span class="stems-time" id="stems-time">0:00 / 0:00</span>
         </div>
         <button type="button" class="stems-extract-btn" id="btn-stems-extract" data-i18n="ui.h120">分轨</button>
+      </div>
+    </div>
+  </div>
+
+  <!-- Ownership Evidence Pack Modal -->
+  <div class="modal-backdrop" id="modal-evidence">
+    <div class="modal-card evidence-modal-card">
+      <div class="modal-head">
+        <h3 data-i18n="ev.title">导出权属证据包</h3>
+        <button type="button" class="circle-btn modal-close" aria-label="关闭" data-i18n-aria-label="ui.h111"><svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round"><path d="M18 6 6 18M6 6l12 12"/></svg></button>
+      </div>
+      <div class="modal-body ev-body">
+        <div class="ev-song-row">
+          <strong id="ev-song-title">—</strong>
+          <span class="ev-badge" id="ev-source-badge">AI 原创生成</span>
+        </div>
+        <div class="ev-warn" id="ev-derived-warn" hidden data-i18n="ev.derivedWarn">检测到该作品包含参考音频、曲谱或上传/重绘来源，并非纯 AI 原创。请在平台提交时如实申报来源并确认授权。</div>
+        <div class="ev-info" id="ev-self-derived-info" hidden></div>
+        <div class="ev-grid">
+          <label class="ev-field">
+            <span data-i18n="ev.author">权利人 / 署名</span>
+            <input type="text" id="ev-author" maxlength="80" data-i18n-placeholder="ev.authorPh" placeholder="例如：张三 / 工作室名">
+          </label>
+          <label class="ev-field">
+            <span data-i18n="ev.lyricist">作词</span>
+            <input type="text" id="ev-lyricist" maxlength="80" data-i18n-placeholder="ev.optionalPh" placeholder="选填">
+          </label>
+          <label class="ev-field">
+            <span data-i18n="ev.composer">作曲</span>
+            <input type="text" id="ev-composer" maxlength="80" data-i18n-placeholder="ev.optionalPh" placeholder="选填">
+          </label>
+        </div>
+        <label class="ev-check">
+          <input type="checkbox" id="ev-include-tsa">
+          <span>
+            <strong data-i18n="ev.tsaLabel">附带 RFC 3161 在线可信时间戳 (.tsr)</strong>
+            <small class="muted" data-i18n="ev.tsaHint">联网向公共 TSA 申请第三方存在时间证明，仅上传 SHA-256 哈希，不上传作品内容。</small>
+          </span>
+        </label>
+        <label class="ev-check" id="ev-stems-row">
+          <input type="checkbox" id="ev-include-stems">
+          <span>
+            <strong data-i18n="ev.stemsLabel">附带分轨干声 (WAV)</strong>
+            <small class="muted" id="ev-stems-hint" data-i18n="ev.stemsChecking">正在检查分轨缓存...</small>
+          </span>
+        </label>
+        <p class="ev-scope muted" data-i18n="ev.scopeNote">包含 .html（可打印 PDF）与 .txt 摘要、脱敏创作参数、词谱及成品音频 SHA-256 指纹；不含成品音频与封面。</p>
+        <div class="ev-status muted" id="ev-status" hidden></div>
+      </div>
+      <div class="modal-foot">
+        <button type="button" class="pill-btn modal-close" data-i18n="ui.h151">取消</button>
+        <button type="button" class="pill-btn primary" id="btn-ev-export" data-i18n="ev.exportBtn">导出 .zip</button>
       </div>
     </div>
   </div>
@@ -2058,6 +2186,7 @@
     <hr class="pop-sep">
     <button type="button" class="ctx-item" data-ctx="save-prompt"><svg width="14" height="14" viewBox="0 0 24 24" fill="currentColor"><path d="M6 3h12a2 2 0 0 1 2 2v16l-8-4-8 4V5a2 2 0 0 1 2-2Z"/></svg><span data-i18n="ui.h185">存为词库</span></button>
     <button type="button" class="ctx-item" data-ctx="download"><svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><path d="M12 4v13"/><path d="m7 12 5 5 5-5"/><path d="M4 20h16"/></svg><span data-i18n="ui.h054">下载</span></button>
+    <button type="button" class="ctx-item" data-ctx="evidence"><svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M12 22s8-4 8-10V5l-8-3-8 3v7c0 6 8 10 8 10Z"/><path d="m9 12 2 2 4-4"/></svg><span data-i18n="ev.menuBtn">导出权属证据包</span></button>
     <button type="button" class="ctx-item" data-ctx="detail"><svg width="14" height="14" viewBox="0 0 24 24" fill="currentColor"><path d="M12 2a10 10 0 1 0 0 20 10 10 0 0 0 0-20Zm1 15h-2v-6h2v6Zm0-8h-2V7h2v2Z"/></svg><span data-i18n="ui.h388">详情</span></button>
     <hr class="pop-sep">
     <button type="button" class="ctx-item danger" data-ctx="delete"><svg width="14" height="14" viewBox="0 0 24 24" fill="currentColor"><path d="M6 7h12v13a2 2 0 0 1-2 2H8a2 2 0 0 1-2-2V7Zm3-4h6l1 2h4v2H4V5h4l1-2Z"/></svg><span data-i18n="ui.h134">删除</span></button>
@@ -2071,6 +2200,8 @@
     <a class="ctx-item" data-dl-fmt="ogg" download><span>OGG</span></a>
     <a class="ctx-item" data-dl-fmt="m4a" download><span>M4A</span></a>
     <a class="ctx-item" data-dl-fmt="opus" download><span>OPUS</span></a>
+    <hr class="pop-sep">
+    <button type="button" class="ctx-item" data-dl-evidence="1"><span data-i18n="ev.dlMenuBtn">权属证据包 (.zip)</span></button>
   </div>
 
   <!-- Immersive Listening View (Folia Renderer) -->

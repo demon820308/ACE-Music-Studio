@@ -24,8 +24,16 @@ pub(crate) const GH_MIRRORS: &[&str] = &[
 #[derive(Debug, Clone, Serialize)]
 pub struct NetworkProbeResult {
     pub using_proxy: bool,
+    pub proxy_address: Option<String>,
+    pub proxy_failed: bool,
+    pub hf_mirror_enabled: bool,
+    pub hf_mirror_ok: Option<bool>,
     pub github_direct_ok: bool,
     pub huggingface_direct_ok: bool,
+    pub huggingface_error: Option<String>,
+    pub hf_mirror_error: Option<String>,
+    /// "ok" | "proxy_down" | "hf_blocked_mirror_ok" | "hf_blocked_mirror_down" | "github_blocked"
+    pub diagnosis: String,
     pub recommended_release_base: String,
     pub recommended_model_source: String,
     pub recommended_hf_endpoint: Option<String>,
@@ -61,40 +69,70 @@ pub(crate) fn build_http_client(proxy: Option<&str>, timeout_secs: u64) -> Resul
         .map_err(|e| format!("初始化 HTTP 客户端失败：{e}"))
 }
 
-fn url_reachable(client: &Client, url: &str) -> bool {
+fn probe_url(client: &Client, url: &str) -> (bool, Option<String>) {
     match client.get(url).timeout(Duration::from_secs(5)).send() {
-        Ok(resp) => resp.status().is_success() || resp.status().is_redirection(),
-        Err(_) => false,
+        Ok(resp) if resp.status().is_success() || resp.status().is_redirection() => (true, None),
+        Ok(resp) => (false, Some(format!("HTTP {}", resp.status()))),
+        Err(e) => (false, Some(e.to_string())),
     }
 }
 
-pub fn probe_network(proxy: Option<&str>) -> Result<NetworkProbeResult, String> {
-    let using_proxy = proxy.map(|s| !s.trim().is_empty()).unwrap_or(false);
-    let client = build_http_client(proxy, 8)?;
+fn url_reachable(client: &Client, url: &str) -> bool {
+    probe_url(client, url).0
+}
+
+fn is_proxy_transport_error(err: &str) -> bool {
+    let lower = err.to_ascii_lowercase();
+    lower.contains("proxy")
+        || lower.contains("connection refused")
+        || lower.contains("connect")
+        || lower.contains("tunnel")
+        || lower.contains("timed out")
+        || lower.contains("timeout")
+        || lower.contains("dns")
+        || lower.contains("407")
+}
+
+pub(crate) fn classify_network_diagnosis(
+    using_proxy: bool,
+    gh_ok: bool,
+    hf_ok: bool,
+    hf_err: Option<&str>,
+    mirror_ok: Option<bool>,
+) -> &'static str {
+    if using_proxy && !hf_ok && !gh_ok && hf_err.is_some_and(is_proxy_transport_error) {
+        return "proxy_down";
+    }
+    if !hf_ok {
+        return if mirror_ok == Some(true) {
+            "hf_blocked_mirror_ok"
+        } else {
+            "hf_blocked_mirror_down"
+        };
+    }
+    if !gh_ok {
+        return "github_blocked";
+    }
+    "ok"
+}
+
+pub fn probe_network_with_mirror(proxy: Option<&str>, hf_mirror_enabled: bool) -> Result<NetworkProbeResult, String> {
+    let trimmed_proxy = proxy.map(str::trim).filter(|s| !s.is_empty());
+    let using_proxy = trimmed_proxy.is_some();
+    let proxy_address = trimmed_proxy.map(crate::diagnostics::sanitize_proxy_url);
+    let client = build_http_client(trimmed_proxy, 8)?;
 
     let release_base_official = upstream::engine_release_base();
-    if using_proxy {
-        return Ok(NetworkProbeResult {
-            using_proxy: true,
-            github_direct_ok: true,
-            huggingface_direct_ok: true,
-            recommended_release_base: release_base_official,
-            recommended_model_source: "huggingface".to_string(),
-            recommended_hf_endpoint: None,
-            recommended_pypi_index: None,
-            recommended_uv_python_mirror: None,
-            summary: "已配置 HTTP 代理，将通过代理访问官方源。".to_string(),
-        });
-    }
-
     let asset = upstream::resolve_engine_asset(platform::current_os(), platform::current_arch())
         .map(|a| a.sha256_name)
         .unwrap_or("acemusic-windows-amd64.zip.sha256");
 
-    let gh_direct = url_reachable(&client, &format!("{release_base_official}/{asset}"));
+    let (gh_direct, _gh_err) = probe_url(&client, &format!("{release_base_official}/{asset}"));
+    let (hf_direct, hf_err) = probe_url(&client, "https://huggingface.co");
+
     let mut release_base = release_base_official.clone();
     let mut uv_mirror = None;
-    if !gh_direct {
+    if !using_proxy && !gh_direct {
         for m in GH_MIRRORS {
             let candidate = format!("{m}/{release_base_official}");
             if url_reachable(&client, &format!("{candidate}/{asset}")) {
@@ -107,35 +145,79 @@ pub fn probe_network(proxy: Option<&str>) -> Result<NetworkProbeResult, String> 
         }
     }
 
-    let hf_direct = url_reachable(&client, "https://huggingface.co");
-    let (model_source, hf_endpoint, pypi_index) = if hf_direct {
-        ("huggingface".to_string(), None, None)
+    let (hf_mirror_ok, hf_mirror_error) = if !hf_direct {
+        let (ok, err) = probe_url(&client, "https://hf-mirror.com");
+        (Some(ok), err)
     } else {
-        let tuna = "https://pypi.tuna.tsinghua.edu.cn/simple";
-        let pypi = if url_reachable(&client, tuna) {
-            tuna
-        } else {
-            "https://mirrors.aliyun.com/pypi/simple/"
-        };
-        (
-            "modelscope".to_string(),
-            Some("https://hf-mirror.com".to_string()),
-            Some(pypi.to_string()),
-        )
+        (None, None)
     };
 
-    let summary = if gh_direct && hf_direct {
-        "直连 GitHub 与 HuggingFace 畅通，将优先使用官方源。".to_string()
-    } else if !hf_direct {
-        "检测到当前为国内直连环境，已自动启用 ModelScope 模型源、国内 PyPI 与 GitHub 镜像加速。".to_string()
+    let diagnosis = classify_network_diagnosis(
+        using_proxy,
+        gh_direct,
+        hf_direct,
+        hf_err.as_deref(),
+        hf_mirror_ok,
+    );
+    let proxy_failed = diagnosis == "proxy_down";
+
+    let (model_source, hf_endpoint, pypi_index) = if proxy_failed {
+        ("huggingface".to_string(), None, None)
+    } else if hf_direct {
+        (
+            "huggingface".to_string(),
+            hf_mirror_enabled.then(|| "https://hf-mirror.com".to_string()),
+            None,
+        )
     } else {
-        "HuggingFace 畅通，GitHub Releases 已自动切换加速镜像。".to_string()
+        let tuna = "https://pypi.tuna.tsinghua.edu.cn/simple";
+        let pypi = if !using_proxy && url_reachable(&client, tuna) {
+            Some(tuna.to_string())
+        } else if !using_proxy {
+            Some("https://mirrors.aliyun.com/pypi/simple/".to_string())
+        } else {
+            None
+        };
+        let endpoint = (hf_mirror_ok == Some(true) || hf_mirror_enabled)
+            .then(|| "https://hf-mirror.com".to_string());
+        let src = if using_proxy { "huggingface" } else { "modelscope" };
+        (src.to_string(), endpoint, pypi)
+    };
+
+    let summary = match diagnosis {
+        "proxy_down" => format!(
+            "本地代理 {} 无法连接官方源（请确认代理软件已启动，或清空代理改为直连后重测）。",
+            proxy_address.as_deref().unwrap_or("")
+        ),
+        "hf_blocked_mirror_ok" => {
+            if hf_mirror_enabled {
+                "Hugging Face 直连受阻，已启用 hf-mirror.com 镜像源（实测可达）。".to_string()
+            } else {
+                "Hugging Face 直连受阻，但 hf-mirror.com 可达；可一键切换至 HF 镜像或改用 ModelScope。".to_string()
+            }
+        }
+        "hf_blocked_mirror_down" => {
+            "Hugging Face 与 hf-mirror.com 均不可达；请检查网络/代理，或使用手动下载兜底。".to_string()
+        }
+        "github_blocked" => "Hugging Face 畅通，GitHub Releases 不可直连（已自动探测镜像加速）。".to_string(),
+        _ => if using_proxy {
+            "代理连接正常，GitHub 与 Hugging Face 均可访问。".to_string()
+        } else {
+            "直连 GitHub 与 Hugging Face 畅通，将优先使用官方源。".to_string()
+        },
     };
 
     Ok(NetworkProbeResult {
-        using_proxy: false,
+        using_proxy,
+        proxy_address,
+        proxy_failed,
+        hf_mirror_enabled,
+        hf_mirror_ok,
         github_direct_ok: gh_direct,
         huggingface_direct_ok: hf_direct,
+        huggingface_error: hf_err,
+        hf_mirror_error,
+        diagnosis: diagnosis.to_string(),
         recommended_release_base: release_base,
         recommended_model_source: model_source,
         recommended_hf_endpoint: hf_endpoint,
@@ -143,6 +225,10 @@ pub fn probe_network(proxy: Option<&str>) -> Result<NetworkProbeResult, String> 
         recommended_uv_python_mirror: uv_mirror,
         summary,
     })
+}
+
+pub fn probe_network(proxy: Option<&str>) -> Result<NetworkProbeResult, String> {
+    probe_network_with_mirror(proxy, false)
 }
 
 pub fn normalize_version(raw: &str) -> String {
@@ -721,7 +807,7 @@ where
     fs::create_dir_all(&models_dir).map_err(|e| format!("创建模型目录失败：{e}"))?;
     fs::create_dir_all(&out_dir).map_err(|e| format!("创建输出目录失败：{e}"))?;
 
-    let net = probe_network(cfg.http_proxy.as_deref()).ok();
+    let net = probe_network_with_mirror(cfg.http_proxy.as_deref(), cfg.hf_mirror).ok();
     let effective_source = match cfg.model_source.as_str() {
         "huggingface" | "modelscope" => cfg.model_source.clone(),
         _ => net
@@ -828,14 +914,16 @@ where
             .env("ACEMUSIC_MODEL_SOURCE", &effective_source);
 
         // Clear inherited HF_ENDPOINT when user explicitly selected a source so a stale mirror env var does not break download.
-        if matches!(cfg.model_source.as_str(), "huggingface" | "modelscope") {
+        if cfg.hf_mirror {
+            cmd.env("HF_ENDPOINT", "https://hf-mirror.com");
+        } else if matches!(cfg.model_source.as_str(), "huggingface" | "modelscope") {
             cmd.env_remove("HF_ENDPOINT");
         }
 
         if let Some(proxy) = cfg.http_proxy.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
             cmd.env("HTTP_PROXY", proxy).env("HTTPS_PROXY", proxy);
         } else if let Some(n) = &net {
-            if !matches!(cfg.model_source.as_str(), "huggingface" | "modelscope") {
+            if !cfg.hf_mirror && !matches!(cfg.model_source.as_str(), "huggingface" | "modelscope") {
                 if let Some(hf) = &n.recommended_hf_endpoint {
                     cmd.env("HF_ENDPOINT", hf);
                 }
@@ -1017,5 +1105,29 @@ mod tests {
 
         let (p3, s3, e3) = parse_progress_line("Preparing runtime...");
         assert_eq!((p3, s3, e3), (None, None, None));
+    }
+
+    #[test]
+    fn classifies_proxy_down_vs_hf_blocked() {
+        assert_eq!(
+            classify_network_diagnosis(true, false, false, Some("proxy connect refused"), Some(false)),
+            "proxy_down"
+        );
+        assert_eq!(
+            classify_network_diagnosis(false, true, false, Some("timed out"), Some(true)),
+            "hf_blocked_mirror_ok"
+        );
+        assert_eq!(
+            classify_network_diagnosis(false, false, false, Some("timed out"), Some(false)),
+            "hf_blocked_mirror_down"
+        );
+        assert_eq!(
+            classify_network_diagnosis(false, false, true, None, None),
+            "github_blocked"
+        );
+        assert_eq!(
+            classify_network_diagnosis(true, true, true, None, None),
+            "ok"
+        );
     }
 }

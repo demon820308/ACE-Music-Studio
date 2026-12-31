@@ -13,10 +13,12 @@ function getScoreEngine() {
     scoreEngine = new Score(
       $("score-canvas"),
       (pos, total, playing) => {
-        $("seek-score").max = String(total || 100);
-        $("seek-score").value = String(pos || 0);
-        $("score-time").textContent = fmtTime(pos || 0);
-        $("btn-score-play").innerHTML = playing ? `${SVG_PAUSE}<span>暂停试听</span>` : `${SVG_PLAY}<span>试听乐谱</span>`;
+        if ($("seek-score")) {
+          $("seek-score").max = String(total || 100);
+          $("seek-score").value = String(pos || 0);
+        }
+        if ($("score-time")) $("score-time").textContent = fmtTime(pos || 0);
+        if ($("btn-score-play")) $("btn-score-play").innerHTML = playing ? `${SVG_PAUSE}<span>暂停试听</span>` : `${SVG_PLAY}<span>试听乐谱</span>`;
       },
       (model) => {
         if (model?.source) {
@@ -90,18 +92,164 @@ function syncScoreMeterBanner(abc) {
   const banner = $("score-meter-banner");
   const textEl = $("score-meter-text");
   const btn = $("btn-score-normalize-meter");
-  if (!banner || !textEl || !btn) return;
-  const info = analyzeAbcMeters(abc);
-  if (info.count > 0) {
-    banner.hidden = false;
-    textEl.textContent = t("score.meterWarn", { count: info.count, meters: info.anomalies.join("、") });
-    btn.textContent = t("score.meterNormalizeBtn", { main: info.mainMeter });
-  } else {
-    banner.hidden = true;
+  if (banner && textEl && btn) {
+    const info = analyzeAbcMeters(abc);
+    if (info.count > 0) {
+      banner.hidden = false;
+      textEl.textContent = t("score.meterWarn", { count: info.count, meters: info.anomalies.join("、") });
+      btn.textContent = t("score.meterNormalizeBtn", { main: info.mainMeter });
+    } else {
+      banner.hidden = true;
+    }
+  }
+  syncScoreCheckBanner(abc);
+}
+
+let _scoreCheckTimer = null;
+let _scoreCheckSeq = 0;
+let _activeScoreProblem = null;
+
+export async function checkAbcScore(abc) {
+  if (!abc || typeof abc !== "string") return null;
+  try {
+    const res = await api("/api/studio/score/check", { abc });
+    return res?.problem || null;
+  } catch {
+    return null;
   }
 }
+
+export async function fixAbcScore(abc, code) {
+  return api("/api/studio/score/fix", { abc, code });
+}
+
+export function formatScoreProblemText(problem) {
+  if (!problem) return "";
+  if (problem.code === "header_missing") {
+    return t("score.checkHeaderMissing", { fields: (problem.fields || []).join(" ") });
+  }
+  if (problem.code === "stray_colons") {
+    return t("score.checkStrayColons", { count: problem.count || 0 });
+  }
+  if (problem.code === "no_voice_bars") {
+    return t("score.checkNoVoiceBars");
+  }
+  return String(problem.code || "");
+}
+
+function syncScoreCheckBanner(abc) {
+  const banner = $("score-check-banner");
+  const textEl = $("score-check-text");
+  const btn = $("btn-score-fix-problem");
+  if (!banner || !textEl || !btn) return;
+  clearTimeout(_scoreCheckTimer);
+  const seq = ++_scoreCheckSeq;
+  if (!abc || !abc.trim()) {
+    _activeScoreProblem = null;
+    banner.hidden = true;
+    return;
+  }
+  _scoreCheckTimer = setTimeout(async () => {
+    const problem = await checkAbcScore(abc);
+    if (seq !== _scoreCheckSeq) return;
+    _activeScoreProblem = problem;
+    if (!problem) {
+      banner.hidden = true;
+      return;
+    }
+    banner.hidden = false;
+    textEl.textContent = formatScoreProblemText(problem);
+    if (problem.fixable) {
+      btn.hidden = false;
+      btn.textContent = t("score.fixBtn");
+    } else {
+      btn.hidden = true;
+    }
+  }, 300);
+}
+
+export function openMatchSectionsModal(proposal, onApply) {
+  let modal = $("modal-match-sections");
+  if (!modal) {
+    modal = document.createElement("div");
+    modal.id = "modal-match-sections";
+    modal.className = "modal-backdrop";
+    modal.hidden = true;
+    modal.innerHTML = `
+      <div class="modal-card section-match-card">
+        <div class="modal-head">
+          <h3 id="match-sections-title"></h3>
+          <button type="button" class="circle-btn modal-close" aria-label="Close">&times;</button>
+        </div>
+        <div class="modal-body section-match-body">
+          <div class="section-match-list" id="match-sections-list"></div>
+          <textarea class="abc-editor section-match-preview" id="match-sections-preview" readonly rows="10"></textarea>
+        </div>
+        <div class="modal-foot">
+          <button type="button" class="pill-btn modal-close" id="btn-match-sections-cancel"></button>
+          <button type="button" class="pill-btn primary" id="btn-match-sections-apply"></button>
+        </div>
+      </div>`;
+    document.body.appendChild(modal);
+    modal.querySelectorAll(".modal-close").forEach((el) => {
+      el.addEventListener("click", () => { modal.hidden = true; });
+    });
+  }
+  const titleEl = $("match-sections-title");
+  const listEl = $("match-sections-list");
+  const previewEl = $("match-sections-preview");
+  const cancelBtn = $("btn-match-sections-cancel");
+  const applyBtn = $("btn-match-sections-apply");
+  if (titleEl) titleEl.textContent = t("score.matchSectionsTitle");
+  if (cancelBtn) cancelBtn.textContent = t("common.cancel");
+  if (applyBtn) applyBtn.textContent = t("score.matchSectionsApply");
+  if (previewEl) previewEl.value = proposal?.lyrics || "";
+
+  const statusLabels = {
+    kept: t("score.matchStatusKept"),
+    renamed: t("score.matchStatusRenamed"),
+    merged: t("score.matchStatusMerged"),
+    unsure: t("score.matchStatusUnsure"),
+    dropped: t("score.matchStatusDropped"),
+    filled: t("score.matchStatusFilled"),
+  };
+  if (listEl) {
+    listEl.innerHTML = "";
+    const appendRow = (status, text) => {
+      const row = document.createElement("div");
+      row.className = "section-match-row";
+      const badge = document.createElement("span");
+      badge.className = `section-match-badge is-${status}`;
+      badge.textContent = statusLabels[status] || status;
+      const desc = document.createElement("span");
+      desc.className = "section-match-desc";
+      desc.textContent = text;
+      row.append(badge, desc);
+      listEl.appendChild(row);
+    };
+    for (const blk of proposal?.blocks || []) {
+      const fromTag = blk.tag ? `[${blk.tag}]` : "(—)";
+      const toTag = blk.new_tag ? `[${blk.new_tag}]` : "";
+      const secText = blk.section ? ` #${blk.section}` : "";
+      const timeText = typeof blk.first_line_seconds === "number" ? ` · ${blk.first_line_seconds.toFixed(1)}s` : "";
+      appendRow(blk.status, `${fromTag}${toTag && toTag !== fromTag ? ` → ${toTag}` : ""}${secText}${timeText}`);
+    }
+    for (const f of proposal?.filled || []) {
+      const src = f.copied_from ? ` ← #${f.copied_from}` : "";
+      appendRow("filled", `[${f.tag}] #${f.section}${src}`);
+    }
+  }
+  if (applyBtn) {
+    applyBtn.onclick = () => {
+      modal.hidden = true;
+      if (typeof onApply === "function") onApply(proposal?.lyrics || "");
+    };
+  }
+  modal.hidden = false;
+  openModal("modal-match-sections");
+}
 import { renderRefCardVisuals, syncInspireHint, syncStyleChips, openPickSongModal, setMode, setRunningUI, setProgress, pollEvents } from "/composer.js";
-import { ensureKbAudio, kbMidiToAbc } from "/audio-tools.js";
+import { ensureKbAudio, kbMidiToAbc, engravedScore } from "/audio-tools.js";
 
 function drawSheetView() {
   const sheet = $("sheet-paper-notation");
@@ -125,7 +273,18 @@ function drawSheetView() {
     sheet.innerHTML = '<div style="padding:24px;color:#6b7280;">暂无可渲染的 ABC 乐谱</div>';
     return;
   }
-  window.ABCJS.renderAbc(sheet, abc, { responsive: "resize", staffwidth: 880 });
+  window.ABCJS.renderAbc(sheet, engravedScore(abc), {
+    responsive: "resize",
+    add_classes: true,
+    paddingtop: 4,
+    paddingbottom: 4,
+    paddingleft: 4,
+    paddingright: 4,
+    staffwidth: 740,
+    wrap: { minSpacing: 1.6, maxSpacing: 2.8, preferredMeasuresPerLine: 4 },
+    foregroundColor: "currentColor",
+    selectionColor: "currentColor",
+  });
 }
 
 $("btn-sheet-download").onclick = () => {
@@ -141,6 +300,127 @@ $("btn-sheet-download").onclick = () => {
   const blob = new Blob([abc], { type: "text/plain;charset=utf-8" });
   triggerDownload(blob, `${title}.abc`);
 };
+let _lastJianpuStandalone = "";
+let _lastJianpuVoice = "";
+const _jpOpts = { transpose: 0, capo: 0, instrument: "guitar", show_notes: true, show_lyrics: true, show_bars: true };
+async function drawJianpuView(voice = _lastJianpuVoice) {
+  const host = $("jianpu-paper-notation");
+  const titleEl = $("jianpu-paper-title");
+  const metaEl = $("jianpu-paper-meta");
+  const sel = $("jianpu-voice-select");
+  if (!host) return;
+  const abc = ($("abc-source")?.value || "").trim();
+  const title = ($("sheet-paper-title")?.textContent || "未命名作品").trim();
+  if (titleEl) titleEl.textContent = title;
+  if (!abc) {
+    host.innerHTML = `<div class="jp-empty">${t("score.jianpuEmpty")}</div>`;
+    if (metaEl) metaEl.textContent = "";
+    _lastJianpuStandalone = "";
+    return;
+  }
+  const lyrics = state.activeDetail?.options?.lyrics || state.activeDetail?.input?.lyrics || "";
+  try {
+    const res = await api("/api/studio/score/jianpu", { abc, title, voice, lyrics, ..._jpOpts });
+    _lastJianpuStandalone = res?.standalone_html || "";
+    _lastJianpuVoice = res?.voice || "";
+    host.innerHTML = res?.html || `<div class="jp-empty">${t("score.jianpuEmpty")}</div>`;
+    if (metaEl) {
+      metaEl.textContent = [
+        res?.key_label,
+        res?.meter,
+        res?.bpm ? `♩ = ${res.bpm}` : "",
+        _jpOpts.capo > 0 ? `Capo ${_jpOpts.capo}` : "",
+      ].filter(Boolean).join("  ·  ");
+    }
+    if (sel && Array.isArray(res?.voices)) {
+      sel.innerHTML = "";
+      for (const v of res.voices) {
+        const opt = document.createElement("option");
+        opt.value = v.id;
+        opt.textContent = v.label || v.id;
+        opt.selected = v.id === res.voice;
+        sel.appendChild(opt);
+      }
+      sel.disabled = res.voices.length <= 1;
+    }
+  } catch (err) {
+    host.innerHTML = `<div class="jp-empty">${err?.message || t("score.jianpuEmpty")}</div>`;
+  }
+}
+
+function _syncJpStepper(valId, value, signed) {
+  const el = $(valId);
+  if (el) el.textContent = signed && value > 0 ? `+${value}` : String(value);
+}
+if ($("jianpu-voice-select")) {
+  $("jianpu-voice-select").onchange = () => {
+    drawJianpuView($("jianpu-voice-select").value || "");
+  };
+}
+if ($("btn-jp-tr-dec")) $("btn-jp-tr-dec").onclick = () => { _jpOpts.transpose = Math.max(-12, _jpOpts.transpose - 1); _syncJpStepper("jp-tr-val", _jpOpts.transpose, true); drawJianpuView(); };
+if ($("btn-jp-tr-inc")) $("btn-jp-tr-inc").onclick = () => { _jpOpts.transpose = Math.min(12, _jpOpts.transpose + 1); _syncJpStepper("jp-tr-val", _jpOpts.transpose, true); drawJianpuView(); };
+if ($("btn-jp-capo-dec")) $("btn-jp-capo-dec").onclick = () => { _jpOpts.capo = Math.max(0, _jpOpts.capo - 1); _syncJpStepper("jp-capo-val", _jpOpts.capo, false); drawJianpuView(); };
+if ($("btn-jp-capo-inc")) $("btn-jp-capo-inc").onclick = () => { _jpOpts.capo = Math.min(12, _jpOpts.capo + 1); _syncJpStepper("jp-capo-val", _jpOpts.capo, false); drawJianpuView(); };
+if ($("jianpu-instrument-select")) $("jianpu-instrument-select").onchange = (e) => { _jpOpts.instrument = e.target.value === "ukulele" ? "ukulele" : "guitar"; drawJianpuView(); };
+if ($("jianpu-show-notes")) $("jianpu-show-notes").onchange = (e) => { _jpOpts.show_notes = !!e.target.checked; drawJianpuView(); };
+if ($("jianpu-show-lyrics")) $("jianpu-show-lyrics").onchange = (e) => { _jpOpts.show_lyrics = !!e.target.checked; drawJianpuView(); };
+if ($("jianpu-show-bars")) $("jianpu-show-bars").onchange = (e) => { _jpOpts.show_bars = !!e.target.checked; drawJianpuView(); };
+if ($("btn-jianpu-print")) {
+  $("btn-jianpu-print").onclick = async () => {
+    if (!_lastJianpuStandalone) await drawJianpuView(_lastJianpuVoice);
+    if (!_lastJianpuStandalone) return;
+    const win = window.open("", "_blank");
+    if (win) {
+      win.document.open();
+      win.document.write(_lastJianpuStandalone);
+      win.document.close();
+      win.focus();
+      setTimeout(() => win.print(), 250);
+    } else {
+      const title = ($("sheet-paper-title").textContent || "sheet-music").replace(/[\\/:*?"<>|]/g, "_");
+      triggerDownload(new Blob([_lastJianpuStandalone], { type: "text/html;charset=utf-8" }), `${title}-简谱.html`);
+    }
+  };
+}
+if ($("btn-sheet-download-jianpu")) {
+  $("btn-sheet-download-jianpu").onclick = async () => {
+    const title = ($("sheet-paper-title").textContent || "sheet-music").replace(/[\\/:*?"<>|]/g, "_");
+    const abc = ($("abc-source")?.value || "").trim();
+    if (!abc) return;
+    try {
+      const lyrics = state.activeDetail?.options?.lyrics || state.activeDetail?.input?.lyrics || "";
+      const res = await api("/api/studio/score/jianpu", { abc, title, voice: _lastJianpuVoice, lyrics });
+      if (!res?.standalone_html) return;
+      _lastJianpuStandalone = res.standalone_html;
+      triggerDownload(new Blob([res.standalone_html], { type: "text/html;charset=utf-8" }), `${title}-简谱.html`);
+    } catch (err) {
+      showError(err?.message || String(err));
+    }
+  };
+}
+if ($("btn-sheet-download-midi")) {
+  $("btn-sheet-download-midi").onclick = async () => {
+    const title = ($("sheet-paper-title").textContent || "sheet-music").replace(/[\\/:*?"<>|]/g, "_");
+    const abc = ($("abc-source")?.value || "").trim();
+    if (!abc) return;
+    try {
+      const resp = await fetch("/api/studio/score/midi", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ abc, title }),
+      });
+      if (!resp.ok) {
+        let msg = `MIDI 导出失败 (${resp.status})`;
+        try { msg = (await resp.json()).error || msg; } catch {}
+        throw new Error(msg);
+      }
+      triggerDownload(await resp.blob(), `${title}.mid`);
+    } catch (err) {
+      showError(err?.message || String(err));
+    }
+  };
+}
+
 if ($("btn-sheet-download-abc")) {
   $("btn-sheet-download-abc").onclick = () => {
     const title = ($("sheet-paper-title").textContent || "sheet-music").replace(/[\\/:*?"<>|]/g, "_");
@@ -203,11 +483,12 @@ $("btn-ref-edit-melody").onclick = () => {
 
 function setScoreView(v) {
   scoreView = v;
-  $("score-modal-card")?.classList.toggle("sheet-only", v === "sheet");
   document.querySelectorAll("[data-sview]").forEach((b) => b.classList.toggle("active", b.dataset.sview === v));
   $("roll-view").hidden = v !== "roll";
   $("sheet-view").hidden = v !== "sheet";
+  if ($("jianpu-view")) $("jianpu-view").hidden = v !== "jianpu";
   $("source-view").hidden = v !== "source";
+  if ($("score-export-menu")) $("score-export-menu").hidden = true;
   if (v === "roll") {
     const ed = getScoreMelodyEditor();
     ed.loadAbc($("abc-source").value || "", $("sheet-paper-title")?.textContent || "查看乐谱");
@@ -216,30 +497,39 @@ function setScoreView(v) {
     scoreMelodyEditor.stop();
   }
   if (v === "sheet") drawSheetView();
+  if (v === "jianpu") drawJianpuView(_lastJianpuVoice);
 }
 document.querySelectorAll("[data-sview]").forEach((b) => { b.onclick = () => setScoreView(b.dataset.sview); });
-$("btn-sheet-to-roll").onclick = () => setScoreView("roll");
+if ($("btn-score-export-toggle") && $("score-export-menu")) {
+  $("btn-score-export-toggle").onclick = (e) => {
+    e.stopPropagation();
+    $("score-export-menu").hidden = !$("score-export-menu").hidden;
+  };
+  $("score-export-menu").addEventListener("click", () => { $("score-export-menu").hidden = true; });
+  document.addEventListener("click", () => { if ($("score-export-menu")) $("score-export-menu").hidden = true; });
+}
 
 $("btn-score-full").onclick = () => {
   $("score-modal-card").classList.toggle("fullscreen");
   if (scoreView === "roll" && scoreMelodyEditor) setTimeout(() => scoreMelodyEditor.resize(), 40);
 };
 
-$("btn-score-play").onclick = () => {
+if ($("btn-score-play")) $("btn-score-play").onclick = () => {
   if (scoreView === "roll") {
     getScoreMelodyEditor().togglePlay();
     return;
   }
   getScoreEngine().toggle().catch((err) => showError(err.message));
 };
-$("seek-score").oninput = (e) => {
+if ($("seek-score")) $("seek-score").oninput = (e) => {
   getScoreEngine().seek(Number(e.target.value));
 };
 
 $("btn-score-open").onclick = async () => {
   if (!state.activeId) return;
   openModal("modal-score");
-  setScoreView("sheet");
+  if ($("score-modal-title")) $("score-modal-title").textContent = state.activeDetail?.title || t("ui.h300");
+  setScoreView("roll");
   const eng = getScoreEngine();
   try {
     const res = await api(`/api/sessions/${state.activeId}/score`);
@@ -254,14 +544,21 @@ $("btn-score-open").onclick = async () => {
     else eng.reset();
   }
   syncScoreMeterBanner($("abc-source").value);
+  if (scoreView === "roll") {
+    const ed = getScoreMelodyEditor();
+    ed.loadAbc($("abc-source").value || "", state.activeDetail?.title || $("sheet-paper-title")?.textContent || "查看乐谱");
+    requestAnimationFrame(() => ed.resize());
+  }
   if (scoreView === "sheet") drawSheetView();
+  if (scoreView === "jianpu") drawJianpuView(_lastJianpuVoice);
 };
-$("btn-apply-abc").onclick = () => {
+if ($("btn-apply-abc")) $("btn-apply-abc").onclick = () => {
   const abc = $("abc-source").value;
   syncScoreMeterBanner(abc);
   getScoreEngine().update(abc, true, true);
   if (scoreView === "roll") getScoreMelodyEditor().loadAbc(abc, $("sheet-paper-title")?.textContent || "");
   if (scoreView === "sheet") drawSheetView();
+  if (scoreView === "jianpu") drawJianpuView(_lastJianpuVoice);
 };
 if ($("abc-source")) {
   $("abc-source").addEventListener("input", () => syncScoreMeterBanner($("abc-source").value));
@@ -274,12 +571,40 @@ if ($("btn-score-normalize-meter")) {
     getScoreEngine().update(res.abc, true, true);
     if (scoreView === "roll") getScoreMelodyEditor().loadAbc(res.abc, $("sheet-paper-title")?.textContent || "");
     if (scoreView === "sheet") drawSheetView();
+    if (scoreView === "jianpu") drawJianpuView(_lastJianpuVoice);
     syncScoreMeterBanner(res.abc);
     if (state.reference && !state.reference.direct && state.reference.id === state.activeId) {
       state.reference.abc = res.abc;
       renderRefCardVisuals(state.reference);
     }
     toast(t("score.meterNormalized", { main: res.mainMeter, count: res.changed }), "ok");
+  };
+}
+if ($("btn-score-fix-problem")) {
+  $("btn-score-fix-problem").onclick = async () => {
+    const prob = _activeScoreProblem;
+    const abc = $("abc-source")?.value || "";
+    if (!prob || !prob.fixable || !abc) return;
+    try {
+      const res = await fixAbcScore(abc, prob.code);
+      if (!res?.abc) return;
+      $("abc-source").value = res.abc;
+      getScoreEngine().update(res.abc, true, true);
+      if (scoreView === "roll") getScoreMelodyEditor().loadAbc(res.abc, $("sheet-paper-title")?.textContent || "");
+      if (scoreView === "sheet") drawSheetView();
+      if (scoreView === "jianpu") drawJianpuView(_lastJianpuVoice);
+      syncScoreMeterBanner(res.abc);
+      if (state.reference && !state.reference.direct && state.reference.id === state.activeId) {
+        state.reference.abc = res.abc;
+        renderRefCardVisuals(state.reference);
+      }
+      const msg = prob.code === "header_missing"
+        ? t("score.fixedHeader", { fields: (res.added || []).join(" ") })
+        : t("score.fixedColons", { count: res.removed || 0 });
+      toast(msg, "ok");
+    } catch (err) {
+      showError(err.message);
+    }
   };
 }
 async function parseScoreFileToAbc(file) {
@@ -1085,8 +1410,8 @@ if ($("score-upload-input")) {
   };
 }
 
-$("btn-import-abc").onclick = () => $("abc-import-file").click();
-$("abc-import-file").onchange = async (e) => {
+if ($("btn-import-abc")) $("btn-import-abc").onclick = () => $("abc-import-file")?.click();
+if ($("abc-import-file")) $("abc-import-file").onchange = async (e) => {
   const f = e.target.files?.[0];
   e.target.value = "";
   if (!f) return;
@@ -1101,7 +1426,7 @@ $("abc-import-file").onchange = async (e) => {
     showError(err.message);
   }
 };
-$("btn-score-audio").onclick = async () => {
+if ($("btn-score-audio")) $("btn-score-audio").onclick = async () => {
   const abc = $("abc-source").value.trim();
   if (!abc) return;
   closeAllModals();
@@ -1114,7 +1439,7 @@ $("btn-score-audio").onclick = async () => {
   $("ref-shift-row").hidden = false;
   renderRefCardVisuals(state.reference);
 };
-$("btn-score-retake").onclick = async () => {
+if ($("btn-score-retake")) $("btn-score-retake").onclick = async () => {
   if (!state.activeId) return;
   try {
     const prefix = getScoreEngine().retakePrefix();

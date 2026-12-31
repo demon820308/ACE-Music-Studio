@@ -550,3 +550,537 @@ def patch_audio_to_file(
         "auto_gain_db": auto_gain_db,
         "auto_offset_ms": auto_offset_ms,
     }
+
+
+def mix_vocal_with_inst_to_file(
+    vocal_wav: Path,
+    inst_wav: Path,
+    out_wav: Path,
+    *,
+    vocal_db: float = 0.0,
+    inst_db: float = 0.0,
+    offset_ms: float = 0.0,
+) -> dict:
+    """Mix a vocal stem onto an instrumental stem with gain (dB), offset (ms), and peak limiting."""
+    vocal, vocal_sr = read_wav_f32(vocal_wav)
+    inst, inst_sr = read_wav_f32(inst_wav)
+    if len(vocal) == 0 or vocal_sr <= 0:
+        raise ValueError("人声音轨为空")
+    if len(inst) == 0 or inst_sr <= 0:
+        raise ValueError("伴奏音轨为空")
+    if vocal_sr != inst_sr:
+        vocal = _resample_linear(vocal, vocal_sr, inst_sr)
+
+    vocal_db = max(-24.0, min(12.0, float(vocal_db)))
+    inst_db = max(-24.0, min(12.0, float(inst_db)))
+    offset_ms = max(-5000.0, min(5000.0, float(offset_ms)))
+    vocal_gain = 10.0 ** (vocal_db / 20.0)
+    inst_gain = 10.0 ** (inst_db / 20.0)
+
+    shift = int(round(offset_ms * inst_sr / 1000.0))
+    if shift >= 0:
+        v_src_start = 0
+        v_dst_start = shift
+        v_len = len(vocal)
+    else:
+        v_src_start = -shift
+        v_dst_start = 0
+        v_len = max(0, len(vocal) - v_src_start)
+
+    out_len = max(len(inst), v_dst_start + v_len)
+    mixed = np.zeros((out_len, 2), dtype=np.float32)
+    mixed[: len(inst)] += inst * inst_gain
+    if v_len > 0:
+        mixed[v_dst_start : v_dst_start + v_len] += vocal[v_src_start : v_src_start + v_len] * vocal_gain
+
+    peak = float(np.abs(mixed).max()) if out_len else 0.0
+    limited = peak > 0.98
+    if limited:
+        mixed *= 0.98 / peak
+
+    write_wav_i16_atomic(out_wav, mixed, inst_sr)
+    return {
+        "duration": round(out_len / inst_sr, 3),
+        "sr": inst_sr,
+        "peak": round(peak, 4),
+        "limited": limited,
+        "vocal_db": round(vocal_db, 1),
+        "inst_db": round(inst_db, 1),
+        "offset_ms": round(offset_ms, 1),
+    }
+
+
+def _db_from_amp(val: float) -> float:
+    return round(20.0 * math.log10(val), 2) if val > 1e-12 else -120.0
+
+
+def _biquad_coeffs_kweight(sr: int) -> tuple[tuple[np.ndarray, np.ndarray], tuple[np.ndarray, np.ndarray]]:
+    """ITU-R BS.1770-4 K-weighting high-shelf + RLB high-pass coefficients for any sample rate."""
+    fs = float(sr)
+    f0, gain_db, q = 1681.974450955533, 3.999843853973347, 0.7071752369554196
+    k = math.tan(math.pi * f0 / fs)
+    vh = 10.0 ** (gain_db / 20.0)
+    vb = vh ** 0.4996667741545416
+    a0 = 1.0 + k / q + k * k
+    shelf_b = np.array([(vh + vb * k / q + k * k) / a0, 2.0 * (k * k - vh) / a0, (vh - vb * k / q + k * k) / a0], dtype=np.float64)
+    shelf_a = np.array([1.0, 2.0 * (k * k - 1.0) / a0, (1.0 - k / q + k * k) / a0], dtype=np.float64)
+
+    f0_hp, q_hp = 38.13547087602444, 0.5003270373238773
+    k_hp = math.tan(math.pi * f0_hp / fs)
+    a0_hp = 1.0 + k_hp / q_hp + k_hp * k_hp
+    hp_b = np.array([1.0, -2.0, 1.0], dtype=np.float64) / a0_hp
+    hp_a = np.array([1.0, 2.0 * (k_hp * k_hp - 1.0) / a0_hp, (1.0 - k_hp / q_hp + k_hp * k_hp) / a0_hp], dtype=np.float64)
+    return (shelf_b, shelf_a), (hp_b, hp_a)
+
+
+def _apply_biquad(x: np.ndarray, b: np.ndarray, a: np.ndarray) -> np.ndarray:
+    try:
+        from scipy.signal import lfilter
+
+        return lfilter(b, a, x)
+    except Exception:
+        # Pure-numpy impulse-response FFT fallback when scipy is absent in minimal runtimes.
+        imp = np.zeros(min(2048, max(256, len(x))), dtype=np.float64)
+        y1 = y2 = x1 = x2 = 0.0
+        for i in range(len(imp)):
+            xi = 1.0 if i == 0 else 0.0
+            yi = b[0] * xi + b[1] * x1 + b[2] * x2 - a[1] * y1 - a[2] * y2
+            imp[i] = yi
+            x2, x1, y2, y1 = x1, xi, y1, yi
+        nfft = 1 << (len(x) + len(imp) - 1).bit_length()
+        return np.fft.irfft(np.fft.rfft(x, nfft) * np.fft.rfft(imp, nfft), nfft)[: len(x)]
+
+
+def _lufs_from_power(power: float) -> float:
+    return -0.691 + 10.0 * math.log10(power) if power > 1e-18 else -120.0
+
+
+def _true_peak_factor(sr: int) -> int:
+    if sr <= 50_000:
+        return 4
+    if sr <= 100_000:
+        return 2
+    return 1
+
+
+def _kaiser_phase_kernels(factor: int, half: int = 8) -> list[np.ndarray]:
+    taps = 2 * half
+    beta = 8.0
+    i0_beta = float(np.i0(beta))
+    kernels: list[np.ndarray] = []
+    for phase in range(1, factor):
+        offset = phase / factor
+        t = np.arange(taps, dtype=np.float64) - (half - 1.0) - offset
+        sinc = np.sinc(t)
+        pos = (t + half) / float(taps)
+        rad = np.maximum(0.0, 1.0 - (2.0 * pos - 1.0) ** 2)
+        win = np.i0(beta * np.sqrt(rad)) / i0_beta
+        ker = sinc * win
+        ker /= np.sum(ker) if abs(np.sum(ker)) > 1e-12 else 1.0
+        kernels.append(ker.astype(np.float32))
+    return kernels
+
+
+def _true_peak_envelope(audio: np.ndarray, sr: int) -> np.ndarray:
+    """Return per-sample peak estimate across L/R including inter-sample oversampled phases."""
+    base = np.max(np.abs(audio), axis=1).astype(np.float32)
+    factor = _true_peak_factor(sr)
+    if factor == 1 or len(audio) < 32:
+        return base
+    kernels = _kaiser_phase_kernels(factor)
+    peak = base.copy()
+    for ker in kernels:
+        for ch in range(audio.shape[1]):
+            interp = np.abs(np.convolve(audio[:, ch], ker, mode="same"))
+            np.maximum(peak, interp, out=peak)
+    return peak
+
+
+def measure_loudness(audio: np.ndarray, sr: int) -> dict:
+    """Measure ITU-R BS.1770-4 integrated LUFS, LRA (approx.), RMS, sample peak, and true peak."""
+    n = len(audio)
+    if n == 0 or sr <= 0:
+        return {
+            "integrated_lufs": -120.0,
+            "loudness_range_lu": 0.0,
+            "rms_db": -120.0,
+            "sample_peak_db": -120.0,
+            "true_peak_db": -120.0,
+        }
+    (sb, sa), (hb, ha) = _biquad_coeffs_kweight(sr)
+    left = _apply_biquad(_apply_biquad(audio[:, 0].astype(np.float64), sb, sa), hb, ha)
+    right = _apply_biquad(_apply_biquad(audio[:, 1].astype(np.float64), sb, sa), hb, ha)
+    sq = left * left + right * right
+    cs = np.concatenate(([0.0], np.cumsum(sq)))
+
+    def _block_lufs(block_sec: float, step_sec: float) -> list[float]:
+        blk = max(1, int(round(sr * block_sec)))
+        stp = max(1, int(round(sr * step_sec)))
+        if n < blk:
+            return []
+        starts = np.arange(0, n - blk + 1, stp)
+        powers = (cs[starts + blk] - cs[starts]) / blk
+        return [_lufs_from_power(float(p)) for p in powers if p > 1e-18]
+
+    blk_400 = [p for p in _block_lufs(0.4, 0.1) if p > -70.0]
+    if blk_400:
+        abs_mean_p = float(np.mean([10.0 ** ((v + 0.691) / 10.0) for v in blk_400]))
+        rel_gate = _lufs_from_power(abs_mean_p) - 10.0
+        gated = [v for v in blk_400 if v > rel_gate]
+        if gated:
+            integrated = _lufs_from_power(float(np.mean([10.0 ** ((v + 0.691) / 10.0) for v in gated])))
+        else:
+            integrated = -120.0
+    else:
+        integrated = -120.0
+
+    blk_3s = [p for p in _block_lufs(3.0, 1.0) if p > -70.0]
+    lra = 0.0
+    if len(blk_3s) >= 2:
+        st_mean_p = float(np.mean([10.0 ** ((v + 0.691) / 10.0) for v in blk_3s]))
+        st_gated = [v for v in blk_3s if v > _lufs_from_power(st_mean_p) - 20.0]
+        if len(st_gated) >= 2:
+            lra = float(np.percentile(st_gated, 95) - np.percentile(st_gated, 10))
+
+    rms = float(np.sqrt(np.mean(audio.astype(np.float64) ** 2)))
+    sample_peak = float(np.max(np.abs(audio)))
+    true_peak = float(np.max(_true_peak_envelope(audio, sr)))
+    return {
+        "integrated_lufs": round(integrated, 2),
+        "loudness_range_lu": round(max(0.0, lra), 2),
+        "rms_db": _db_from_amp(rms),
+        "sample_peak_db": _db_from_amp(sample_peak),
+        "true_peak_db": _db_from_amp(true_peak),
+    }
+
+
+def _sigmoid(x: float, centre: float, k: float) -> float:
+    z = max(-60.0, min(60.0, k * (x - centre)))
+    return 1.0 / (1.0 + math.exp(z))
+
+
+def _evaluate_artifacts(audio: np.ndarray, sr: int) -> dict:
+    """Artifact check matching YuE2 audio-post quality.rs (metallic rolloff, word cuts, hiss ZCR)."""
+    mono = audio.mean(axis=1).astype(np.float64)
+    n_fft = 2048
+    hop = 512
+    if len(mono) < n_fft or sr <= 0:
+        return {"score": 0.5, "metallic": 0.5, "word_cuts": 0.5, "noise": 0.5, "rolloff_hz": 0.0, "severe_cuts": 0, "moderate_cuts": 0, "zcr": 0.0}
+
+    win = 0.5 * (1.0 - np.cos(2.0 * np.pi * np.arange(n_fft) / (n_fft - 1)))
+    frames = np.lib.stride_tricks.sliding_window_view(mono, n_fft)[::hop]
+    mags = np.abs(np.fft.rfft(frames * win, axis=1))
+    power = mags * mags
+    total = np.sum(power, axis=1, keepdims=True)
+    cum = np.cumsum(power, axis=1)
+    hits = cum >= (total * 0.85)
+    rolloff_bins = np.argmax(hits, axis=1)
+    rolloff_bins = np.where(np.any(hits, axis=1), rolloff_bins, mags.shape[1] - 1)
+    mean_rolloff = float(np.mean(rolloff_bins * sr / n_fft))
+    metallic = _sigmoid(mean_rolloff, 3500.0, 0.0015)
+
+    if len(mags) < 2:
+        word_cuts, severe, moderate = 0.5, 0, 0
+    else:
+        flux = np.sqrt(np.sum((mags[1:] - mags[:-1]) ** 2, axis=1))
+        f_mean = float(np.mean(flux))
+        f_std = float(np.std(flux))
+        if f_std < 1e-6:
+            word_cuts, severe, moderate = 1.0, 0, 0
+        else:
+            z = (flux - f_mean) / f_std
+            severe = int(np.sum(z > 4.0))
+            moderate = int(np.sum((z > 3.0) & (z <= 4.0)))
+            severe_pct = severe / len(flux) * 100.0
+            moderate_pct = moderate / len(flux) * 100.0
+            word_cuts = _sigmoid(severe_pct, 0.04, 100.0) * 0.6 + _sigmoid(moderate_pct, 0.5, 6.0) * 0.4
+
+    crossings = int(np.sum((mono[:-1] >= 0.0) != (mono[1:] >= 0.0)))
+    zcr = crossings / max(1, len(mono) - 1) * (sr / 48_000.0)
+    noise = math.exp(-((zcr - 0.065) ** 2) / (2.0 * 0.02 ** 2))
+    score = metallic * 0.4 + word_cuts * 0.4 + noise * 0.2
+    return {
+        "score": round(score, 3),
+        "metallic": round(metallic, 3),
+        "word_cuts": round(word_cuts, 3),
+        "noise": round(noise, 3),
+        "rolloff_hz": round(mean_rolloff, 1),
+        "severe_cuts": severe,
+        "moderate_cuts": moderate,
+        "zcr": round(zcr, 5),
+    }
+
+
+def analyze_audio_array(audio: np.ndarray, sr: int) -> dict:
+    """Compute acoustic QC: loudness, true peak, clipping, dynamic range, stereo correlation, artifacts."""
+    n = len(audio)
+    loud = measure_loudness(audio, sr)
+    abs_audio = np.abs(audio)
+    clipped_samples = int(np.sum(abs_audio >= 0.999))
+    clipped_ratio = clipped_samples / max(1, abs_audio.size)
+    crest_db = round(max(0.0, loud["sample_peak_db"] - loud["rms_db"]), 2) if loud["rms_db"] > -119 else 0.0
+    plr_db = round(max(0.0, loud["true_peak_db"] - loud["integrated_lufs"]), 2) if loud["integrated_lufs"] > -119 else 0.0
+
+    left = audio[:, 0].astype(np.float64)
+    right = audio[:, 1].astype(np.float64)
+    el = float(np.dot(left, left))
+    er = float(np.dot(right, right))
+    if el < 1e-12 or er < 1e-12:
+        corr = 1.0
+    else:
+        corr = float(np.clip(np.dot(left, right) / math.sqrt(el * er), -1.0, 1.0))
+    mid_rms = float(np.sqrt(np.mean(((left + right) * 0.5) ** 2))) if n else 0.0
+    side_rms = float(np.sqrt(np.mean(((left - right) * 0.5) ** 2))) if n else 0.0
+    ms_ratio_db = round(20.0 * math.log10(mid_rms / side_rms), 2) if mid_rms > 1e-12 and side_rms > 1e-12 else 120.0
+
+    artifacts = _evaluate_artifacts(audio, sr)
+    issues: list[str] = []
+    if clipped_samples > 0:
+        issues.append("clipping")
+    if loud["true_peak_db"] > -0.1:
+        issues.append("true_peak_hot")
+    if corr < 0.0:
+        issues.append("phase_inversion")
+    if loud["integrated_lufs"] > -60 and crest_db < 5.0:
+        issues.append("low_dynamic_range")
+    if artifacts["noise"] < 0.35:
+        issues.append("high_hiss")
+    if artifacts["metallic"] < 0.35:
+        issues.append("metallic_top")
+    if artifacts["severe_cuts"] > 2:
+        issues.append("word_cuts")
+
+    return {
+        "duration": round(n / sr, 3) if sr > 0 else 0.0,
+        "sample_rate": int(sr),
+        "clipping": {
+            "clipped_samples": clipped_samples,
+            "clipped_ratio": round(clipped_ratio, 6),
+            "sample_peak_db": loud["sample_peak_db"],
+            "true_peak_db": loud["true_peak_db"],
+            "is_clipping": bool(clipped_samples > 0 or loud["true_peak_db"] > -0.1),
+        },
+        "dynamic_range": {
+            "integrated_lufs": loud["integrated_lufs"],
+            "rms_db": loud["rms_db"],
+            "crest_factor_db": crest_db,
+            "plr_db": plr_db,
+            "loudness_range_lu": loud["loudness_range_lu"],
+        },
+        "stereo": {
+            "correlation": round(corr, 4),
+            "mid_side_ratio_db": ms_ratio_db,
+            "phase_warning": bool(corr < 0.0),
+        },
+        "artifacts": artifacts,
+        "issues": issues,
+    }
+
+
+def analyze_audio_quality(wav_path: Path) -> dict:
+    audio, sr = read_wav_f32(wav_path)
+    return analyze_audio_array(audio, sr)
+
+
+def apply_true_peak_limiter(
+    audio: np.ndarray,
+    sr: int,
+    *,
+    ceiling_db: float = -1.0,
+    lookahead_ms: float = 1.5,
+    release_ms: float = 180.0,
+) -> tuple[np.ndarray, bool]:
+    """Smooth vectorized lookahead limiter targeting true-peak ceiling_db."""
+    ceiling_db = max(-12.0, min(-0.05, float(ceiling_db)))
+    ceiling = float(10.0 ** (ceiling_db / 20.0))
+    n = len(audio)
+    if n == 0 or sr <= 0:
+        return audio.copy(), False
+    env = _true_peak_envelope(audio, sr)
+    if float(np.max(env)) <= ceiling:
+        return audio.copy(), False
+
+    needed = np.minimum(1.0, ceiling / np.maximum(env, 1e-12)).astype(np.float32)
+    # Control-rate (0.5 ms) block min + lookahead keeps peak limiting O(n) fast on long tracks.
+    blk = max(1, int(round(0.0005 * sr)))
+    n_blk = (n + blk - 1) // blk
+    padded_g = np.pad(needed, (0, n_blk * blk - n), mode="edge").reshape(n_blk, blk)
+    g_blk = np.min(padded_g, axis=1).astype(np.float64)
+    la_blk = max(1, int(math.ceil(lookahead_ms / 0.5)))
+    if la_blk > 0 and n_blk > 1:
+        win_blk = np.pad(g_blk, la_blk, mode="constant", constant_values=1.0)
+        g_blk = np.min(np.lib.stride_tricks.sliding_window_view(win_blk, 2 * la_blk + 1), axis=1)
+
+    alpha = math.exp(-float(blk) / max(1.0, release_ms * sr / 1000.0))
+    smooth_blk = np.empty_like(g_blk)
+    cur = 1.0
+    for i, target in enumerate(g_blk):
+        cur = target if target < cur else (alpha * cur + (1.0 - alpha) * target)
+        smooth_blk[i] = cur
+    centers = np.minimum(n - 1, np.arange(n_blk) * blk + blk // 2)
+    gain = np.interp(np.arange(n), centers, smooth_blk).astype(np.float32)
+    np.minimum(gain, needed, out=gain)
+    out = audio * gain[:, None]
+
+    # One final true-peak trim pass catches residual inter-sample overshoot from rapid gain curves.
+    tp = float(np.max(_true_peak_envelope(out, sr)))
+    if tp > ceiling:
+        out = out * (ceiling / tp)
+    return out.astype(np.float32), True
+
+
+def normalize_loudness(
+    audio: np.ndarray,
+    sr: int,
+    *,
+    target_lufs: float = -14.0,
+    ceiling_db: float = -1.0,
+) -> tuple[np.ndarray, dict]:
+    """Normalize integrated loudness to target_lufs with true-peak brickwall limiting."""
+    target_lufs = max(-30.0, min(-5.0, float(target_lufs)))
+    before = measure_loudness(audio, sr)
+    if before["integrated_lufs"] <= -100.0:
+        out, limited = apply_true_peak_limiter(audio, sr, ceiling_db=ceiling_db)
+        return out, {"gain_db": 0.0, "limited": limited, "target_lufs": target_lufs}
+    delta_db = max(-24.0, min(24.0, target_lufs - before["integrated_lufs"]))
+    gained = audio * float(10.0 ** (delta_db / 20.0))
+    out, limited = apply_true_peak_limiter(gained, sr, ceiling_db=ceiling_db)
+    return out.astype(np.float32), {"gain_db": round(delta_db, 2), "limited": limited, "target_lufs": target_lufs}
+
+
+def dehiss_audio(
+    audio: np.ndarray,
+    sr: int,
+    *,
+    strength: float = 0.35,
+    smoothing: float = 0.5,
+    mix: float = 1.0,
+) -> np.ndarray:
+    """Gentle spectral-subtraction de-hiss following YuE2 audio-post denoise.rs (vectorized numpy)."""
+    strength = max(0.0, min(1.0, float(strength)))
+    smoothing = max(0.0, min(1.0, float(smoothing)))
+    mix = max(0.0, min(1.0, float(mix)))
+    n = len(audio)
+    n_fft = 4096
+    hop = n_fft // 4
+    if strength <= 0.0 or mix <= 0.0 or n < n_fft:
+        return audio.copy()
+
+    win = np.hanning(n_fft).astype(np.float32)
+    pad = n_fft // 2
+    padded = np.pad(audio, ((pad, pad + hop), (0, 0)), mode="reflect")
+    starts = np.arange(0, len(padded) - n_fft + 1, hop)
+    frames_l = np.stack([padded[s : s + n_fft, 0] * win for s in starts])
+    frames_r = np.stack([padded[s : s + n_fft, 1] * win for s in starts])
+    spec_l = np.fft.rfft(frames_l, axis=1)
+    spec_r = np.fft.rfft(frames_r, axis=1)
+
+    mag_mid = 0.5 * (np.abs(spec_l) + np.abs(spec_r))
+    # 10th percentile over time + median across nearby bins isolates broadband hiss from held notes.
+    p10 = np.percentile(mag_mid, 10, axis=0)
+    bins = len(p10)
+    noise = np.empty_like(p10)
+    for b in range(bins):
+        half = max(6, b // 24)
+        noise[b] = float(np.median(p10[max(0, b - half) : min(bins, b + half + 1)]))
+
+    over_sub = 0.5 + 3.0 * strength
+    floor_val = 0.02
+    sig_sq = mag_mid * mag_mid
+    noi_sq = (noise * over_sub) ** 2
+    mask = np.where(sig_sq > 1e-12, np.maximum(floor_val, np.sqrt(np.maximum(0.0, 1.0 - noi_sq / np.maximum(sig_sq, 1e-12)))), floor_val).astype(np.float32)
+
+    # Smooth mask over frequency (small box blur) and over time (exponential release).
+    blur_w = 1 + int(round(2.0 * smoothing)) * 2
+    if blur_w > 1:
+        ker = np.ones(blur_w, dtype=np.float32) / blur_w
+        mask = np.apply_along_axis(lambda row: np.convolve(np.pad(row, blur_w // 2, mode="edge"), ker, mode="valid"), 1, mask)
+    rel = 0.45 + 0.45 * smoothing
+    atk = 0.25
+    for f_idx in range(1, len(mask)):
+        prev = mask[f_idx - 1]
+        cur = mask[f_idx]
+        coeff = np.where(cur > prev, atk, rel)
+        mask[f_idx] = coeff * prev + (1.0 - coeff) * cur
+
+    wet_l_frames = np.fft.irfft(spec_l * mask, n=n_fft, axis=1) * win
+    wet_r_frames = np.fft.irfft(spec_r * mask, n=n_fft, axis=1) * win
+    out_len = len(padded)
+    wet_l = np.zeros(out_len, dtype=np.float32)
+    wet_r = np.zeros(out_len, dtype=np.float32)
+    norm = np.zeros(out_len, dtype=np.float32)
+    win_sq = win * win
+    for i, s in enumerate(starts):
+        wet_l[s : s + n_fft] += wet_l_frames[i]
+        wet_r[s : s + n_fft] += wet_r_frames[i]
+        norm[s : s + n_fft] += win_sq
+    valid = norm > 1e-6
+    wet_l[valid] /= norm[valid]
+    wet_r[valid] /= norm[valid]
+    wet = np.stack([wet_l[pad : pad + n], wet_r[pad : pad + n]], axis=1)
+    return ((1.0 - mix) * audio + mix * wet).astype(np.float32)
+
+
+def master_audio_to_file(
+    target_wav: Path,
+    out_wav: Path,
+    *,
+    companion_wavs: list[Path] | None = None,
+    dehiss: float = 0.0,
+    normalize: bool = True,
+    target_lufs: float = -14.0,
+    true_peak_db: float = -1.0,
+) -> dict:
+    """Process full audio or single stem (+ optional remix with companion stems), QC before/after, write atomically."""
+    audio, sr = read_wav_f32(target_wav)
+    if len(audio) == 0 or sr <= 0:
+        raise ValueError("音频为空")
+
+    before_qc = analyze_audio_array(audio, sr)
+    processed = audio
+    dehiss_strength = max(0.0, min(1.0, float(dehiss)))
+    if dehiss_strength > 0.0:
+        processed = dehiss_audio(processed, sr, strength=dehiss_strength)
+
+    remixed = False
+    if companion_wavs:
+        out_len = len(processed)
+        comps: list[np.ndarray] = []
+        for cp in companion_wavs:
+            c_arr, c_sr = read_wav_f32(cp)
+            if c_sr != sr:
+                c_arr = _resample_linear(c_arr, c_sr, sr)
+            out_len = max(out_len, len(c_arr))
+            comps.append(c_arr)
+        mixed = np.zeros((out_len, 2), dtype=np.float32)
+        mixed[: len(processed)] += processed
+        for c_arr in comps:
+            mixed[: len(c_arr)] += c_arr
+        processed = mixed
+        remixed = True
+
+    norm_info: dict = {"gain_db": 0.0, "limited": False, "target_lufs": float(target_lufs)}
+    if normalize:
+        processed, norm_info = normalize_loudness(processed, sr, target_lufs=target_lufs, ceiling_db=true_peak_db)
+    else:
+        processed, limited = apply_true_peak_limiter(processed, sr, ceiling_db=true_peak_db)
+        norm_info["limited"] = limited
+
+    write_wav_i16_atomic(out_wav, processed, sr)
+    after_qc = analyze_audio_array(processed, sr)
+    return {
+        "duration": round(len(processed) / sr, 3),
+        "sample_rate": int(sr),
+        "applied": {
+            "dehiss": round(dehiss_strength, 2),
+            "normalize": bool(normalize),
+            "target_lufs": round(float(target_lufs), 1),
+            "true_peak_db": round(float(true_peak_db), 2),
+            "gain_db": norm_info["gain_db"],
+            "limited": bool(norm_info["limited"]),
+            "remixed": remixed,
+            "companion_count": len(companion_wavs or []),
+        },
+        "before_qc": before_qc,
+        "after_qc": after_qc,
+    }

@@ -125,6 +125,31 @@ pub fn find_ui_server_script_with_resource(
     None
 }
 
+pub fn portable_temp_dir(data_dir: &Path) -> PathBuf {
+    data_dir.join("tmp")
+}
+
+/// Detects portable installation mode strictly inside the platform boundary.
+pub fn is_portable_mode(exe_path: Option<&Path>) -> bool {
+    if std::env::var_os("ACEMUSIC_PORTABLE").is_some_and(|v| v == "1") {
+        return true;
+    }
+    let Some(dir) = exe_path.and_then(Path::parent) else {
+        return false;
+    };
+    if dir.join(".portable").is_file() {
+        return true;
+    }
+    #[cfg(windows)]
+    {
+        return !dir.join("uninstall.exe").is_file();
+    }
+    #[cfg(not(windows))]
+    {
+        false
+    }
+}
+
 /// Detects an existing legacy ACE-Music workspace (with `models/` or `bin/acemusic` or `config.env`).
 pub fn detect_existing_workspace(os: TargetOs) -> Option<PathBuf> {
     let mut candidates = Vec::new();
@@ -175,6 +200,19 @@ mod tests {
             Some(Path::new("/xdg/cfg")),
         );
         assert_eq!(linux, Path::new("/xdg/cfg/ace-music-studio"));
+    }
+
+    #[test]
+    fn derives_portable_temp_dir_and_marker_mode() {
+        let dir = std::env::temp_dir().join(format!("ace-music-portable-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let exe = dir.join("ACE-Music-Studio.exe");
+        std::fs::write(&exe, b"bin").unwrap();
+        assert_eq!(portable_temp_dir(&dir), dir.join("tmp"));
+        std::fs::write(dir.join(".portable"), b"1").unwrap();
+        assert!(is_portable_mode(Some(&exe)));
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

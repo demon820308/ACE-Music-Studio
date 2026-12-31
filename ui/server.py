@@ -18,9 +18,11 @@ import shutil
 import struct
 import subprocess
 import sys
+import tempfile
 import threading
 import time
 import urllib.error
+import urllib.parse
 import urllib.request
 import uuid
 import xml.etree.ElementTree as ET
@@ -31,6 +33,11 @@ if str(UI_DIR) not in sys.path:
     sys.path.insert(0, str(UI_DIR))
 import llm_assistant
 import ai_theme
+import creative_store
+import evidence_pack
+import mcp_server
+import score_converter
+import score_preflight
 
 OUT_DIR = Path(os.environ.get("ACEMUSIC_OUT_DIR", str(UI_DIR.parent / "output")))
 MODELS_DIR = Path(os.environ.get("ACEMUSIC_MODELS_DIR", str(UI_DIR.parent / "models")))
@@ -781,9 +788,76 @@ def _run_align_lyrics(vdir: Path, raw_lyrics: str | None, on_progress=None) -> s
     return lrc
 
 
-def _no_proxy_json(url: str, method: str = "GET", data: bytes | None = None, timeout: float = 5.0):
-    headers = {"Content-Type": "application/json"} if data is not None else {}
-    req = urllib.request.Request(url, data=data, headers=headers, method=method)
+def _normalize_rvc_bridge_url(raw_url: str) -> str:
+    """Validate loopback-only HTTP URL for local YoYo-RVC-Cover bridge."""
+    from urllib.parse import urlparse
+
+    text = (raw_url or "").strip() or "http://127.0.0.1:18765"
+    parsed = urlparse(text)
+    if parsed.scheme != "http" or parsed.hostname not in ("127.0.0.1", "localhost"):
+        raise ValueError("仅允许连接本机 http://127.0.0.1:<端口> 或 localhost")
+    try:
+        port = parsed.port if parsed.port is not None else 18765
+    except ValueError as exc:
+        raise ValueError("端口无效") from exc
+    if not (1 <= port <= 65535):
+        raise ValueError("端口超出范围")
+    return f"http://{parsed.hostname}:{port}"
+
+
+def _rvc_bridge_info_path() -> Path:
+    return Path(os.environ.get("LOCALAPPDATA") or Path.home()) / "YoYo-RVC-Cover" / "bridge.json"
+
+
+def _read_rvc_bridge_info() -> dict | None:
+    try:
+        data = json.loads(_rvc_bridge_info_path().read_text(encoding="utf-8"))
+        if not isinstance(data, dict):
+            return None
+        norm_url = _normalize_rvc_bridge_url(str(data.get("url") or ""))
+        return {
+            "url": norm_url,
+            "token": str(data.get("token") or "").strip(),
+            "pid": data.get("pid"),
+        }
+    except Exception:
+        return None
+
+
+def _resolve_rvc_bridge_target(raw_url: str) -> tuple[str, str, dict | None]:
+    from urllib.parse import parse_qs, urlparse
+
+    text = (raw_url or "").strip()
+    inline_token = ""
+    if text:
+        parsed = urlparse(text)
+        inline_token = (parse_qs(parsed.query).get("token") or [""])[0].strip()
+    explicit_url = _normalize_rvc_bridge_url(text)
+    info = _read_rvc_bridge_info()
+    if (not text or explicit_url == "http://127.0.0.1:18765") and info:
+        base_url = info["url"]
+    else:
+        base_url = explicit_url
+    if inline_token:
+        token = inline_token
+    elif info and info["url"] == base_url:
+        token = info["token"]
+    else:
+        token = ""
+    return base_url, token, info
+
+
+def _no_proxy_json(
+    url: str,
+    method: str = "GET",
+    data: bytes | None = None,
+    timeout: float = 5.0,
+    headers: dict | None = None,
+):
+    req_headers = {"Content-Type": "application/json"} if data is not None else {}
+    if headers:
+        req_headers.update(headers)
+    req = urllib.request.Request(url, data=data, headers=req_headers, method=method)
     opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
     with opener.open(req, timeout=timeout) as resp:
         raw = resp.read()
@@ -823,6 +897,190 @@ def _ensure_engine_awake() -> tuple[bool, str]:
                 return False, f"唤醒失败 ({err.code})"
         except Exception as err:
             return False, f"唤醒 ACE Music 引擎失败：{err}"
+
+
+def _release_engine_vram() -> tuple[bool, str]:
+    """Ask the Tauri supervisor to sleep the GPU engine and release VRAM."""
+    if not UPDATE_BRIDGE_URL:
+        return False, "no_bridge"
+    try:
+        st = _no_proxy_json(f"{UPDATE_BRIDGE_URL}/engine/status", timeout=3.0)
+        if isinstance(st, dict) and st.get("state") in ("sleeping", "stopped"):
+            return True, "already_sleeping"
+        res = _no_proxy_json(f"{UPDATE_BRIDGE_URL}/engine/sleep", method="POST", data=b"{}", timeout=25.0)
+        if isinstance(res, dict) and res.get("ok"):
+            return True, "released"
+        return False, str((res or {}).get("error") or "释放显存失败")
+    except Exception as exc:
+        logger.warning("Failed to release ACE Music engine VRAM: %s", exc)
+        return False, str(exc)
+
+
+def _atomic_write_json(path: Path, data: dict) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = path.with_name(path.name + ".part")
+    try:
+        tmp.write_text(json.dumps(data, ensure_ascii=False, indent=2), encoding="utf-8")
+        os.replace(tmp, path)
+    except Exception:
+        tmp.unlink(missing_ok=True)
+        raise
+
+
+def _save_local_library_upload(raw_bytes: bytes, filename: str, workspace: str = "default") -> dict:
+    """Save an uploaded audio file directly to OUT_DIR/versions without waking the GPU engine."""
+    if not raw_bytes:
+        raise ValueError("上传的音频文件为空")
+    import numpy as np
+    from urllib.parse import unquote
+
+    if str(UI_DIR) not in sys.path:
+        sys.path.insert(0, str(UI_DIR))
+    import audio_patch
+
+    safe_name = Path(unquote(filename or "upload.wav")).name or "upload.wav"
+    title = Path(safe_name).stem or "未命名音频"
+    sid = uuid.uuid4().hex
+    vdir = OUT_DIR / "versions" / sid
+    vdir.mkdir(parents=True, exist_ok=True)
+    tmp_in = vdir / f".upload-{uuid.uuid4().hex[:8]}{Path(safe_name).suffix or '.wav'}"
+    try:
+        tmp_in.write_bytes(raw_bytes)
+        audio, sr = audio_patch.read_wav_f32(tmp_in)
+    finally:
+        tmp_in.unlink(missing_ok=True)
+    if len(audio) == 0 or sr <= 0:
+        raise ValueError("音频内容为空或无法解码")
+    audio_48k = audio_patch._resample_linear(audio, sr, 48000) if sr != 48000 else audio
+    audio_48k = np.ascontiguousarray(audio_48k, dtype="<f4")
+    samples = int(len(audio_48k))
+    seconds = round(samples / 48000.0, 3)
+
+    f32_path = vdir / "audio.f32"
+    f32_tmp = f32_path.with_name(f32_path.name + ".part")
+    try:
+        f32_tmp.write_bytes(audio_48k.tobytes())
+        os.replace(f32_tmp, f32_path)
+    except Exception:
+        f32_tmp.unlink(missing_ok=True)
+        raise
+
+    audio_patch.write_wav_i16_atomic(vdir / "studio-cache.wav", audio_48k, 48000)
+
+    versions_dir = OUT_DIR / "versions"
+    max_order = 0
+    if versions_dir.is_dir():
+        for sp in versions_dir.glob("*/session.json"):
+            try:
+                d = json.loads(sp.read_text(encoding="utf-8"))
+                max_order = max(max_order, int(d.get("order") or 0))
+            except Exception:
+                continue
+    next_order = max_order + 1
+
+    _atomic_write_json(vdir / "song.json", {"title": title, "rating": 0, "workspace": workspace})
+    _atomic_write_json(
+        vdir / "session.json",
+        {
+            "order": next_order,
+            "id": sid,
+            "status": "complete",
+            "saved_status": "complete",
+            "samples": samples,
+            "saved_samples": samples,
+            "updated": time.time(),
+            "options": {"upload": safe_name, "duration": seconds},
+            "input": {"upload": safe_name},
+            "song": {"title": title, "rating": 0, "workspace": workspace, "seconds": seconds},
+        },
+    )
+    return {
+        "id": sid,
+        "song": {
+            "id": sid,
+            "title": title,
+            "seconds": seconds,
+            "rating": 0,
+            "workspace": workspace,
+            "source": "upload",
+        },
+    }
+
+
+def _read_local_session_summary(vdir: Path) -> dict | None:
+    sp = vdir / "session.json"
+    if not sp.is_file():
+        return None
+    try:
+        sess = json.loads(sp.read_text(encoding="utf-8"))
+    except Exception:
+        return None
+    song_file = vdir / "song.json"
+    song_disk = {}
+    if song_file.is_file():
+        try:
+            song_disk = json.loads(song_file.read_text(encoding="utf-8"))
+        except Exception:
+            song_disk = {}
+    opts = sess.get("options") if isinstance(sess.get("options"), dict) else {}
+    song_in = sess.get("song") if isinstance(sess.get("song"), dict) else {}
+    samples = int(sess.get("samples") or 0)
+    seconds = song_in.get("seconds") or opts.get("duration") or (round(samples / 48000.0, 3) if samples > 0 else 0)
+    return {
+        "id": str(sess.get("id") or vdir.name),
+        "order": int(sess.get("order") or 0),
+        "status": str(sess.get("status") or "complete"),
+        "updated": float(sess.get("updated") or 0.0),
+        "title": str(song_disk.get("title") or song_in.get("title") or vdir.name),
+        "rating": int(song_disk.get("rating") if song_disk.get("rating") is not None else (song_in.get("rating") or 0)),
+        "workspace": str(song_disk.get("workspace") or song_in.get("workspace") or "default"),
+        "seconds": seconds,
+        "caption": str(opts.get("caption") or ""),
+        "samples": samples,
+    }
+
+
+def _build_local_sessions_payload() -> bytes:
+    items = []
+    versions_dir = OUT_DIR / "versions"
+    if versions_dir.is_dir():
+        for vdir in versions_dir.iterdir():
+            if not vdir.is_dir():
+                continue
+            item = _read_local_session_summary(vdir)
+            if item:
+                items.append(item)
+    items.sort(key=lambda x: (x.get("order", 0), x.get("updated", 0.0)), reverse=True)
+    return json.dumps({"sessions": items}, ensure_ascii=False).encode("utf-8")
+
+
+def _build_local_session_detail(sid: str) -> bytes | None:
+    vdir = OUT_DIR / "versions" / sid
+    sp = vdir / "session.json"
+    if not sp.is_file():
+        return None
+    try:
+        sess = json.loads(sp.read_text(encoding="utf-8"))
+    except Exception:
+        return None
+    song_file = vdir / "song.json"
+    song_disk = {}
+    if song_file.is_file():
+        try:
+            song_disk = json.loads(song_file.read_text(encoding="utf-8"))
+        except Exception:
+            song_disk = {}
+    song_in = sess.get("song") if isinstance(sess.get("song"), dict) else {}
+    song = {**song_in, **song_disk, "id": sid}
+    payload = {
+        "id": sid,
+        "status": str(sess.get("status") or "complete"),
+        "samples": int(sess.get("samples") or 0),
+        "updated": float(sess.get("updated") or 0.0),
+        "options": sess.get("options") if isinstance(sess.get("options"), dict) else {},
+        "song": song,
+    }
+    return json.dumps(payload, ensure_ascii=False).encode("utf-8")
 
 
 def _setup_logger() -> logging.Logger:
@@ -917,6 +1175,10 @@ _COVER_GENRE_PATTERNS = tuple(
 STEM_LIST_RE = re.compile(r"/api/studio/stems/([A-Za-z0-9_-]{4,64})")
 STEM_FILE_RE = re.compile(r"/api/studio/stems/([A-Za-z0-9_-]{4,64})/(vocals|instrumental|drums|bass|other)")
 PATCH_FILE_RE = re.compile(r"/api/studio/audio/patch/([A-Za-z0-9_-]{4,64})/([A-Za-z0-9_-]{4,64})")
+PLAN_CODES_RE = re.compile(r"/api/studio/sessions/([A-Za-z0-9_-]{4,64})/plan-codes")
+RERENDER_RE = re.compile(r"/api/studio/sessions/([A-Za-z0-9_-]{4,64})/rerender")
+EVIDENCE_PACK_RE = re.compile(r"^/api/studio/sessions/([A-Za-z0-9_-]{4,64})/evidence-pack$")
+LINEAGE_RE = re.compile(r"^/api/studio/sessions/([A-Za-z0-9_-]{4,64})/reference$")
 STEM_ORDER = (("vocals", "人声"), ("instrumental", "伴奏"), ("drums", "鼓"), ("bass", "贝斯"), ("other", "其他"))
 AUDIO_TYPES = {
     "mp3": "audio/mpeg",
@@ -1129,6 +1391,42 @@ class StudioHandler(SimpleHTTPRequestHandler):
             self._write_upstream_response(err.code, err.headers, err)
             return err.code
         except urllib.error.URLError as err:
+            path_only = self.path.split("?", 1)[0]
+            if self.command == "POST" and path_only == "/api/library/upload":
+                try:
+                    filename = self.headers.get("X-Filename") or "upload.wav"
+                    workspace = (self.headers.get("X-Workspace") or "default").strip() or "default"
+                    res = _save_local_library_upload(body or b"", filename, workspace)
+                    self._send_json(HTTPStatus.OK, res)
+                    return int(HTTPStatus.OK)
+                except ValueError as exc:
+                    self._send_json(HTTPStatus.BAD_REQUEST, {"error": str(exc)})
+                    return int(HTTPStatus.BAD_REQUEST)
+                except Exception as exc:
+                    logger.exception("Offline local library upload failed")
+                    self._send_json(HTTPStatus.INTERNAL_SERVER_ERROR, {"error": str(exc)})
+                    return int(HTTPStatus.INTERNAL_SERVER_ERROR)
+            if self.command == "GET" and path_only == "/api/sessions":
+                raw = self._enrich_sessions_payload(_build_local_sessions_payload())
+                self.send_response(HTTPStatus.OK)
+                self.send_header("Content-Type", "application/json; charset=utf-8")
+                self.send_header("Content-Length", str(len(raw)))
+                self.end_headers()
+                self.wfile.write(raw)
+                return int(HTTPStatus.OK)
+            detail_m = re.fullmatch(r"/api/sessions/([A-Za-z0-9_-]{4,64})", path_only)
+            if self.command == "GET" and detail_m:
+                raw = _build_local_session_detail(detail_m.group(1))
+                if raw is None:
+                    self._send_json(HTTPStatus.NOT_FOUND, {"error": "作品不存在"})
+                    return int(HTTPStatus.NOT_FOUND)
+                raw = self._enrich_session_detail(detail_m.group(1), raw)
+                self.send_response(HTTPStatus.OK)
+                self.send_header("Content-Type", "application/json; charset=utf-8")
+                self.send_header("Content-Length", str(len(raw)))
+                self.end_headers()
+                self.wfile.write(raw)
+                return int(HTTPStatus.OK)
             logger.error("Proxy %s %s failed: %s", self.command, self.path, err.reason)
             self._send_json(
                 HTTPStatus.BAD_GATEWAY,
@@ -1158,6 +1456,20 @@ class StudioHandler(SimpleHTTPRequestHandler):
                     return None, None
                 except (urllib.error.URLError, OSError) as err:
                     tmp.unlink(missing_ok=True)
+                    f32 = vdir / "audio.f32"
+                    if fmt == "wav" and f32.is_file():
+                        try:
+                            import numpy as np
+                            if str(UI_DIR) not in sys.path:
+                                sys.path.insert(0, str(UI_DIR))
+                            import audio_patch
+                            arr = np.fromfile(f32, dtype="<f4")
+                            if len(arr) >= 2 and len(arr) % 2 == 0:
+                                audio_patch.write_wav_i16_atomic(cache, arr.reshape(-1, 2), 48000)
+                                disp_file.write_text(f'attachment; filename="{sid}.wav"', encoding="utf-8")
+                                return cache, disp_file
+                        except Exception as rec_err:
+                            logger.warning("Reconstruct WAV from audio.f32 failed for %s: %s", sid, rec_err)
                     self._send_json(HTTPStatus.BAD_GATEWAY, {"error": "音频导出失败", "detail": str(err)})
                     return None, None
         return cache, disp_file
@@ -1318,6 +1630,26 @@ class StudioHandler(SimpleHTTPRequestHandler):
                             dst_song[k] = disk_song[k]
                 except Exception:
                     pass
+            lineage_file = vdir / evidence_pack.LINEAGE_SIDECAR
+            if lineage_file.is_file():
+                try:
+                    sc = json.loads(lineage_file.read_text(encoding="utf-8"))
+                    if isinstance(sc, dict):
+                        dst_opts = data.setdefault("options", {})
+                        dst_song = data.setdefault("song", {})
+                        for k in ("reference_id", "reference_title"):
+                            val = sc.get(k)
+                            if val not in (None, "", []):
+                                if dst_opts.get(k) in (None, "", []):
+                                    dst_opts[k] = val
+                                if k == "reference_id" and dst_song.get(k) in (None, "", []):
+                                    dst_song[k] = val
+                except Exception:
+                    pass
+            try:
+                data["studio_provenance"] = evidence_pack.resolve_provenance(vdir)
+            except Exception as err:
+                logger.warning("Resolve provenance for %s failed: %s", sid, err)
             if lrc_file.is_file():
                 data["studio_lrc"] = lrc_file.read_text(encoding="utf-8")
             if style_cache:
@@ -1457,6 +1789,14 @@ class StudioHandler(SimpleHTTPRequestHandler):
                     target_model=str(req.get("targetModel") or "flash"),
                 )
                 return self._send_json(HTTPStatus.OK, res)
+            if path_only == "/api/studio/llm/pronunciation-rules":
+                existing = req.get("existingKeys")
+                res = llm_assistant.suggest_pronunciation_rules(
+                    OUT_DIR,
+                    lyrics=str(req.get("lyrics") or ""),
+                    existing_keys=existing if isinstance(existing, list) else [],
+                )
+                return self._send_json(HTTPStatus.OK, res)
             return self._send_json(HTTPStatus.NOT_FOUND, {"error": "Unknown LLM endpoint"})
         except ValueError as e:
             logger.warning("LLM %s bad request: %s", path_only, e)
@@ -1492,6 +1832,164 @@ class StudioHandler(SimpleHTTPRequestHandler):
         except Exception as exc:
             logger.exception("Align lyrics exception for %s", sid)
             return self._send_json(HTTPStatus.INTERNAL_SERVER_ERROR, {"error": str(exc)})
+
+    def _handle_score_check(self):
+        try:
+            req = self._read_json_body()
+        except Exception:
+            return self._send_json(HTTPStatus.BAD_REQUEST, {"ok": False, "error": "Invalid JSON body"})
+        abc = req.get("abc")
+        if not isinstance(abc, str):
+            return self._send_json(HTTPStatus.BAD_REQUEST, {"ok": False, "error": "Missing string field: abc"})
+        return self._send_json(HTTPStatus.OK, {"ok": True, "problem": score_preflight.check_score(abc)})
+
+    def _handle_score_fix(self):
+        try:
+            req = self._read_json_body()
+        except Exception:
+            return self._send_json(HTTPStatus.BAD_REQUEST, {"ok": False, "error": "Invalid JSON body"})
+        abc = req.get("abc")
+        code = req.get("code")
+        if not isinstance(abc, str) or not isinstance(code, str):
+            return self._send_json(HTTPStatus.BAD_REQUEST, {"ok": False, "error": "Missing string fields: abc, code"})
+        try:
+            result = score_preflight.fix_score(abc, code)
+            return self._send_json(HTTPStatus.OK, {"ok": True, **result})
+        except ValueError as exc:
+            return self._send_json(HTTPStatus.BAD_REQUEST, {"ok": False, "error": str(exc)})
+        except LookupError as exc:
+            return self._send_json(HTTPStatus.UNPROCESSABLE_ENTITY, {"ok": False, "error": str(exc)})
+
+    def _handle_score_jianpu(self):
+        try:
+            req = self._read_json_body()
+        except Exception:
+            return self._send_json(HTTPStatus.BAD_REQUEST, {"ok": False, "error": "Invalid JSON body"})
+        abc = str(req.get("abc") or "").strip()
+        if not abc:
+            return self._send_json(HTTPStatus.BAD_REQUEST, {"ok": False, "error": "Missing ABC score"})
+        title = str(req.get("title") or "").strip()
+        voice = str(req.get("voice") or "").strip()
+        lyrics = str(req.get("lyrics") or "")
+        try:
+            transpose = max(-12, min(12, int(req.get("transpose") or 0)))
+        except (TypeError, ValueError):
+            transpose = 0
+        try:
+            capo = max(0, min(12, int(req.get("capo") or 0)))
+        except (TypeError, ValueError):
+            capo = 0
+        instrument = "ukulele" if str(req.get("instrument") or "").strip().lower() == "ukulele" else "guitar"
+        show_notes = bool(req.get("show_notes", True))
+        show_lyrics = bool(req.get("show_lyrics", True))
+        show_bars = bool(req.get("show_bars", True))
+        try:
+            parsed = score_converter.parse_abc(abc)
+            frag = score_converter.render_jianpu_fragment(
+                parsed,
+                voice=voice,
+                lyrics=lyrics,
+                transpose=transpose,
+                capo=capo,
+                instrument=instrument,
+                show_notes=show_notes,
+                show_lyrics=show_lyrics,
+                show_bars=show_bars,
+                layout="songbook",
+            )
+            standalone_html = score_converter.abc_to_jianpu_html(
+                abc,
+                title=title,
+                voice=frag["voice"],
+                lyrics=lyrics,
+                transpose=transpose,
+                capo=capo,
+                instrument=instrument,
+            )
+            return self._send_json(HTTPStatus.OK, {"ok": True, "standalone_html": standalone_html, **frag})
+        except Exception as err:
+            logger.exception("Render jianpu failed")
+            return self._send_json(HTTPStatus.INTERNAL_SERVER_ERROR, {"ok": False, "error": str(err)})
+
+    def _handle_score_midi(self):
+        try:
+            req = self._read_json_body()
+        except Exception:
+            return self._send_json(HTTPStatus.BAD_REQUEST, {"ok": False, "error": "Invalid JSON body"})
+        abc = str(req.get("abc") or "").strip()
+        if not abc:
+            return self._send_json(HTTPStatus.BAD_REQUEST, {"ok": False, "error": "Missing ABC score"})
+        title = str(req.get("title") or "").strip()
+        try:
+            midi_bytes = score_converter.abc_to_midi_bytes(abc, title=title)
+        except Exception as err:
+            logger.exception("Convert ABC to MIDI failed")
+            return self._send_json(HTTPStatus.INTERNAL_SERVER_ERROR, {"ok": False, "error": str(err)})
+        if not midi_bytes:
+            return self._send_json(HTTPStatus.BAD_REQUEST, {"ok": False, "error": "乐谱中未找到可导出的音符"})
+        self.send_response(HTTPStatus.OK)
+        self.send_header("Content-Type", "audio/midi")
+        self.send_header("Content-Length", str(len(midi_bytes)))
+        self.end_headers()
+        self.wfile.write(midi_bytes)
+
+    def _handle_score_match_sections(self):
+        try:
+            req = self._read_json_body()
+        except Exception:
+            return self._send_json(HTTPStatus.BAD_REQUEST, {"ok": False, "error": "Invalid JSON body"})
+        abc = str(req.get("abc") or "")
+        lyrics = str(req.get("lyrics") or "")
+        if not abc.strip():
+            return self._send_json(HTTPStatus.BAD_REQUEST, {"ok": False, "error": "Missing ABC score"})
+        if not score_preflight.has_sung_lines(lyrics):
+            return self._send_json(HTTPStatus.BAD_REQUEST, {"ok": False, "error": "Lyrics have no sung lines"})
+        provided_lrc = req.get("lrc")
+        sid = str(req.get("song_id") or "").strip()
+
+        def _compute(on_progress=None):
+            if isinstance(provided_lrc, str) and provided_lrc.strip():
+                lrc_text = provided_lrc
+            else:
+                if not re.fullmatch(r"[A-Za-z0-9_-]{4,64}", sid):
+                    raise ValueError("Invalid song_id")
+                vdir = OUT_DIR / "versions" / sid
+                if not vdir.is_dir():
+                    raise FileNotFoundError("Session directory not found")
+                cached_lrc = vdir / "lyrics.lrc"
+                lrc_text = ""
+                if cached_lrc.is_file():
+                    candidate = cached_lrc.read_text(encoding="utf-8", errors="ignore")
+                    parsed = score_preflight.parse_lrc_line_starts(candidate, lyrics)
+                    if any(sec is not None for _, sec in parsed):
+                        lrc_text = candidate
+                if not lrc_text:
+                    if on_progress:
+                        on_progress("align", "正在对齐原曲人声时间戳...", None, None)
+                    lrc_text = _run_align_lyrics(vdir, lyrics, on_progress=on_progress)
+            if on_progress:
+                on_progress("match", "正在匹配歌词与乐谱段落...", None, None)
+            line_starts = score_preflight.parse_lrc_line_starts(lrc_text, lyrics)
+            proposal = score_preflight.match_sections(abc, lyrics, line_starts)
+            return {"ok": True, "proposal": proposal}
+
+        if req.get("async"):
+            snap = _start_studio_task(
+                "match_sections",
+                sid or "score",
+                "正在对齐歌词与乐谱段落...",
+                _compute,
+            )
+            return self._send_json(HTTPStatus.ACCEPTED, snap)
+        try:
+            return self._send_json(HTTPStatus.OK, _compute())
+        except ValueError as exc:
+            return self._send_json(HTTPStatus.BAD_REQUEST, {"ok": False, "error": str(exc)})
+        except FileNotFoundError as exc:
+            return self._send_json(HTTPStatus.NOT_FOUND, {"ok": False, "error": str(exc)})
+        except Exception as exc:
+            logger.exception("Match score sections failed for %s", sid)
+            return self._send_json(HTTPStatus.INTERNAL_SERVER_ERROR, {"ok": False, "error": str(exc)})
 
     def _handle_save_lyrics(self):
         try:
@@ -1880,6 +2378,520 @@ class StudioHandler(SimpleHTTPRequestHandler):
             logger.exception("Audio patch failed for %s <- %s", dst_id, src_id)
             return self._send_json(HTTPStatus.INTERNAL_SERVER_ERROR, {"error": str(exc)})
 
+    def _handle_audio_mix_back(self):
+        try:
+            req = self._read_json_body()
+        except Exception:
+            return self._send_json(HTTPStatus.BAD_REQUEST, {"error": "Invalid JSON body"})
+        vocal_id = str(req.get("vocal_id") or "").strip()
+        inst_id = str(req.get("inst_id") or "").strip()
+        if not re.fullmatch(r"[A-Za-z0-9_-]{4,64}", vocal_id) or not re.fullmatch(r"[A-Za-z0-9_-]{4,64}", inst_id):
+            return self._send_json(HTTPStatus.BAD_REQUEST, {"error": "Invalid session id"})
+        vocal_vdir = OUT_DIR / "versions" / vocal_id
+        inst_vdir = OUT_DIR / "versions" / inst_id
+        if not vocal_vdir.is_dir() or not inst_vdir.is_dir():
+            return self._send_json(HTTPStatus.NOT_FOUND, {"error": "作品目录不存在"})
+        try:
+            vocal_db = float(req.get("vocal_db", 0.0))
+            inst_db = float(req.get("inst_db", 0.0))
+            offset_ms = float(req.get("offset_ms", 0.0))
+        except (TypeError, ValueError):
+            return self._send_json(HTTPStatus.BAD_REQUEST, {"error": "音频参数无效"})
+
+        vocal_stem = vocal_vdir / "studio-stems" / "vocals.wav"
+        inst_stem = inst_vdir / "studio-stems" / "instrumental.wav"
+        need_vocal_sep = not (vocal_stem.is_file() and vocal_stem.stat().st_mtime >= _audio_stamp(vocal_vdir))
+        need_inst_sep = not (inst_stem.is_file() and inst_stem.stat().st_mtime >= _audio_stamp(inst_vdir))
+
+        vocal_full_wav = None
+        if need_vocal_sep:
+            vocal_full_wav, _ = self._ensure_upstream_audio(vocal_vdir, vocal_id, "wav")
+            if not vocal_full_wav:
+                return
+        inst_full_wav = None
+        if need_inst_sep:
+            inst_full_wav, _ = self._ensure_upstream_audio(inst_vdir, inst_id, "wav")
+            if not inst_full_wav:
+                return
+
+        def _run_mix(cb=None):
+            if str(UI_DIR) not in sys.path:
+                sys.path.insert(0, str(UI_DIR))
+            import audio_patch
+            from separate_stems import separate_stems_for_session
+            import time
+
+            if need_vocal_sep:
+                if cb:
+                    cb("stems", "正在提取翻唱人声分轨...")
+                separate_stems_for_session(vocal_vdir, vocal_full_wav, on_progress=cb)
+            if need_inst_sep:
+                if cb:
+                    cb("stems", "正在提取原曲伴奏分轨...")
+                separate_stems_for_session(inst_vdir, inst_full_wav, on_progress=cb)
+            if not vocal_stem.is_file():
+                raise ValueError("未找到翻唱歌曲的 vocals.wav 分轨")
+            if not inst_stem.is_file():
+                raise ValueError("未找到原曲的 instrumental.wav 分轨")
+            if cb:
+                cb("mix", "正在合成人声与原曲伴奏...")
+
+            patch_id = f"m{int(time.time() * 1000)}"
+            patch_dir = vocal_vdir / "studio-patches"
+            out_wav = patch_dir / f"{patch_id}.wav"
+            info = audio_patch.mix_vocal_with_inst_to_file(
+                vocal_stem,
+                inst_stem,
+                out_wav,
+                vocal_db=vocal_db,
+                inst_db=inst_db,
+                offset_ms=offset_ms,
+            )
+            old_files = sorted(patch_dir.glob("m*.wav"), key=lambda p: p.stat().st_mtime, reverse=True)
+            for stale in old_files[12:]:
+                stale.unlink(missing_ok=True)
+            return {
+                "patch_id": patch_id,
+                "vocal_id": vocal_id,
+                "inst_id": inst_id,
+                "url": f"/api/studio/audio/patch/{vocal_id}/{patch_id}",
+                **info,
+            }
+
+        if req.get("async"):
+            snap = _start_studio_task("mix_back", vocal_id, "正在准备合回原曲伴奏...", _run_mix)
+            return self._send_json(HTTPStatus.ACCEPTED, snap)
+        try:
+            return self._send_json(HTTPStatus.OK, _run_mix())
+        except ValueError as exc:
+            return self._send_json(HTTPStatus.BAD_REQUEST, {"error": str(exc)})
+        except Exception as exc:
+            logger.exception("Audio mix-back failed for %s + %s", vocal_id, inst_id)
+            return self._send_json(HTTPStatus.INTERNAL_SERVER_ERROR, {"error": str(exc)})
+
+    def _resolve_qc_or_master_wav(self, sid: str, track: str, patch_id: str = "") -> Path | None:
+        if patch_id:
+            if not re.fullmatch(r"[A-Za-z0-9_-]{4,64}", patch_id):
+                self._send_json(HTTPStatus.BAD_REQUEST, {"error": "Invalid patch id"})
+                return None
+            wav = OUT_DIR / "versions" / sid / "studio-patches" / f"{patch_id}.wav"
+            if not wav.is_file():
+                self._send_json(HTTPStatus.NOT_FOUND, {"error": "音频预览文件不存在"})
+                return None
+            return wav
+        return self._resolve_track_wav(sid, track, auto_stems=False)
+
+    def _handle_audio_qc(self):
+        try:
+            req = self._read_json_body()
+        except Exception:
+            return self._send_json(HTTPStatus.BAD_REQUEST, {"error": "Invalid JSON body"})
+        sid = str(req.get("id") or "").strip()
+        track = str(req.get("track") or "full").strip()
+        patch_id = str(req.get("patch_id") or "").strip()
+        if not re.fullmatch(r"[A-Za-z0-9_-]{4,64}", sid):
+            return self._send_json(HTTPStatus.BAD_REQUEST, {"error": "Invalid session id"})
+        wav = self._resolve_qc_or_master_wav(sid, track, patch_id)
+        if not wav:
+            return
+        try:
+            import audio_patch
+
+            report = audio_patch.analyze_audio_quality(wav)
+            return self._send_json(HTTPStatus.OK, {"id": sid, "track": track, "patch_id": patch_id or None, **report})
+        except Exception as exc:
+            logger.exception("Audio QC failed for %s/%s", sid, track)
+            return self._send_json(HTTPStatus.INTERNAL_SERVER_ERROR, {"error": str(exc)})
+
+    def _handle_audio_master(self):
+        try:
+            req = self._read_json_body()
+        except Exception:
+            return self._send_json(HTTPStatus.BAD_REQUEST, {"error": "Invalid JSON body"})
+        sid = str(req.get("id") or "").strip()
+        track = str(req.get("track") or "full").strip()
+        if not re.fullmatch(r"[A-Za-z0-9_-]{4,64}", sid):
+            return self._send_json(HTTPStatus.BAD_REQUEST, {"error": "Invalid session id"})
+        try:
+            normalize = bool(req.get("normalize", True))
+            target_lufs = float(req.get("target_lufs", -14.0))
+            true_peak_db = float(req.get("true_peak_db", -1.0))
+            dehiss = float(req.get("dehiss", 0.0))
+            remix = bool(req.get("remix", False))
+        except (TypeError, ValueError):
+            return self._send_json(HTTPStatus.BAD_REQUEST, {"error": "母带参数无效"})
+        target_wav = self._resolve_track_wav(sid, track, auto_stems=False)
+        if not target_wav:
+            return
+        companion_wavs: list[Path] = []
+        if remix and track != "full":
+            stems_dir = OUT_DIR / "versions" / sid / "studio-stems"
+            if track == "vocals":
+                cand_names = ("instrumental",)
+            elif track == "instrumental":
+                cand_names = ("vocals",)
+            else:
+                cand_names = tuple(k for k in ("vocals", "drums", "bass", "other") if k != track)
+            for name in cand_names:
+                cp = stems_dir / f"{name}.wav"
+                if cp.is_file():
+                    companion_wavs.append(cp)
+            if not companion_wavs:
+                return self._send_json(HTTPStatus.BAD_REQUEST, {"error": "缺少用于重新混音的其余分轨，请先提取分轨"})
+
+        def _run_master(cb=None):
+            import audio_patch
+
+            if cb:
+                cb("master", "正在执行母带处理与声学质检...")
+            patch_id = f"master_{int(time.time() * 1000)}"
+            patch_dir = OUT_DIR / "versions" / sid / "studio-patches"
+            out_wav = patch_dir / f"{patch_id}.wav"
+            info = audio_patch.master_audio_to_file(
+                target_wav,
+                out_wav,
+                companion_wavs=companion_wavs or None,
+                dehiss=dehiss,
+                normalize=normalize,
+                target_lufs=target_lufs,
+                true_peak_db=true_peak_db,
+            )
+            old_files = sorted(patch_dir.glob("master_*.wav"), key=lambda p: p.stat().st_mtime, reverse=True)
+            for stale in old_files[12:]:
+                stale.unlink(missing_ok=True)
+            return {
+                "patch_id": patch_id,
+                "id": sid,
+                "track": track,
+                "url": f"/api/studio/audio/patch/{sid}/{patch_id}",
+                **info,
+            }
+
+        if req.get("async"):
+            snap = _start_studio_task("master", sid, "正在准备母带处理...", _run_master)
+            return self._send_json(HTTPStatus.ACCEPTED, snap)
+        try:
+            return self._send_json(HTTPStatus.OK, _run_master())
+        except ValueError as exc:
+            return self._send_json(HTTPStatus.BAD_REQUEST, {"error": str(exc)})
+        except Exception as exc:
+            logger.exception("Audio master failed for %s/%s", sid, track)
+            return self._send_json(HTTPStatus.INTERNAL_SERVER_ERROR, {"error": str(exc)})
+
+    def _handle_get_plan_codes(self, sid: str):
+        try:
+            snap = creative_store.load_plan_codes(OUT_DIR, sid)
+            if snap is None:
+                return self._send_json(HTTPStatus.NOT_FOUND, {"error": "作品不存在"})
+            return self._send_json(HTTPStatus.OK, snap)
+        except ValueError as exc:
+            return self._send_json(HTTPStatus.BAD_REQUEST, {"error": str(exc)})
+
+    def _handle_save_plan_codes(self, sid: str):
+        try:
+            body = self._read_json_body()
+        except Exception:
+            return self._send_json(HTTPStatus.BAD_REQUEST, {"error": "Invalid JSON body"})
+        try:
+            snap = creative_store.save_plan_codes(OUT_DIR, sid, body)
+            return self._send_json(HTTPStatus.OK, snap)
+        except FileNotFoundError:
+            return self._send_json(HTTPStatus.NOT_FOUND, {"error": "作品不存在"})
+        except ValueError as exc:
+            return self._send_json(HTTPStatus.BAD_REQUEST, {"error": str(exc)})
+
+    def _handle_rerender_session(self, sid: str):
+        try:
+            body = self._read_json_body()
+        except Exception:
+            return self._send_json(HTTPStatus.BAD_REQUEST, {"error": "Invalid JSON body"})
+        try:
+            payload = creative_store.build_rerender_payload(OUT_DIR, sid, body)
+        except FileNotFoundError:
+            return self._send_json(HTTPStatus.NOT_FOUND, {"error": "作品不存在"})
+        except ValueError as exc:
+            return self._send_json(HTTPStatus.BAD_REQUEST, {"error": str(exc)})
+        ok, err = _ensure_engine_awake()
+        if not ok:
+            return self._send_json(HTTPStatus.SERVICE_UNAVAILABLE, {"error": err})
+        try:
+            created = _no_proxy_json(
+                f"{BACKEND_URL}/api/sessions",
+                method="POST",
+                data=json.dumps(payload, ensure_ascii=False).encode("utf-8"),
+                timeout=30.0,
+            )
+            return self._send_json(HTTPStatus.OK, {"session": created, "payload_keys": sorted(payload.keys())})
+        except urllib.error.HTTPError as err:
+            raw = err.read()
+            try:
+                return self._send_json(err.code, json.loads(raw.decode("utf-8")))
+            except Exception:
+                return self._send_json(err.code, {"error": f"重渲染失败 (HTTP {err.code})"})
+        except Exception as exc:
+            return self._send_json(HTTPStatus.BAD_GATEWAY, {"error": f"连接推理服务失败：{exc}"})
+
+    def _handle_export_evidence_pack(self, sid: str):
+        body = self._read_json_body()
+        if body is None:
+            return
+        vdir = OUT_DIR / "versions" / sid
+        if not vdir.is_dir() or not (vdir / "session.json").is_file():
+            return self._send_json(HTTPStatus.NOT_FOUND, {"error": "作品不存在"})
+        try:
+            ev_kwargs = dict(
+                author=str(body.get("author") or ""),
+                lyricist=str(body.get("lyricist") or ""),
+                composer=str(body.get("composer") or ""),
+                include_stems=bool(body.get("include_stems")),
+                include_tsa=bool(body.get("include_tsa")),
+                tsa_url=str(body.get("tsa_url") or ""),
+                staff_svg=str(body.get("staff_svg") or ""),
+                stem_order=STEM_ORDER,
+            )
+            if bool(body.get("stream")):
+                with tempfile.TemporaryDirectory(prefix="ace_ev_") as tmpdir:
+                    result = evidence_pack.create_evidence_zip(vdir, Path(tmpdir), **ev_kwargs)
+                    zip_path = Path(result["path"])
+                    filename = str(result.get("filename") or "evidence-pack.zip")
+                    size = zip_path.stat().st_size
+                    self.send_response(HTTPStatus.OK)
+                    self.send_header("Content-Type", "application/zip")
+                    self.send_header("Content-Length", str(size))
+                    self.send_header(
+                        "Content-Disposition",
+                        f'attachment; filename="evidence-pack.zip"; filename*=UTF-8\'\'{urllib.parse.quote(filename)}',
+                    )
+                    self.send_header("X-Evidence-Filename", urllib.parse.quote(filename))
+                    self.send_header("X-Evidence-Tsa-Status", str(result.get("tsa_status") or ""))
+                    self.send_header("X-Evidence-Tsa-Error", urllib.parse.quote(str(result.get("tsa_error") or "")))
+                    self.end_headers()
+                    with open(zip_path, "rb") as f:
+                        while chunk := f.read(1 << 20):
+                            self.wfile.write(chunk)
+                    return
+            result = evidence_pack.create_evidence_zip(vdir, Path.home() / "Downloads", **ev_kwargs)
+            return self._send_json(HTTPStatus.OK, result)
+        except FileNotFoundError:
+            return self._send_json(HTTPStatus.NOT_FOUND, {"error": "作品不存在"})
+        except Exception as err:
+            logger.exception("Export evidence pack failed for %s", sid)
+            return self._send_json(HTTPStatus.INTERNAL_SERVER_ERROR, {"error": f"导出权属证据包失败：{err}"})
+
+    def _handle_save_session_reference(self, sid: str):
+        body = self._read_json_body()
+        if body is None:
+            return
+        ref_id = str(body.get("reference_id") or "").strip()
+        if not evidence_pack.SESSION_ID_RE.fullmatch(ref_id):
+            return self._send_json(HTTPStatus.BAD_REQUEST, {"error": "无效的 reference_id"})
+        vdir = OUT_DIR / "versions" / sid
+        if not vdir.is_dir():
+            return self._send_json(HTTPStatus.NOT_FOUND, {"error": "作品不存在"})
+        ref_title = str(body.get("reference_title") or "").strip()[:120]
+        payload = {"reference_id": ref_id, "reference_title": ref_title}
+        dest = vdir / evidence_pack.LINEAGE_SIDECAR
+        tmp = vdir / f".{evidence_pack.LINEAGE_SIDECAR}.{os.getpid()}.tmp"
+        try:
+            tmp.write_text(json.dumps(payload, ensure_ascii=False, indent=2), encoding="utf-8")
+            os.replace(tmp, dest)
+            return self._send_json(HTTPStatus.OK, {"ok": True, **payload})
+        except Exception as err:
+            tmp.unlink(missing_ok=True)
+            logger.exception("Save session reference failed for %s", sid)
+            return self._send_json(HTTPStatus.INTERNAL_SERVER_ERROR, {"error": str(err)})
+
+    def _handle_rvc_bridge_status(self):
+        from urllib.parse import parse_qs, urlparse
+
+        qs = parse_qs(urlparse(self.path).query)
+        raw_url = (qs.get("url") or [""])[0].strip()
+        try:
+            base_url, token, info = _resolve_rvc_bridge_target(raw_url)
+        except ValueError as exc:
+            return self._send_json(HTTPStatus.BAD_REQUEST, {"error": str(exc)})
+        try:
+            st = _no_proxy_json(f"{base_url}/api/studio/rvc/status", timeout=3.0)
+            models_res = _no_proxy_json(f"{base_url}/api/studio/rvc/models", timeout=3.0)
+        except Exception as exc:
+            if info and info["url"] != base_url:
+                try:
+                    base_url = info["url"]
+                    token = info["token"]
+                    st = _no_proxy_json(f"{base_url}/api/studio/rvc/status", timeout=3.0)
+                    models_res = _no_proxy_json(f"{base_url}/api/studio/rvc/models", timeout=3.0)
+                except Exception as retry_exc:
+                    return self._send_json(
+                        HTTPStatus.OK,
+                        {"online": False, "url": base_url, "models": [], "error": str(retry_exc)},
+                    )
+            else:
+                return self._send_json(
+                    HTTPStatus.OK,
+                    {"online": False, "url": base_url, "models": [], "error": str(exc)},
+                )
+        return self._send_json(
+            HTTPStatus.OK,
+            {
+                "online": True,
+                "url": base_url,
+                "ready": bool(st.get("ready")),
+                "has_token": bool(token),
+                "job": st.get("job") or {},
+                "models": models_res.get("models") or [],
+            },
+        )
+
+    def _handle_rvc_bridge_convert(self):
+        try:
+            req = self._read_json_body()
+        except Exception:
+            return self._send_json(HTTPStatus.BAD_REQUEST, {"error": "Invalid JSON body"})
+        sid = str(req.get("id") or "").strip()
+        model_id = str(req.get("model_id") or "").strip()
+        if not re.fullmatch(r"[A-Za-z0-9_-]{4,64}", sid):
+            return self._send_json(HTTPStatus.BAD_REQUEST, {"error": "Invalid session id"})
+        if not model_id or not re.fullmatch(r"[A-Za-z0-9_-]{1,64}", model_id):
+            return self._send_json(HTTPStatus.BAD_REQUEST, {"error": "Invalid RVC model_id"})
+        cross_gender = str(req.get("cross_gender") or "off").strip()
+        if cross_gender not in ("off", "f2m", "m2f", "f2m_strong", "m2f_strong"):
+            return self._send_json(HTTPStatus.BAD_REQUEST, {"error": f"不支持的跨性别模式: {cross_gender}"})
+        try:
+            base_url, token, info = _resolve_rvc_bridge_target(str(req.get("url") or ""))
+            if not token and info and info["url"] == base_url:
+                token = info["token"]
+            index_rate = max(0.0, min(1.0, float(req.get("index_rate", 0.65))))
+            protect = max(0.0, min(0.5, float(req.get("protect", 0.33))))
+            reverb = max(0.0, min(1.0, float(req.get("reverb", 0.15))))
+        except (TypeError, ValueError) as exc:
+            return self._send_json(HTTPStatus.BAD_REQUEST, {"error": str(exc)})
+        pitch_raw = req.get("pitch", "auto")
+        pitch = "auto" if pitch_raw is None or str(pitch_raw).strip() in ("", "auto") else str(pitch_raw).strip()
+        title = str(req.get("title") or sid).strip()[:120]
+
+        vdir = OUT_DIR / "versions" / sid
+        if not vdir.is_dir():
+            return self._send_json(HTTPStatus.NOT_FOUND, {"error": "作品目录不存在"})
+        wav_cache, _ = self._ensure_upstream_audio(vdir, sid, "wav")
+        if not wav_cache:
+            return
+
+        cancel_ev = threading.Event()
+
+        def _run_rvc(cb=None):
+            if UPDATE_BRIDGE_URL:
+                if cb:
+                    cb("vram", "正在释放 ACE-Music 引擎显存...")
+                released, reason = _release_engine_vram()
+                if released and reason == "released":
+                    time.sleep(0.6)
+            if cb:
+                cb("submit", "正在提交至 YoYo RVC...")
+            payload = json.dumps(
+                {
+                    "local_path": str(wav_cache.resolve()),
+                    "model_id": model_id,
+                    "title": title,
+                    "pitch": pitch,
+                    "cross_gender": cross_gender,
+                    "index_rate": index_rate,
+                    "protect": protect,
+                    "reverb": reverb,
+                }
+            ).encode("utf-8")
+            auth_headers = {"X-YoYo-Token": token} if token else None
+            try:
+                start_res = _no_proxy_json(
+                    f"{base_url}/api/studio/rvc/convert",
+                    method="POST",
+                    data=payload,
+                    timeout=15.0,
+                    headers=auth_headers,
+                )
+            except urllib.error.HTTPError as exc:
+                if exc.code == 403:
+                    raise RuntimeError("YoYo RVC 鉴权失败 (403)：请重启一次 YoYo RVC Studio 以同步本地会话令牌") from exc
+                raise
+            cover_id = str(start_res.get("cover_id") or "").strip()
+            if not cover_id:
+                raise RuntimeError(str(start_res.get("error") or "YoYo RVC 未返回 cover_id"))
+
+            deadline = time.time() + 1800.0
+            while True:
+                if cancel_ev.is_set():
+                    try:
+                        _no_proxy_json(
+                            f"{base_url}/api/studio/rvc/cancel",
+                            method="POST",
+                            data=b"{}",
+                            timeout=5.0,
+                            headers=auth_headers,
+                        )
+                    except Exception:
+                        pass
+                    raise RuntimeError("任务已取消")
+                if time.time() > deadline:
+                    raise RuntimeError("YoYo RVC 换声超时")
+                time.sleep(1.0)
+                st = _no_proxy_json(f"{base_url}/api/studio/rvc/status", timeout=5.0)
+                job = st.get("job") or {}
+                stage = str(job.get("stage") or "running")
+                msg = str(job.get("message") or "YoYo RVC 换声处理中...")
+                pct = job.get("percent")
+                if pct is None and isinstance(job.get("progress"), (int, float)):
+                    pct = round(float(job["progress"]) * 100)
+                if cb:
+                    if isinstance(pct, (int, float)):
+                        cb(stage, msg, int(pct), 100)
+                    else:
+                        cb(stage, msg)
+                if not job.get("active"):
+                    if stage == "done":
+                        break
+                    if stage == "cancelled":
+                        raise RuntimeError("YoYo RVC 任务已取消")
+                    raise RuntimeError(str(job.get("error") or msg or "YoYo RVC 换声失败"))
+
+            if cb:
+                cb("download", "正在下载换声成品...")
+            patch_id = f"rvc{int(time.time() * 1000)}"
+            patch_dir = vdir / "studio-patches"
+            patch_dir.mkdir(parents=True, exist_ok=True)
+            out_wav = patch_dir / f"{patch_id}.wav"
+            tmp_wav = out_wav.with_name(out_wav.name + ".part")
+            opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+            try:
+                with opener.open(f"{base_url}/api/studio/rvc/covers/{cover_id}/audio", timeout=60.0) as resp:
+                    with tmp_wav.open("wb") as fh:
+                        while True:
+                            chunk = resp.read(131072)
+                            if not chunk:
+                                break
+                            fh.write(chunk)
+                os.replace(tmp_wav, out_wav)
+            except Exception:
+                tmp_wav.unlink(missing_ok=True)
+                raise
+            old_files = sorted(patch_dir.glob("rvc*.wav"), key=lambda p: p.stat().st_mtime, reverse=True)
+            for stale in old_files[12:]:
+                stale.unlink(missing_ok=True)
+            return {
+                "patch_id": patch_id,
+                "id": sid,
+                "cover_id": cover_id,
+                "model_id": model_id,
+                "url": f"/api/studio/audio/patch/{sid}/{patch_id}",
+            }
+
+        if req.get("async"):
+            snap = _start_studio_task("rvc_bridge", sid, "正在提交至 YoYo RVC...", _run_rvc, cancel_event=cancel_ev)
+            return self._send_json(HTTPStatus.ACCEPTED, snap)
+        try:
+            return self._send_json(HTTPStatus.OK, _run_rvc())
+        except Exception as exc:
+            logger.exception("RVC bridge convert failed for %s", sid)
+            return self._send_json(HTTPStatus.INTERNAL_SERVER_ERROR, {"error": str(exc)})
+
     def _handle_extract_mxl(self):
         length = int(self.headers.get("Content-Length") or 0)
         if length <= 0 or length > 20 * 1024 * 1024:
@@ -2232,7 +3244,17 @@ class StudioHandler(SimpleHTTPRequestHandler):
             return self._send_json(HTTPStatus.BAD_GATEWAY, {"error": f"连接桌面端更新服务失败：{err}"})
 
     def do_GET(self):
+        mcp_server.touch_activity()
         path_only = self.path.split("?", 1)[0]
+        if path_only == "/mcp":
+            self.send_response(HTTPStatus.METHOD_NOT_ALLOWED)
+            self.send_header("Allow", "POST, OPTIONS")
+            self.send_header("Content-Type", "application/json; charset=utf-8")
+            body = json.dumps({"error": "Use POST /mcp for stateless Streamable HTTP MCP."}).encode("utf-8")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+            return
         if path_only == "/api/studio/launch/status":
             return self._proxy_update_bridge("GET", "/launch/status")
         if path_only == "/api/studio/engine/status":
@@ -2241,6 +3263,8 @@ class StudioHandler(SimpleHTTPRequestHandler):
             return self._proxy_update_bridge("GET", "/check")
         if path_only == "/api/studio/audiocpp/status":
             return self._proxy_update_bridge("GET", "/audiocpp/status")
+        if path_only == "/api/studio/rvc-bridge/status":
+            return self._handle_rvc_bridge_status()
         if path_only == "/api/studio/models/precisions":
             return self._proxy_update_bridge("GET", "/models/precisions")
         if path_only == "/api/studio/models/hub":
@@ -2255,6 +3279,16 @@ class StudioHandler(SimpleHTTPRequestHandler):
             qs = self.path.split("?", 1)[1] if "?" in self.path else ""
             target = f"/models/hub/loras?{qs}" if qs else "/models/hub/loras"
             return self._proxy_update_bridge("GET", target, timeout=30)
+        if path_only == "/api/studio/models/hub/manual":
+            return self._proxy_update_bridge("GET", "/models/hub/manual", timeout=15)
+        if path_only == "/api/studio/models/hub/partials":
+            return self._proxy_update_bridge("GET", "/models/hub/partials", timeout=15)
+        if path_only == "/api/studio/models/hub/catalog":
+            return self._proxy_update_bridge("GET", "/models/hub/catalog", timeout=15)
+        if path_only == "/api/studio/models/hub/storage":
+            return self._proxy_update_bridge("GET", "/models/hub/storage", timeout=15)
+        if path_only == "/api/studio/models/hub/loras/installed":
+            return self._proxy_update_bridge("GET", "/models/hub/loras/installed", timeout=15)
         if path_only == "/api/studio/addons/status":
             installed = self._is_audio_encoder_installed()
             return self._send_json(HTTPStatus.OK, {"audio_encoder": installed, "hissyfilter": installed})
@@ -2321,6 +3355,9 @@ class StudioHandler(SimpleHTTPRequestHandler):
             if not task:
                 return self._send_json(HTTPStatus.NOT_FOUND, {"error": "Task not found"})
             return self._send_json(HTTPStatus.OK, task)
+        plan_m = PLAN_CODES_RE.fullmatch(path_only)
+        if plan_m:
+            return self._handle_get_plan_codes(plan_m[1])
         if self.path.split("?", 1)[0] == "/api/studio/llm/config":
             return self._send_json(HTTPStatus.OK, llm_assistant.get_masked_config(OUT_DIR))
         if self.path.split("?", 1)[0] == "/api/studio/loras":
@@ -2424,12 +3461,17 @@ class StudioHandler(SimpleHTTPRequestHandler):
             return self._send_json(HTTPStatus.INTERNAL_SERVER_ERROR, {"error": f"保存失败：{err}"})
 
     def do_POST(self):
+        mcp_server.touch_activity()
         path_only = self.path.split("?", 1)[0]
+        if path_only == "/mcp":
+            return mcp_server.handle_mcp_http(self, f"http://127.0.0.1:{UI_PORT}")
         if path_only == "/api/studio/navigate/launcher":
             return self._proxy_update_bridge("POST", "/navigate/launcher")
         if path_only == "/api/studio/engine/wake":
             with _engine_wake_lock:
                 return self._proxy_update_bridge("POST", "/engine/wake", timeout=1260)
+        if path_only == "/api/studio/engine/sleep":
+            return self._proxy_update_bridge("POST", "/engine/sleep", timeout=30)
         if path_only == "/api/studio/app-update/install":
             return self._proxy_update_bridge("POST", "/install")
         if path_only == "/api/studio/app-update/open-release":
@@ -2446,6 +3488,18 @@ class StudioHandler(SimpleHTTPRequestHandler):
             return self._proxy_update_bridge("POST", "/models/hub/delete", forward_body=True, timeout=30)
         if path_only == "/api/studio/models/hub/source":
             return self._proxy_update_bridge("POST", "/models/hub/source", forward_body=True, timeout=15)
+        if path_only == "/api/studio/models/hub/partials/discard":
+            return self._proxy_update_bridge("POST", "/models/hub/partials/discard", forward_body=True, timeout=15)
+        if path_only == "/api/studio/models/hub/adopt":
+            return self._proxy_update_bridge("POST", "/models/hub/adopt", forward_body=True, timeout=300)
+        if path_only == "/api/studio/models/hub/catalog/refresh":
+            return self._proxy_update_bridge("POST", "/models/hub/catalog/refresh", timeout=60)
+        if path_only == "/api/studio/models/hub/catalog/apply":
+            return self._proxy_update_bridge("POST", "/models/hub/catalog/apply", forward_body=True, timeout=30)
+        if path_only == "/api/studio/models/hub/catalog/skip":
+            return self._proxy_update_bridge("POST", "/models/hub/catalog/skip", forward_body=True, timeout=15)
+        if path_only == "/api/studio/models/hub/catalog/reset":
+            return self._proxy_update_bridge("POST", "/models/hub/catalog/reset", timeout=15)
         if path_only == "/api/studio/models/hub/switch":
             global _last_model_meta, _switch_log_offset
             if not UPDATE_BRIDGE_URL:
@@ -2510,6 +3564,16 @@ class StudioHandler(SimpleHTTPRequestHandler):
                 return self._send_json(HTTPStatus.BAD_GATEWAY, payload)
         if path_only == "/api/studio/align-lyrics":
             return self._handle_align_lyrics()
+        if path_only == "/api/studio/score/check":
+            return self._handle_score_check()
+        if path_only == "/api/studio/score/fix":
+            return self._handle_score_fix()
+        if path_only == "/api/studio/score/jianpu":
+            return self._handle_score_jianpu()
+        if path_only == "/api/studio/score/midi":
+            return self._handle_score_midi()
+        if path_only == "/api/studio/score/match-sections":
+            return self._handle_score_match_sections()
         if path_only == "/api/studio/save-lyrics":
             return self._handle_save_lyrics()
         if path_only == "/api/studio/clone-metadata":
@@ -2524,6 +3588,26 @@ class StudioHandler(SimpleHTTPRequestHandler):
             return self._handle_audio_slice()
         if path_only == "/api/studio/audio/patch":
             return self._handle_audio_patch()
+        if path_only == "/api/studio/audio/mix-back":
+            return self._handle_audio_mix_back()
+        if path_only == "/api/studio/audio/qc":
+            return self._handle_audio_qc()
+        if path_only == "/api/studio/audio/master":
+            return self._handle_audio_master()
+        plan_m = PLAN_CODES_RE.fullmatch(path_only)
+        if plan_m:
+            return self._handle_save_plan_codes(plan_m[1])
+        rerender_m = RERENDER_RE.fullmatch(path_only)
+        if rerender_m:
+            return self._handle_rerender_session(rerender_m[1])
+        ev_m = EVIDENCE_PACK_RE.fullmatch(path_only)
+        if ev_m:
+            return self._handle_export_evidence_pack(ev_m[1])
+        lin_m = LINEAGE_RE.fullmatch(path_only)
+        if lin_m:
+            return self._handle_save_session_reference(lin_m[1])
+        if path_only == "/api/studio/rvc-bridge/convert":
+            return self._handle_rvc_bridge_convert()
         if path_only == "/api/studio/save-download":
             return self._handle_save_download()
         if path_only == "/api/studio/open-url":
@@ -2558,15 +3642,47 @@ class StudioHandler(SimpleHTTPRequestHandler):
         return self._proxy() if self._should_proxy() else self.send_error(HTTPStatus.NOT_FOUND)
 
     def do_OPTIONS(self):
+        if self.path.split("?", 1)[0] == "/mcp":
+            self.send_response(HTTPStatus.NO_CONTENT)
+            self.send_header("Allow", "POST, OPTIONS")
+            self.end_headers()
+            return
         return self._proxy() if self._should_proxy() else self.send_error(HTTPStatus.NO_CONTENT)
 
 
-def main():
+def _has_active_studio_work() -> bool:
+    with _STUDIO_TASKS_LOCK:
+        return any(t.get("status") == "running" for t in _STUDIO_TASKS.values())
+
+
+def main(argv=None):
+    import argparse
+
+    parser = argparse.ArgumentParser(description="ACE Music Studio local UI & MCP server")
+    parser.add_argument("--headless", action="store_true", help="Run without desktop window; enables idle shutdown by default.")
+    parser.add_argument(
+        "--idle-shutdown",
+        type=float,
+        default=None,
+        help="Seconds of inactivity before shutting down (env: ACEMUSIC_IDLE_SHUTDOWN_S; default 600 in --headless).",
+    )
+    args, _ = parser.parse_known_args(argv)
+    env_idle = os.environ.get("ACEMUSIC_IDLE_SHUTDOWN_S", "").strip()
+    if args.idle_shutdown is not None:
+        idle_sec = float(args.idle_shutdown)
+    elif env_idle:
+        idle_sec = float(env_idle)
+    else:
+        idle_sec = 600.0 if args.headless else 0.0
+
     # Self-check: ensure index.html exists before binding.
     assert (UI_DIR / "index.html").is_file(), f"Missing {UI_DIR / 'index.html'}"
     server = ThreadingHTTPServer((UI_HOST, UI_PORT), StudioHandler)
-    logger.info("Ace-Music-Studio UI starting on http://%s:%s -> %s", UI_HOST, UI_PORT, BACKEND_URL)
-    print(f"Ace-Music-Studio UI running at http://{UI_HOST}:{UI_PORT} -> {BACKEND_URL}", flush=True)
+    mcp_server.start_idle_watchdog(server, idle_sec, _has_active_studio_work)
+    mode_tag = " [headless]" if args.headless else ""
+    idle_tag = f" idle_shutdown={int(idle_sec)}s" if idle_sec > 0 else ""
+    logger.info("Ace-Music-Studio UI%s starting on http://%s:%s (MCP /mcp)%s -> %s", mode_tag, UI_HOST, UI_PORT, idle_tag, BACKEND_URL)
+    print(f"Ace-Music-Studio UI{mode_tag} running at http://{UI_HOST}:{UI_PORT} (MCP: http://{UI_HOST}:{UI_PORT}/mcp){idle_tag} -> {BACKEND_URL}", flush=True)
     try:
         server.serve_forever()
     except KeyboardInterrupt:

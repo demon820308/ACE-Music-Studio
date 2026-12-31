@@ -3,6 +3,9 @@
 from __future__ import annotations
 
 import threading
+import time
+import urllib.error
+import urllib.request
 from pathlib import Path
 from typing import Any
 
@@ -14,6 +17,8 @@ import torchaudio
 CHUNK_SECONDS = 10
 OVERLAP_SECONDS = 1
 MIN_CUDA_FREE_BYTES = int(1.5 * 1024**3)
+DOWNLOAD_CHUNK_BYTES = 256 * 1024
+DOWNLOAD_ATTEMPTS = 4
 
 _MODEL_CACHE: dict[str, Any] = {}
 _STEM_LOCK = threading.Lock()
@@ -27,9 +32,86 @@ STEM_LABELS = {
 }
 
 
-def _get_hdemucs():
+def _ensure_hdemucs_weights(bundle, on_progress=None) -> Path:
+    dest = Path(torch.hub.get_dir()) / "torchaudio" / Path(bundle._model_path)
+    dest.parent.mkdir(parents=True, exist_ok=True)
+    if dest.is_file() and dest.stat().st_size > 0:
+        return dest
+
+    url = f"https://download.pytorch.org/torchaudio/{bundle._model_path}"
+    part = dest.with_suffix(dest.suffix + ".part")
+    last_err: Exception | None = None
+
+    for attempt in range(1, DOWNLOAD_ATTEMPTS + 1):
+        use_proxy = (attempt % 2) == 1
+        opener = (
+            urllib.request.build_opener()
+            if use_proxy
+            else urllib.request.build_opener(urllib.request.ProxyHandler({}))
+        )
+        existing = part.stat().st_size if part.is_file() else 0
+        req = urllib.request.Request(url)
+        if existing > 0:
+            req.add_header("Range", f"bytes={existing}-")
+
+        try:
+            try:
+                resp = opener.open(req, timeout=60)
+            except urllib.error.HTTPError as exc:
+                if exc.code == 416 and part.is_file():
+                    part.unlink(missing_ok=True)
+                    existing = 0
+                    resp = opener.open(urllib.request.Request(url), timeout=60)
+                else:
+                    raise
+
+            with resp:
+                status = getattr(resp, "status", 200)
+                is_partial = status == 206 and existing > 0
+                offset = existing if is_partial else 0
+                content_len = resp.headers.get("Content-Length")
+                expected_total = (offset + int(content_len)) if content_len and content_len.isdigit() else None
+                mode = "ab" if is_partial else "wb"
+                done = offset
+                last_emit = 0.0
+
+                with open(part, mode) as f:
+                    while True:
+                        chunk = resp.read(DOWNLOAD_CHUNK_BYTES)
+                        if not chunk:
+                            break
+                        f.write(chunk)
+                        done += len(chunk)
+                        now = time.monotonic()
+                        if on_progress and (now - last_emit >= 0.5 or (expected_total and done >= expected_total)):
+                            last_emit = now
+                            mb = done / (1024 * 1024)
+                            if expected_total:
+                                total_mb = expected_total / (1024 * 1024)
+                                msg = f"正在下载 HDemucs 权重 ({mb:.1f}/{total_mb:.1f} MB)..."
+                            else:
+                                msg = f"正在下载 HDemucs 权重 ({mb:.1f} MB)..."
+                            on_progress("load_model", msg, done, expected_total)
+
+                if expected_total is not None and done != expected_total:
+                    raise IOError(f"下载不完整 ({done}/{expected_total} bytes)")
+                part.replace(dest)
+                return dest
+        except Exception as exc:
+            last_err = exc
+            if on_progress and attempt < DOWNLOAD_ATTEMPTS:
+                via = "代理" if use_proxy else "直连"
+                on_progress("load_model", f"下载 HDemucs 权重失败（{via}），正在重试 ({attempt}/{DOWNLOAD_ATTEMPTS})...", None, None)
+
+    raise RuntimeError(
+        f"下载 HDemucs 权重失败：{last_err}。请检查网络/代理设置，或在「多轨 Studio (audio.cpp)」中使用已安装的分轨模型。"
+    )
+
+
+def _get_hdemucs(on_progress=None):
     if "bundle" not in _MODEL_CACHE:
         bundle = torchaudio.pipelines.HDEMUCS_HIGH_MUSDB_PLUS
+        _ensure_hdemucs_weights(bundle, on_progress=on_progress)
         model = bundle.get_model().eval()
         _MODEL_CACHE["bundle"] = (bundle, model)
     return _MODEL_CACHE["bundle"]
@@ -124,7 +206,7 @@ def separate_stems_for_session(vdir: Path, wav_path: Path, on_progress=None) -> 
         if on_progress:
             msg = "正在准备 HDemucs 分轨模型..." if "bundle" in _MODEL_CACHE else "正在加载 HDemucs 分轨模型（首次需下载权重）..."
             on_progress("load_model", msg, None, None)
-        bundle, model = _get_hdemucs()
+        bundle, model = _get_hdemucs(on_progress=on_progress)
         target_sr = bundle.sample_rate
 
         if on_progress:

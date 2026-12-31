@@ -7,7 +7,7 @@ use std::time::{Duration, Instant};
 use crate::platform;
 
 const COPY_BUF_BYTES: usize = 4 * 1024 * 1024;
-const DISK_SAFETY_MARGIN_BYTES: u64 = 512 * 1024 * 1024;
+pub(crate) const DISK_SAFETY_MARGIN_BYTES: u64 = 512 * 1024 * 1024;
 const PROGRESS_EMIT_INTERVAL: Duration = Duration::from_millis(100);
 
 #[derive(Debug, Clone, Serialize)]
@@ -97,6 +97,27 @@ pub fn normalize_for_compare(path: &Path) -> PathBuf {
 
 pub fn paths_equal(a: &Path, b: &Path) -> bool {
     normalize_for_compare(a) == normalize_for_compare(b)
+}
+
+/// Best-effort check whether two paths reside on the same filesystem volume/drive.
+pub fn is_same_volume(a: &Path, b: &Path) -> bool {
+    let na = normalize_for_compare(a);
+    let nb = normalize_for_compare(b);
+    #[cfg(windows)]
+    {
+        na.components().next() == nb.components().next()
+    }
+    #[cfg(not(windows))]
+    {
+        let dev = |p: &Path| {
+            use std::os::unix::fs::MetadataExt;
+            p.ancestors()
+                .find(|anc| anc.exists())
+                .and_then(|anc| fs::metadata(anc).ok())
+                .map(|m| m.dev())
+        };
+        dev(&na).is_some() && dev(&na) == dev(&nb)
+    }
 }
 
 pub fn is_nested_path(a: &Path, b: &Path) -> bool {

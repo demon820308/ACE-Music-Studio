@@ -12,7 +12,15 @@ let lastSnapshot = null;
 let pictureData = null;
 let loraData = null;
 let loraCatalog = null;
+let installedAdapters = null;
+let catalogState = null;
+let storageBreakdown = null;
 let loraBaseFilter = "all"; // all | flash | ace-step-1.5
+
+function normalizeHubTab(tab) {
+  if (["generation", "addons", "audiotools", "lora", "engines", "storage"].includes(tab)) return tab;
+  return "generation";
+}
 let pollTimer = null;
 let isOpen = false;
 let wasBusy = false;
@@ -117,6 +125,8 @@ function ensureHubShell() {
       <button type="button" class="mh-tab" data-tab="addons"><span>扒谱与扩展</span><span class="mh-tab-count" data-count="addons"></span></button>
       <button type="button" class="mh-tab" data-tab="audiotools"><span>音频工具</span><span class="mh-tab-count" data-count="audiotools"></span></button>
       <button type="button" class="mh-tab" data-tab="lora"><span>LoRA 微调</span><span class="mh-tab-count" data-count="lora"></span></button>
+      <button type="button" class="mh-tab" data-tab="engines"><span>引擎</span><span class="mh-tab-count" data-count="engines"></span></button>
+      <button type="button" class="mh-tab" data-tab="storage"><span>存储</span><span class="mh-tab-count" data-count="storage"></span></button>
     </nav>
     <div id="mh-body" class="mh-body"></div>
   `;
@@ -124,12 +134,17 @@ function ensureHubShell() {
 
   hubEl.querySelectorAll(".mh-tab").forEach((btn) => {
     btn.onclick = () => {
-      currentTab = btn.dataset.tab;
+      currentTab = normalizeHubTab(btn.dataset.tab);
       hubEl.querySelectorAll(".mh-tab").forEach((b) => b.classList.toggle("active", b === btn));
-      if (currentTab === "picture" && !pictureData) loadPictureCatalog(false);
       if (currentTab === "lora") {
         if (!loraData) loadLoras();
         if (!loraCatalog) loadLoraCatalog(false);
+        if (!installedAdapters) loadInstalledAdapters();
+      } else if (currentTab === "engines") {
+        loadCatalogState();
+      } else if (currentTab === "storage") {
+        loadStorageBreakdown();
+        loadResiliencePanel();
       }
       renderBody();
     };
@@ -144,12 +159,17 @@ function ensureHubShell() {
     renderBody();
   };
   hubEl.querySelector("#mh-refresh-btn").onclick = () => {
-    if (currentTab === "picture") loadPictureCatalog(true);
     if (currentTab === "lora") {
       loadLoras();
       loadLoraCatalog(true);
+      loadInstalledAdapters();
+    } else if (currentTab === "engines") {
+      loadCatalogState();
+    } else if (currentTab === "storage") {
+      loadStorageBreakdown();
+      loadResiliencePanel();
     }
-    loadHub(currentTab === "picture");
+    loadHub(false);
   };
   hubEl.querySelector("#mh-source-select").onchange = async (e) => {
     try {
@@ -177,6 +197,103 @@ function ensureHubShell() {
   };
 
   return hubEl;
+}
+
+function makeCopyBtn(text) {
+  const b = el("button", "mh-btn mh-mini-btn", "复制");
+  b.type = "button";
+  b.onclick = async () => {
+    try {
+      await navigator.clipboard.writeText(text);
+      b.textContent = "已复制";
+      setTimeout(() => { b.textContent = "复制"; }, 1800);
+    } catch {
+      toast("复制失败，请手动选中", "err");
+    }
+  };
+  return b;
+}
+
+async function loadResiliencePanel() {
+  if (!hubEl) return;
+  const partEl = hubEl.querySelector("#mh-partials-list");
+  const manEl = hubEl.querySelector("#mh-manual-list");
+  try {
+    const [partials, manuals] = await Promise.all([
+      api("/api/studio/models/hub/partials"),
+      api("/api/studio/models/hub/manual"),
+    ]);
+    partEl.innerHTML = "";
+    if (!partials.length) {
+      partEl.appendChild(el("div", "mh-card-meta", "当前没有未完成的 .part 文件。"));
+    } else {
+      for (const p of partials) {
+        const item = el("div", "mh-resilience-item");
+        const top = el("div", "mh-card-head");
+        top.appendChild(el("strong", "", p.label));
+        top.appendChild(el("span", "mh-card-meta", p.expected_bytes ? `${fmtBytes(p.bytes)} / ${fmtBytes(p.expected_bytes)}` : fmtBytes(p.bytes)));
+        item.appendChild(top);
+        item.appendChild(el("code", "mh-resilience-code", p.path));
+        const acts = el("div", "mh-card-actions");
+        if (p.resume_kind && p.resume_id && p.resume_kind !== "engine") {
+          const rBtn = el("button", "mh-btn primary mh-mini-btn", "续传");
+          rBtn.onclick = () => installItem({ kind: p.resume_kind, id: p.resume_id }, p.label);
+          acts.appendChild(rBtn);
+        }
+        const dBtn = el("button", "mh-btn danger mh-mini-btn", "丢弃");
+        dBtn.onclick = async () => {
+          try {
+            const res = await api("/api/studio/models/hub/partials/discard", { path: p.path });
+            toast(`已丢弃 ${p.label}，释放 ${fmtBytes(res.freed_bytes)}`);
+            loadResiliencePanel();
+          } catch (err) {
+            toast(err.message, "err");
+          }
+        };
+        acts.appendChild(dBtn);
+        item.appendChild(acts);
+        partEl.appendChild(item);
+      }
+    }
+
+    manEl.innerHTML = "";
+    const missing = (manuals || []).filter((m) => !m.installed);
+    if (!missing.length) {
+      manEl.appendChild(el("div", "mh-card-meta", "所有受管文件已就绪。"));
+    } else {
+      for (const m of missing) {
+        const item = el("div", "mh-resilience-item");
+        const top = el("div", "mh-card-head");
+        top.appendChild(el("strong", "", m.label));
+        top.appendChild(el("span", "mh-card-meta", m.bytes != null ? `${m.bytes.toLocaleString()} bytes` : m.filename));
+        item.appendChild(top);
+
+        const rowUrl = el("div", "mh-resilience-kv");
+        rowUrl.append(el("code", "mh-resilience-code", m.url), makeCopyBtn(m.url));
+        item.appendChild(rowUrl);
+
+        if (m.mirror_url) {
+          const rowM = el("div", "mh-resilience-kv");
+          rowM.append(el("code", "mh-resilience-code", `Mirror: ${m.mirror_url}`), makeCopyBtn(m.mirror_url));
+          item.appendChild(rowM);
+        }
+
+        const rowPath = el("div", "mh-resilience-kv");
+        rowPath.append(el("code", "mh-resilience-code", `目标: ${m.target_path}`), makeCopyBtn(m.target_path));
+        item.appendChild(rowPath);
+
+        const rowHash = el("div", "mh-resilience-kv");
+        rowHash.appendChild(el("code", "mh-resilience-code", m.sha256 ? `SHA-256: ${m.sha256}` : "无上游固定 SHA-256"));
+        if (m.sha256) rowHash.appendChild(makeCopyBtn(m.sha256));
+        item.appendChild(rowHash);
+
+        manEl.appendChild(item);
+      }
+    }
+  } catch (err) {
+    partEl.innerHTML = "";
+    partEl.appendChild(el("div", "mh-resilience-err", err.message || "加载清单失败"));
+  }
 }
 
 async function installItem(payload, label) {
@@ -226,10 +343,12 @@ function updateTabCounts() {
   const audioTotal = py.length + ac.length;
   const audioInst = py.filter((x) => x.installed).length + ac.filter((x) => x.installed).length;
   setCount("audiotools", audioTotal ? `${audioInst}/${audioTotal}` : "");
-  const pic = pictureData?.models || [];
-  setCount("picture", pic.length ? `${pic.filter((m) => m.installed).length}/${pic.length}` : "");
-  const loras = loraData?.items;
-  setCount("lora", Array.isArray(loras) ? String(loras.length) : "");
+  const loraCount = (Array.isArray(installedAdapters) && installedAdapters.length)
+    ? installedAdapters.length
+    : (loraData?.items?.length || 0);
+  setCount("lora", loraCount > 0 ? `${loraCount}` : "");
+  setCount("engines", catalogState?.pending_sequence ? `更新 v${catalogState.pending_sequence}` : (catalogState ? `v${catalogState.sequence}` : ""));
+  setCount("storage", storageBreakdown ? fmtBytes(storageBreakdown.total_used_bytes) : (lastSnapshot?.storage?.total_used_bytes ? fmtBytes(lastSnapshot.storage.total_used_bytes) : ""));
 }
 
 function renderJobBar() {
@@ -270,143 +389,172 @@ function renderJobBar() {
   dismissBtn.hidden = !isError;
 }
 
-function renderGenerationTab(body) {
-  const models = lastSnapshot?.generation || [];
-  const curActive = lastSnapshot?.active_model || activeModel();
-  const grid = el("div", "mh-grid mh-grid-wide");
-  let shown = 0;
+function renderSubItemRow(s, isFlash) {
+  const row = el("div", "mh-sub-row");
+  const left = el("div", "mh-sub-left");
+  left.appendChild(el("span", `mh-badge ${s.installed ? "ok" : ""}`, s.installed ? "已下" : "未下"));
+  left.appendChild(el("span", "mh-sub-name", s.label));
+  if (s.role) left.appendChild(el("span", "mh-role-pill", s.role));
+  if (Array.isArray(s.shared_by) && s.shared_by.length > 1) {
+    left.appendChild(el("span", "mh-shared-pill", `共享: ${s.shared_by.length}`));
+  } else if (s.group === "shared" && Array.isArray(s.shared_by) && s.shared_by.length) {
+    left.appendChild(el("span", "mh-shared-pill", `引用: ${s.shared_by.length}`));
+  }
+  row.appendChild(left);
+  const right = el("div", "mh-card-actions");
+  const sz = s.installed ? fmtBytes(s.size_bytes) : `约 ${fmtBytes(s.approx_download_bytes)}`;
+  right.appendChild(el("span", "mh-card-meta", sz));
+  if (isFlash) {
+    const btn = el("button", `mh-btn ${s.installed ? "" : "primary"}`, s.installed ? "校验" : "下载");
+    btn.onclick = () => installItem(
+      s.group === "drafter"
+        ? { kind: "drafter", id: "drafter" }
+        : { kind: "precision", id: s.id },
+      s.label,
+    );
+    right.appendChild(btn);
+  }
+  if (s.installed && (isFlash || s.group !== "shared" || !s.protected)) {
+    const del = el("button", "mh-btn danger", s.protected ? "受保护" : "删除");
+    if (s.protected) {
+      del.disabled = true;
+      del.title = s.delete_reason || "该组件被当前模型或扩展共享引用，无法删除";
+    } else {
+      del.onclick = () => deleteItem(
+        isFlash ? (s.group === "drafter" ? "drafter" : "precision") : "step15_part",
+        s.id,
+        s.label,
+      );
+    }
+    right.appendChild(del);
+  }
+  row.appendChild(right);
+  return row;
+}
 
-  for (const m of models) {
-    if (installedOnly && !m.installed) continue;
-    if (!matchesSearch(m.id, m.label, MODEL_DESCRIPTIONS[m.id])) continue;
-    shown++;
+function renderGenerationCard(m, curActive) {
+  const card = el("div", `mh-card${m.id === curActive ? " is-active" : ""}`);
+  const head = el("div", "mh-card-head");
+  head.appendChild(el("div", "mh-card-title", m.label));
+  const badges = el("div", "mh-badges");
+  if (m.id === curActive) badges.appendChild(el("span", "mh-badge active", "当前使用"));
+  badges.appendChild(el("span", `mh-badge ${m.installed ? "ok" : ""}`, m.installed ? "已安装" : "未安装"));
+  head.appendChild(badges);
+  card.appendChild(head);
+  card.appendChild(el("p", "mh-card-desc", MODEL_DESCRIPTIONS[m.id] || ""));
 
-    const card = el("div", `mh-card${m.id === curActive ? " is-active" : ""}`);
-    const head = el("div", "mh-card-head");
-    head.appendChild(el("div", "mh-card-title", m.label));
-    const badges = el("div", "mh-badges");
-    if (m.id === curActive) badges.appendChild(el("span", "mh-badge active", "当前使用"));
-    badges.appendChild(el("span", `mh-badge ${m.installed ? "ok" : ""}`, m.installed ? "已安装" : "未安装"));
-    head.appendChild(badges);
-    card.appendChild(head);
-    card.appendChild(el("p", "mh-card-desc", MODEL_DESCRIPTIONS[m.id] || ""));
+  if (m.id === "ace-step-1.5") {
+    const rbar = el("div", "mh-recipe-bar");
+    const selLm = el("select");
+    ["4B", "0.6B"].forEach((v) => {
+      const o = el("option", "", `LM ${v}`);
+      o.value = v;
+      if (v === step15Recipe.lm) o.selected = true;
+      selLm.appendChild(o);
+    });
+    selLm.onchange = () => { step15Recipe.lm = selLm.value; };
+    const selVae = el("select");
+    [["official", "官方 VAE"], ["scragvae", "ScragVAE"]].forEach(([v, lbl]) => {
+      const o = el("option", "", lbl);
+      o.value = v;
+      if (v === step15Recipe.vae) o.selected = true;
+      selVae.appendChild(o);
+    });
+    selVae.onchange = () => { step15Recipe.vae = selVae.value; };
+    const selDit = el("select");
+    [["xl-sft", "DiT 4B XL-SFT"], ["xl-turbo", "DiT 4B XL-Turbo"], ["sft", "DiT 2B SFT"], ["turbo", "DiT 2B Turbo"]].forEach(([v, lbl]) => {
+      const o = el("option", "", lbl);
+      o.value = v;
+      if (v === step15Recipe.dit) o.selected = true;
+      selDit.appendChild(o);
+    });
+    selDit.onchange = () => { step15Recipe.dit = selDit.value; };
+    const dlRecipeBtn = el("button", "mh-btn primary", "下载所选配方");
+    dlRecipeBtn.onclick = () => installItem({
+      kind: "generation",
+      id: "ace-step-1.5",
+      step_lm: selLm.value,
+      step_vae: selVae.value,
+      step_dit: [selDit.value],
+    }, `ACE-Step 1.5 (${selLm.value}/${selDit.value})`);
+    rbar.append(selLm, selVae, selDit, dlRecipeBtn);
+    card.appendChild(rbar);
+  }
 
-    if (m.id === "flash" && Array.isArray(m.sub_items) && m.sub_items.length) {
+  if (Array.isArray(m.sub_items) && m.sub_items.length) {
+    const visibleSubs = m.sub_items.filter((s) => !installedOnly || s.installed);
+    const primarySubs = visibleSubs.filter((s) => !s.advanced);
+    const advSubs = visibleSubs.filter((s) => s.advanced);
+    if (primarySubs.length) {
       const subList = el("div", "mh-sub-list");
-      for (const s of m.sub_items) {
-        if (installedOnly && !s.installed) continue;
-        const row = el("div", "mh-sub-row");
-        const left = el("div", "mh-sub-left");
-        left.appendChild(el("span", `mh-badge ${s.installed ? "ok" : ""}`, s.installed ? "已下" : "未下"));
-        left.appendChild(el("span", "mh-sub-name", s.label));
-        row.appendChild(left);
-        const right = el("div", "mh-card-actions");
-        const sz = s.installed ? fmtBytes(s.size_bytes) : `约 ${fmtBytes(s.approx_download_bytes)}`;
-        right.appendChild(el("span", "mh-card-meta", sz));
-        const btn = el("button", `mh-btn ${s.installed ? "" : "primary"}`, s.installed ? "校验" : "下载");
-        btn.onclick = () => installItem(
-          s.group === "drafter"
-            ? { kind: "drafter", id: "drafter" }
-            : { kind: "precision", id: s.id },
-          s.label,
-        );
-        right.appendChild(btn);
-        if (s.installed) {
-          const del = el("button", "mh-btn danger", "删除");
-          del.onclick = () => deleteItem(s.group === "drafter" ? "drafter" : "precision", s.id, s.label);
-          right.appendChild(del);
-        }
-        row.appendChild(right);
-        subList.appendChild(row);
-      }
+      primarySubs.forEach((s) => subList.appendChild(renderSubItemRow(s, m.id === "flash")));
       card.appendChild(subList);
     }
-
-    if (m.id === "ace-step-1.5") {
-      const rbar = el("div", "mh-recipe-bar");
-      const selLm = el("select");
-      ["4B", "0.6B"].forEach((v) => {
-        const o = el("option", "", `LM ${v}`);
-        o.value = v;
-        if (v === step15Recipe.lm) o.selected = true;
-        selLm.appendChild(o);
-      });
-      selLm.onchange = () => { step15Recipe.lm = selLm.value; };
-      const selVae = el("select");
-      [["official", "官方 VAE"], ["scragvae", "ScragVAE"]].forEach(([v, lbl]) => {
-        const o = el("option", "", lbl);
-        o.value = v;
-        if (v === step15Recipe.vae) o.selected = true;
-        selVae.appendChild(o);
-      });
-      selVae.onchange = () => { step15Recipe.vae = selVae.value; };
-      const selDit = el("select");
-      [["xl-sft", "DiT 4B XL-SFT"], ["xl-turbo", "DiT 4B XL-Turbo"], ["sft", "DiT 2B SFT"], ["turbo", "DiT 2B Turbo"]].forEach(([v, lbl]) => {
-        const o = el("option", "", lbl);
-        o.value = v;
-        if (v === step15Recipe.dit) o.selected = true;
-        selDit.appendChild(o);
-      });
-      selDit.onchange = () => { step15Recipe.dit = selDit.value; };
-      const dlRecipeBtn = el("button", "mh-btn primary", "下载所选配方");
-      dlRecipeBtn.onclick = () => installItem({
-        kind: "generation",
-        id: "ace-step-1.5",
-        step_lm: selLm.value,
-        step_vae: selVae.value,
-        step_dit: [selDit.value],
-      }, `ACE-Step 1.5 (${selLm.value}/${selDit.value})`);
-      rbar.append(selLm, selVae, selDit, dlRecipeBtn);
-      card.appendChild(rbar);
-
-      if (Array.isArray(m.sub_items) && m.sub_items.length) {
-        const subList = el("div", "mh-sub-list");
-        for (const s of m.sub_items) {
-          if (installedOnly && !s.installed) continue;
-          const row = el("div", "mh-sub-row");
-          const left = el("div", "mh-sub-left");
-          left.appendChild(el("span", `mh-badge ${s.installed ? "ok" : ""}`, s.installed ? "已下" : "未下"));
-          left.appendChild(el("span", "mh-sub-name", s.label));
-          row.appendChild(left);
-          const right = el("div", "mh-card-actions");
-          right.appendChild(el("span", "mh-card-meta", s.installed ? fmtBytes(s.size_bytes) : `约 ${fmtBytes(s.approx_download_bytes)}`));
-          if (s.installed && s.group !== "shared") {
-            const del = el("button", "mh-btn danger", "删除");
-            del.onclick = () => deleteItem("step15_part", s.id, s.label);
-            right.appendChild(del);
-          }
-          row.appendChild(right);
-          subList.appendChild(row);
-        }
-        card.appendChild(subList);
-      }
+    if (advSubs.length) {
+      const det = el("details", "mh-advanced-details");
+      det.appendChild(el("summary", "", `高级变体 / 量化选项 (${advSubs.length})`));
+      const advList = el("div", "mh-sub-list");
+      advSubs.forEach((s) => advList.appendChild(renderSubItemRow(s, m.id === "flash")));
+      det.appendChild(advList);
+      card.appendChild(det);
     }
-
-    const foot = el("div", "mh-card-foot");
-    foot.appendChild(el("span", "mh-card-meta", m.size_bytes ? `占用 ${fmtBytes(m.size_bytes)}` : "未占用空间"));
-    const acts = el("div", "mh-card-actions");
-    if (m.installed && m.id !== curActive) {
-      const sw = el("button", "mh-btn primary", "切换到此模型");
-      sw.onclick = async () => {
-        const ok = await switchModelTo(m.id, true);
-        if (ok) loadHub(false);
-      };
-      acts.appendChild(sw);
-    }
-    if (!m.installed) {
-      const dl = el("button", "mh-btn primary", "安装模型");
-      dl.onclick = () => installItem({ kind: "generation", id: m.id }, m.label);
-      acts.appendChild(dl);
-    } else if (m.id !== "flash" && m.id !== curActive) {
-      const del = el("button", "mh-btn danger", "删除");
-      del.onclick = () => deleteItem("generation", m.id, m.label);
-      acts.appendChild(del);
-    }
-    foot.appendChild(acts);
-    card.appendChild(foot);
-    grid.appendChild(card);
   }
-  body.appendChild(shown ? grid : el("div", "mh-empty", "没有匹配的生成模型"));
+
+  const foot = el("div", "mh-card-foot");
+  foot.appendChild(el("span", "mh-card-meta", m.size_bytes ? `占用 ${fmtBytes(m.size_bytes)}` : "未占用空间"));
+  const acts = el("div", "mh-card-actions");
+  if (m.installed && m.id !== curActive) {
+    const sw = el("button", "mh-btn primary", "切换到此模型");
+    sw.onclick = async () => {
+      const ok = await switchModelTo(m.id, true);
+      if (ok) loadHub(false);
+    };
+    acts.appendChild(sw);
+  }
+  if (!m.installed) {
+    const dl = el("button", "mh-btn primary", "安装模型");
+    dl.onclick = () => installItem({ kind: "generation", id: m.id }, m.label);
+    acts.appendChild(dl);
+  } else if (m.id !== "flash" && m.id !== curActive) {
+    const del = el("button", "mh-btn danger", m.protected ? "受保护" : "删除");
+    if (m.protected) {
+      del.disabled = true;
+      del.title = m.delete_reason || "当前模型受保护";
+    } else {
+      del.onclick = () => deleteItem("generation", m.id, m.label);
+    }
+    acts.appendChild(del);
+  }
+  foot.appendChild(acts);
+  card.appendChild(foot);
+  return card;
+}
+
+function renderGenerationTab(body) {
+  const models = (lastSnapshot?.generation || []).filter((m) => (!installedOnly || m.installed) && matchesSearch(m.id, m.label, MODEL_DESCRIPTIONS[m.id]));
+  const curActive = lastSnapshot?.active_model || activeModel();
+  const primaryModels = models.filter((m) => !m.advanced);
+  const advModels = models.filter((m) => m.advanced);
+
+  const gHead = el("div", "mh-section-head");
+  gHead.appendChild(el("h3", "mh-section-title", "人声创作模型"));
+  body.appendChild(gHead);
+
+  if (primaryModels.length) {
+    const grid = el("div", "mh-grid mh-grid-wide");
+    primaryModels.forEach((m) => grid.appendChild(renderGenerationCard(m, curActive)));
+    body.appendChild(grid);
+  } else if (!advModels.length) {
+    body.appendChild(el("div", "mh-empty", "没有匹配的生成模型"));
+  }
+  if (advModels.length) {
+    const det = el("details", "mh-advanced-details");
+    det.appendChild(el("summary", "", `展开高级 / 旧版模型变体 (${advModels.length})`));
+    const grid = el("div", "mh-grid mh-grid-wide");
+    advModels.forEach((m) => grid.appendChild(renderGenerationCard(m, curActive)));
+    det.appendChild(grid);
+    body.appendChild(det);
+  }
 }
 
 function renderAddonsTab(body) {
@@ -702,7 +850,10 @@ function renderLoraTab(body) {
   head.appendChild(acts);
   body.appendChild(head);
 
-  const items = (loraData?.items || []).filter((x) => matchesSearch(x.name, x.base_model, x.filename));
+  const adapterList = (Array.isArray(installedAdapters) && installedAdapters.length)
+    ? installedAdapters
+    : (loraData?.items || []);
+  const items = adapterList.filter((x) => matchesSearch(x.name, x.family, x.base_model, x.filename, x.format));
   if (!items.length) {
     body.appendChild(el("div", "mh-empty", `本地 LoRA 目录（${loraData?.dir || lastSnapshot?.storage?.lora_dir || "loras"}）暂无权重文件，可点击上方按钮导入 .safetensors 文件，或从下方列表下载。`));
   } else {
@@ -711,10 +862,22 @@ function renderLoraTab(body) {
       const card = el("div", "mh-card");
       const cHead = el("div", "mh-card-head");
       cHead.appendChild(el("div", "mh-card-title", item.name));
-      cHead.appendChild(el("span", "mh-badge ok", item.kind === "dir" ? "目录" : "权重"));
+      const badges = el("div", "mh-badges");
+      if (item.format && item.format !== "unknown") badges.appendChild(el("span", "mh-role-pill", item.format.toUpperCase()));
+      if (item.legacy) badges.appendChild(el("span", "mh-badge warn", "无 adapter.json"));
+      badges.appendChild(el("span", "mh-badge ok", item.kind === "dir" ? "目录" : "已安装"));
+      cHead.appendChild(badges);
       card.appendChild(cHead);
-      const meta = [fmtBytes(item.size_bytes), item.rank ? `Rank ${item.rank}` : "", item.base_model || ""].filter(Boolean).join(" · ");
-      card.appendChild(el("div", "mh-card-meta", meta || item.path));
+      const slotsTxt = Array.isArray(item.slots) && item.slots.length ? `槽位: ${item.slots.join("/")}` : "";
+      const meta = [
+        fmtBytes(item.bytes || item.size_bytes),
+        item.family && item.family !== "unknown" ? `家族: ${item.family}` : (item.base_model || ""),
+        item.rank ? `Rank ${item.rank}` : "",
+        item.input_width ? `宽度 ${item.input_width}` : "",
+        slotsTxt,
+        item.trigger ? `触发词: ${item.trigger}` : "",
+      ].filter(Boolean).join(" · ");
+      card.appendChild(el("div", "mh-card-meta", meta || item.path || item.filename));
       grid.appendChild(card);
     }
     body.appendChild(grid);
@@ -775,17 +938,264 @@ function renderLoraTab(body) {
   }
 }
 
+function renderEnginesTab(body) {
+  const catHead = el("div", "mh-section-head");
+  catHead.appendChild(el("h3", "mh-section-title", "签名组件目录（Signed Catalog）"));
+  const catActs = el("div", "mh-card-actions");
+  const refreshCat = el("button", "mh-btn primary", "刷新远端目录");
+  refreshCat.onclick = async () => {
+    try {
+      catalogState = await api("/api/studio/models/hub/catalog/refresh", {});
+      toast("目录已刷新");
+    } catch (err) {
+      toast(err.message || "目录刷新失败", "err");
+      await loadCatalogState();
+    }
+    updateTabCounts();
+    renderBody();
+  };
+  catActs.appendChild(refreshCat);
+  if (catalogState?.source === "downloaded") {
+    const resetBtn = el("button", "mh-btn", "回退内置种子");
+    resetBtn.onclick = async () => {
+      try {
+        catalogState = await api("/api/studio/models/hub/catalog/reset", {});
+        toast("已回退到内置种子目录");
+        updateTabCounts();
+        renderBody();
+      } catch (err) {
+        toast(err.message, "err");
+      }
+    };
+    catActs.appendChild(resetBtn);
+  }
+  catHead.appendChild(catActs);
+  body.appendChild(catHead);
+
+  const catCard = el("div", "mh-card");
+  if (!catalogState) {
+    catCard.appendChild(el("div", "mh-card-meta", "正在读取目录状态..."));
+  } else {
+    const top = el("div", "mh-card-head");
+    top.appendChild(el("div", "mh-card-title", `Sequence #${catalogState.sequence} · ${catalogState.published || ""}`));
+    const badges = el("div", "mh-badges");
+    badges.appendChild(el("span", "mh-badge ok", catalogState.source === "downloaded" ? "远端已验签" : (catalogState.built_in_signed ? "内置已验签" : "内置种子(待签)")));
+    if (catalogState.refresh_problem) badges.appendChild(el("span", "mh-badge warn", `状态: ${catalogState.refresh_problem}`));
+    top.appendChild(badges);
+    catCard.appendChild(top);
+    catCard.appendChild(el("div", "mh-card-meta", `文件条目 ${catalogState.files} · 模型组合 ${catalogState.sets} · 跳过兼容项 ${catalogState.skipped?.length || 0}`));
+    if (catalogState.refresh_error) {
+      catCard.appendChild(el("div", "mh-resilience-err", catalogState.refresh_error));
+    }
+    if (Array.isArray(catalogState.skipped) && catalogState.skipped.length) {
+      const ul = el("ul", "mh-catalog-changes");
+      catalogState.skipped.forEach((s) => ul.appendChild(el("li", "", `已跳过：${s}`)));
+      catCard.appendChild(ul);
+    }
+    if (catalogState.pending_sequence) {
+      catCard.appendChild(el("div", "mh-card-meta", `发现新目录版本 #${catalogState.pending_sequence}，请确认变更后显式应用：`));
+      const ul = el("ul", "mh-catalog-changes");
+      (catalogState.pending_changes || []).forEach((c) => ul.appendChild(el("li", "", c)));
+      catCard.appendChild(ul);
+      const pActs = el("div", "mh-card-actions");
+      const applyBtn = el("button", "mh-btn primary", `应用 #${catalogState.pending_sequence}`);
+      applyBtn.onclick = async () => {
+        try {
+          catalogState = await api("/api/studio/models/hub/catalog/apply", { sequence: catalogState.pending_sequence });
+          toast("远端目录已应用");
+          updateTabCounts();
+          renderBody();
+        } catch (err) {
+          toast(err.message, "err");
+        }
+      };
+      const skipBtn = el("button", "mh-btn", `跳过 #${catalogState.pending_sequence}`);
+      skipBtn.onclick = async () => {
+        try {
+          catalogState = await api("/api/studio/models/hub/catalog/skip", { sequence: catalogState.pending_sequence });
+          toast("已跳过该版本");
+          updateTabCounts();
+          renderBody();
+        } catch (err) {
+          toast(err.message, "err");
+        }
+      };
+      pActs.append(applyBtn, skipBtn);
+      catCard.appendChild(pActs);
+    }
+  }
+  body.appendChild(catCard);
+
+  const ac = lastSnapshot?.audiocpp;
+  const rtHead = el("div", "mh-section-head");
+  rtHead.appendChild(el("h3", "mh-section-title", "原生运行时（audio.cpp & Python 工具）"));
+  body.appendChild(rtHead);
+  const rtCard = el("div", "mh-card");
+  const rtRow = el("div", "mh-card-head");
+  rtRow.appendChild(el("div", "mh-card-title", "audio.cpp 推理运行时"));
+  rtRow.appendChild(el("span", `mh-badge ${ac?.server_installed ? "ok" : "warn"}`, ac?.server_installed ? "已安装" : "未安装"));
+  rtCard.appendChild(rtRow);
+  const rtFoot = el("div", "mh-card-foot");
+  rtFoot.appendChild(el("span", "mh-card-meta", ac?.server_path || "用于分离 / MIDI / ASR / 歌声转换"));
+  if (!ac?.server_installed) {
+    const dlSrv = el("button", "mh-btn primary", "下载运行时");
+    dlSrv.onclick = () => installItem({ kind: "audiocpp", id: "server" }, "audiocpp_server");
+    rtFoot.appendChild(dlSrv);
+  }
+  rtCard.appendChild(rtFoot);
+  body.appendChild(rtCard);
+}
+
+function renderStorageTab(body) {
+  const sHead = el("div", "mh-section-head");
+  sHead.appendChild(el("h3", "mh-section-title", "磁盘占用分类统计"));
+  const refBtn = el("button", "mh-btn", "刷新统计");
+  refBtn.onclick = () => {
+    loadStorageBreakdown();
+    loadResiliencePanel();
+  };
+  sHead.appendChild(refBtn);
+  body.appendChild(sHead);
+
+  if (storageBreakdown?.active_downloads?.length) {
+    const warn = el("div", "mh-card");
+    warn.appendChild(el("div", "mh-resilience-err", `迁移互斥保护生效中：${storageBreakdown.active_downloads.join("；")}`));
+    body.appendChild(warn);
+  }
+
+  const folders = storageBreakdown?.folders || [];
+  const total = Math.max(storageBreakdown?.total_used_bytes || 0, 1);
+  if (folders.length) {
+    const wrap = el("div", "mh-storage-bars");
+    for (const f of folders) {
+      const pct = Math.min(100, Math.round((f.bytes / total) * 100));
+      const row = el("div", "mh-storage-row");
+      const rh = el("div", "mh-storage-row-head");
+      rh.appendChild(el("strong", "", f.name));
+      rh.appendChild(el("span", "mh-card-meta", `${fmtBytes(f.bytes)} (${pct}%)`));
+      row.appendChild(rh);
+      const track = el("div", "mh-storage-bar-track");
+      const fill = el("div", "mh-storage-bar-fill");
+      fill.style.width = `${f.bytes > 0 ? Math.max(pct, 2) : 0}%`;
+      track.appendChild(fill);
+      row.appendChild(track);
+      if (f.note || f.path) row.appendChild(el("div", "mh-card-meta mh-storage-path", [f.note, f.path].filter(Boolean).join(" · ")));
+      wrap.appendChild(row);
+    }
+    body.appendChild(wrap);
+  } else {
+    body.appendChild(el("div", "mh-empty", "正在统计存储占用..."));
+  }
+
+  if (storageBreakdown) {
+    const metaCard = el("div", "mh-card");
+    metaCard.style.marginTop = "14px";
+    metaCard.appendChild(el("div", "mh-card-meta", `运行模式：${storageBreakdown.portable_mode ? "便携模式（Portable）" : "安装模式"} · TEMP 重定向：${storageBreakdown.temp_dir || "--"}`));
+    metaCard.appendChild(el("div", "mh-card-meta", `磁盘剩余可用：${storageBreakdown.available_bytes != null ? fmtBytes(storageBreakdown.available_bytes) : "--"} · 已计总占用：${fmtBytes(storageBreakdown.total_used_bytes)}`));
+    body.appendChild(metaCard);
+  }
+
+  const resHead = el("div", "mh-section-head");
+  resHead.appendChild(el("h3", "mh-section-title", "导入本地权重 / .part 续传清理 / 手动下载兜底"));
+  body.appendChild(resHead);
+
+  const resWrap = el("div", "mh-resilience-inner");
+  const adoptRow = el("div", "mh-adopt-row");
+  adoptRow.innerHTML = `
+    <input id="mh-adopt-path" type="text" placeholder="输入包含已有模型权重的本地目录路径（GGUF 校验精确大小与 SHA-256）" />
+    <button id="mh-adopt-btn" type="button" class="mh-btn primary">扫描导入</button>
+    <button id="mh-resilience-refresh" type="button" class="mh-btn">刷新清单</button>
+  `;
+  resWrap.appendChild(adoptRow);
+  const adoptResult = el("div", "mh-resilience-list");
+  adoptResult.id = "mh-adopt-result";
+  adoptResult.hidden = true;
+  resWrap.appendChild(adoptResult);
+  resWrap.appendChild(el("h4", "mh-resilience-title", "未完成下载（.part）"));
+  const partialsList = el("div", "mh-resilience-list");
+  partialsList.id = "mh-partials-list";
+  resWrap.appendChild(partialsList);
+  resWrap.appendChild(el("h4", "mh-resilience-title", "手动下载兜底信息（URL / 目标路径 / 精确字节数 / SHA-256）"));
+  const manualList = el("div", "mh-resilience-list");
+  manualList.id = "mh-manual-list";
+  resWrap.appendChild(manualList);
+  body.appendChild(resWrap);
+
+  resWrap.querySelector("#mh-resilience-refresh").onclick = () => loadResiliencePanel();
+  resWrap.querySelector("#mh-adopt-btn").onclick = async () => {
+    const folder = (resWrap.querySelector("#mh-adopt-path")?.value || "").trim();
+    if (!folder) {
+      toast("请先输入本地模型目录路径", "err");
+      return;
+    }
+    adoptResult.hidden = false;
+    adoptResult.innerHTML = "";
+    adoptResult.appendChild(el("div", "mh-card-meta", "正在扫描并校验本地权重..."));
+    try {
+      const report = await api("/api/studio/models/hub/adopt", { path: folder });
+      adoptResult.innerHTML = "";
+      adoptResult.appendChild(el("div", "mh-card-meta", `已采用 ${report.adopted?.length || 0} 项，跳过已存在 ${report.skipped_existing?.length || 0} 项，拒绝 ${report.refused?.length || 0} 项。`));
+      for (const a of report.adopted || []) adoptResult.appendChild(el("div", "mh-resilience-ok", `✓ ${a}`));
+      for (const r of report.refused || []) {
+        const box = el("div", "mh-resilience-item");
+        box.appendChild(el("strong", "", `✕ ${r.file} (${r.kind})`));
+        box.appendChild(el("div", "mh-card-meta", r.reason));
+        adoptResult.appendChild(box);
+      }
+      await loadHub(false);
+      await loadStorageBreakdown();
+      await loadResiliencePanel();
+    } catch (err) {
+      adoptResult.innerHTML = "";
+      adoptResult.appendChild(el("div", "mh-resilience-err", err.message || "导入失败"));
+    }
+  };
+  loadResiliencePanel();
+}
+
 function renderBody() {
   if (!hubEl) return;
   const body = hubEl.querySelector("#mh-body");
   const prevScroll = body.scrollTop;
   body.innerHTML = "";
-  if (currentTab === "generation") renderGenerationTab(body);
-  else if (currentTab === "addons") renderAddonsTab(body);
-  else if (currentTab === "audiotools") renderAudioToolsTab(body);
-  else if (currentTab === "picture") renderPictureTab(body);
-  else if (currentTab === "lora") renderLoraTab(body);
+  if (currentTab === "generation") {
+    renderGenerationTab(body);
+  } else if (currentTab === "addons") {
+    renderAddonsTab(body);
+  } else if (currentTab === "audiotools") {
+    renderAudioToolsTab(body);
+  } else if (currentTab === "lora") {
+    renderLoraTab(body);
+  } else if (currentTab === "engines") {
+    renderEnginesTab(body);
+  } else if (currentTab === "storage") {
+    renderStorageTab(body);
+  }
   body.scrollTop = prevScroll;
+}
+
+async function loadCatalogState() {
+  try {
+    catalogState = await api("/api/studio/models/hub/catalog");
+    updateTabCounts();
+    if (currentTab === "engines") renderBody();
+  } catch { /* ignore */ }
+}
+
+async function loadStorageBreakdown() {
+  try {
+    storageBreakdown = await api("/api/studio/models/hub/storage");
+    updateTabCounts();
+    if (currentTab === "storage") renderBody();
+  } catch { /* ignore */ }
+}
+
+async function loadInstalledAdapters() {
+  try {
+    installedAdapters = await api("/api/studio/models/hub/loras/installed");
+    updateTabCounts();
+    if (currentTab === "lora") renderBody();
+  } catch { /* ignore */ }
 }
 
 async function loadPictureCatalog(refresh = false) {
@@ -843,6 +1253,7 @@ export async function loadHub(refreshPicture = false) {
       if (currentTab === "lora") {
         loadLoras();
         loadLoraCatalog(false);
+        loadInstalledAdapters();
       }
     }
     wasBusy = isBusy;
@@ -862,7 +1273,7 @@ export function openModelHub(tab = "generation") {
   const view = ensureHubShell();
   if (!view) return;
   isOpen = true;
-  currentTab = tab || "generation";
+  currentTab = normalizeHubTab(tab);
   view.hidden = false;
   const panes = document.querySelector(".app-main > .panes");
   if (panes) panes.hidden = true;
@@ -870,10 +1281,14 @@ export function openModelHub(tab = "generation") {
   $("nav-models")?.classList.add("active");
   view.querySelectorAll(".mh-tab").forEach((b) => b.classList.toggle("active", b.dataset.tab === currentTab));
   loadHub(false);
-  if (currentTab === "picture" && !pictureData) loadPictureCatalog(false);
   if (currentTab === "lora") {
     loadLoras();
     loadLoraCatalog(false);
+    loadInstalledAdapters();
+  } else if (currentTab === "engines") {
+    loadCatalogState();
+  } else if (currentTab === "storage") {
+    loadStorageBreakdown();
   }
 }
 

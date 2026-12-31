@@ -86,11 +86,33 @@
     cleanCacheBtn: $("cleanCacheBtn"),
     exportDiagBtn: $("exportDiagBtn"),
     quitBtn: $("quitBtn"),
+    hwGpu: $("hwGpu"),
+    hwVram: $("hwVram"),
+    hwRam: $("hwRam"),
+    hwCuda: $("hwCuda"),
+    hwDisk: $("hwDisk"),
+    hwRec: $("hwRec"),
+    hwReason: $("hwReason"),
+    applyRecommendedBtn: $("applyRecommendedBtn"),
+    recommendedSummaryBadge: $("recommendedSummaryBadge"),
+    adoptModelsBtn: $("adoptModelsBtn"),
+    adoptFeedback: $("adoptFeedback"),
+    networkBanner: $("networkBanner"),
+    partialsDetails: $("partialsDetails"),
+    partialsSummary: $("partialsSummary"),
+    partialsList: $("partialsList"),
+    manualDownloadsDetails: $("manualDownloadsDetails"),
+    manualSummary: $("manualSummary"),
+    manualList: $("manualList"),
   };
 
   let currentState = null;
   let pendingAppUpdate = null;
   let deferredSeq = 0;
+  let lastNetProbe = null;
+  let autoProbedOnce = false;
+  let launchLogOpen = true;
+  let launchPollTimer = null;
 
   function renderAppUpdateInfo(info, showNotice) {
     pendingAppUpdate = info && info.update_available ? info : null;
@@ -146,12 +168,37 @@
   let launchTicker = null;
   let launchState = null;
 
+  function stopLaunchPoll() {
+    if (launchPollTimer) {
+      clearInterval(launchPollTimer);
+      launchPollTimer = null;
+    }
+  }
+
+  function ensureLaunchPoll() {
+    if (!invoke || launchPollTimer) return;
+    launchPollTimer = setInterval(async () => {
+      try {
+        const st = await invoke("get_launch_status");
+        if (st && st.phase && st.phase !== "idle") {
+          applyLaunchProgress(st);
+          if (st.phase !== "booting") stopLaunchPoll();
+        } else {
+          stopLaunchPoll();
+        }
+      } catch {
+        stopLaunchPoll();
+      }
+    }, 1000);
+  }
+
   function stopLaunchTicker() {
     if (launchTicker) {
       clearInterval(launchTicker);
       launchTicker = null;
     }
     launchState = null;
+    stopLaunchPoll();
   }
 
   function renderLaunchNotice() {
@@ -198,9 +245,41 @@
     track.append(fill);
 
     ui.globalNotice.append(row, detail, track);
+
+    if (Array.isArray(launchState.steps) && launchState.steps.length > 0) {
+      const stepsRow = document.createElement("div");
+      stepsRow.className = "launch-steps";
+      for (const s of launchState.steps) {
+        const item = document.createElement("span");
+        item.className = `launch-step ${s.state || "pending"}`;
+        const mark = s.state === "done" ? "✓" : s.state === "active" ? "●" : s.state === "error" ? "✕" : "○";
+        item.textContent = `${mark} ${s.label}`;
+        stepsRow.append(item);
+      }
+      ui.globalNotice.append(stepsRow);
+    }
+
+    if (Array.isArray(launchState.logLines)) {
+      const det = document.createElement("details");
+      det.className = "launch-log-details";
+      det.open = launchLogOpen;
+      det.addEventListener("toggle", () => {
+        launchLogOpen = det.open;
+      });
+      const sum = document.createElement("summary");
+      sum.textContent = t("launch.logTitle");
+      const pre = document.createElement("pre");
+      pre.className = "launch-log-box";
+      pre.textContent = launchState.logLines.length > 0
+        ? launchState.logLines.join("\n")
+        : t("launch.logEmpty");
+      det.append(sum, pre);
+      ui.globalNotice.append(det);
+      pre.scrollTop = pre.scrollHeight;
+    }
   }
 
-  function setLaunchProgress(percent, title, detail, etaDeadlineMs) {
+  function setLaunchProgress(percent, title, detail, etaDeadlineMs, steps, logLines) {
     const nextDeadline = typeof etaDeadlineMs === "number" && etaDeadlineMs > 0 ? etaDeadlineMs : null;
     if (!launchState) {
       launchState = {
@@ -210,6 +289,8 @@
         title,
         detail,
         etaDeadlineMs: nextDeadline,
+        steps: Array.isArray(steps) ? steps : [],
+        logLines: Array.isArray(logLines) ? logLines : [],
       };
       launchTicker = setInterval(() => {
         if (!launchState) return;
@@ -227,8 +308,31 @@
       if (title) launchState.title = title;
       if (detail) launchState.detail = detail;
       if (etaDeadlineMs !== undefined) launchState.etaDeadlineMs = nextDeadline;
+      if (Array.isArray(steps)) launchState.steps = steps;
+      if (Array.isArray(logLines)) launchState.logLines = logLines;
     }
     renderLaunchNotice();
+  }
+
+  function renderLaunchErrorNotice(msg, logLines, foreignPort) {
+    stopLaunchTicker();
+    ui.globalNotice.className = "notice err";
+    ui.globalNotice.replaceChildren();
+    const head = document.createElement("div");
+    head.textContent = foreignPort || t("launch.failed", { err: msg });
+    ui.globalNotice.append(head);
+    if (Array.isArray(logLines) && logLines.length > 0) {
+      const det = document.createElement("details");
+      det.className = "launch-log-details";
+      det.open = true;
+      const sum = document.createElement("summary");
+      sum.textContent = t("launch.logTitle");
+      const pre = document.createElement("pre");
+      pre.className = "launch-log-box";
+      pre.textContent = logLines.join("\n");
+      det.append(sum, pre);
+      ui.globalNotice.append(det);
+    }
   }
 
   function setNotice(text, kind = "") {
@@ -270,6 +374,8 @@
       ui.setupSwitchModelsDirBtn,
       ui.setupOpenModelsDirBtn,
       ui.probeNetBtn,
+      ui.applyRecommendedBtn,
+      ui.adoptModelsBtn,
       ui.installEngineBtn,
       ui.installYue2Btn,
       ui.installModelsBtn,
@@ -442,6 +548,8 @@
     ui.closeToTrayInput.checked = Boolean(st.config?.close_to_tray);
 
     renderEngineAndCache(st);
+    renderHardware(st.hardware);
+    renderNetworkBanner(lastNetProbe, Boolean(st.config?.hf_mirror));
 
     const missing = chk.missing_items || [];
     if (missing.length === 0) {
@@ -462,6 +570,307 @@
     return false;
   }
 
+  function makeCopyButton(value) {
+    const btn = document.createElement("button");
+    btn.type = "button";
+    btn.className = "mini-btn";
+    btn.textContent = t("manual.copy");
+    btn.addEventListener("click", async () => {
+      try {
+        await navigator.clipboard.writeText(value);
+        btn.textContent = t("manual.copied");
+        setTimeout(() => { btn.textContent = t("manual.copy"); }, 1800);
+      } catch {
+        setNotice(String(value), "warn");
+      }
+    });
+    return btn;
+  }
+
+  function renderHardware(hw) {
+    if (!hw || !ui.hwGpu) return;
+    ui.hwGpu.textContent = hw.gpu_name || t("hw.none");
+    ui.hwGpu.title = hw.gpu_name || "";
+    ui.hwVram.textContent = hw.vram_gib != null ? `${hw.vram_gib.toFixed(1)} GB` : "--";
+    ui.hwRam.textContent = hw.ram_gib != null ? `${hw.ram_gib.toFixed(1)} GB` : "--";
+    ui.hwCuda.textContent = hw.cuda_available ? (hw.cuda_version ? `CUDA ${hw.cuda_version}` : "OK") : "--";
+    ui.hwDisk.textContent = hw.disk_free_gib != null ? `${hw.disk_free_gib.toFixed(1)} GB` : "--";
+    ui.hwRec.textContent = `Flash · ${hw.recommended_precision.toUpperCase()}`;
+    if (ui.hwReason) ui.hwReason.textContent = hw.reason || "";
+    if (ui.recommendedSummaryBadge) {
+      ui.recommendedSummaryBadge.textContent = t("hw.recSummary", { prec: hw.recommended_precision.toUpperCase() });
+    }
+  }
+
+  function renderNetworkBanner(probe, hfMirrorEnabled) {
+    if (!ui.networkBanner) return;
+    const banner = ui.networkBanner;
+    banner.replaceChildren();
+
+    if (!probe && !hfMirrorEnabled) {
+      banner.className = "notice hidden";
+      return;
+    }
+
+    if (probe?.proxy_failed) {
+      banner.className = "notice err";
+      const row = document.createElement("div");
+      row.className = "banner-row";
+      const msg = document.createElement("span");
+      msg.textContent = probe.summary;
+      row.append(msg);
+      banner.append(row);
+      if (probe.huggingface_error) {
+        const det = document.createElement("details");
+        det.className = "banner-details";
+        const sum = document.createElement("summary");
+        sum.textContent = t("net.proxyDetail");
+        const body = document.createElement("div");
+        body.textContent = probe.huggingface_error;
+        det.append(sum, body);
+        banner.append(det);
+      }
+      return;
+    }
+
+    if (hfMirrorEnabled) {
+      banner.className = "notice ok";
+      const row = document.createElement("div");
+      row.className = "banner-row";
+      const msg = document.createElement("span");
+      msg.textContent = t("net.mirrorActive");
+      const btn = document.createElement("button");
+      btn.type = "button";
+      btn.className = "mini-btn";
+      btn.textContent = t("net.disableMirror");
+      btn.addEventListener("click", () => toggleHfMirror(false));
+      row.append(msg, btn);
+      banner.append(row);
+      return;
+    }
+
+    if (probe?.diagnosis === "hf_blocked_mirror_ok") {
+      banner.className = "notice warn";
+      const row = document.createElement("div");
+      row.className = "banner-row";
+      const msg = document.createElement("span");
+      msg.textContent = probe.summary;
+      const btn = document.createElement("button");
+      btn.type = "button";
+      btn.className = "primary mini-btn";
+      btn.textContent = t("net.switchMirror");
+      btn.addEventListener("click", () => toggleHfMirror(true));
+      row.append(msg, btn);
+      banner.append(row);
+      if (probe.huggingface_error) {
+        const det = document.createElement("details");
+        det.className = "banner-details";
+        const sum = document.createElement("summary");
+        sum.textContent = t("net.proxyDetail");
+        const body = document.createElement("div");
+        body.textContent = probe.huggingface_error;
+        det.append(sum, body);
+        banner.append(det);
+      }
+      return;
+    }
+
+    if (probe?.diagnosis === "hf_blocked_mirror_down") {
+      banner.className = "notice err";
+      banner.textContent = probe.summary;
+      const reason = [probe.huggingface_error, probe.hf_mirror_error].filter(Boolean).join(" | ");
+      if (reason) {
+        const det = document.createElement("details");
+        det.className = "banner-details";
+        const sum = document.createElement("summary");
+        sum.textContent = t("net.proxyDetail");
+        const body = document.createElement("div");
+        body.textContent = reason;
+        det.append(sum, body);
+        banner.append(det);
+      }
+      return;
+    }
+
+    banner.className = "notice hidden";
+  }
+
+  async function toggleHfMirror(enabled) {
+    if (!invoke) return;
+    setBusy(true);
+    try {
+      const st = await invoke("update_settings", { patch: { hf_mirror: enabled } });
+      renderState(st);
+      setNotice(enabled ? t("net.mirrorSwitched") : t("net.mirrorDisabled"), "ok");
+    } catch (err) {
+      setNotice(t("settings.saveFailed", { err: String(err) }), "err");
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  async function refreshResilienceLists() {
+    if (!invoke) return;
+    try {
+      const [partials, manuals] = await Promise.all([
+        invoke("list_partial_files").catch(() => []),
+        invoke("list_manual_downloads").catch(() => []),
+      ]);
+      if (ui.partialsSummary) {
+        ui.partialsSummary.textContent = `${t("partials.title")} (${partials.length})`;
+      }
+      if (ui.partialsList) {
+        ui.partialsList.replaceChildren();
+        if (!partials.length) {
+          const empty = document.createElement("div");
+          empty.className = "check-desc";
+          empty.textContent = t("partials.empty");
+          ui.partialsList.append(empty);
+        } else {
+          for (const p of partials) {
+            const box = document.createElement("div");
+            box.className = "resilience-item";
+            const head = document.createElement("div");
+            head.className = "banner-row";
+            const lbl = document.createElement("strong");
+            lbl.textContent = p.label;
+            const sz = document.createElement("span");
+            sz.className = "check-desc";
+            sz.textContent = p.expected_bytes
+              ? `${fmtBytes(p.bytes)} / ${fmtBytes(p.expected_bytes)}`
+              : fmtBytes(p.bytes);
+            head.append(lbl, sz);
+            const pathEl = document.createElement("code");
+            pathEl.style.fontSize = "11px";
+            pathEl.style.wordBreak = "break-all";
+            pathEl.textContent = p.path;
+            const acts = document.createElement("div");
+            acts.className = "row";
+            if (p.resume_kind === "engine") {
+              const rBtn = document.createElement("button");
+              rBtn.type = "button";
+              rBtn.className = "primary mini-btn";
+              rBtn.textContent = t("partials.resume");
+              rBtn.addEventListener("click", () => ui.installEngineBtn?.click());
+              acts.append(rBtn);
+            }
+            const dBtn = document.createElement("button");
+            dBtn.type = "button";
+            dBtn.className = "danger mini-btn";
+            dBtn.textContent = t("partials.discard");
+            dBtn.addEventListener("click", async () => {
+              try {
+                const freed = await invoke("discard_partial_file", { path: p.path });
+                setNotice(t("partials.discarded", { file: p.label, size: fmtBytes(freed) }), "ok");
+                refreshResilienceLists();
+              } catch (err) {
+                setNotice(String(err), "err");
+              }
+            });
+            acts.append(dBtn);
+            box.append(head, pathEl, acts);
+            ui.partialsList.append(box);
+          }
+        }
+      }
+
+      const missingManuals = manuals.filter((m) => !m.installed);
+      if (ui.manualSummary) {
+        ui.manualSummary.textContent = `${t("manual.title")} (${missingManuals.length})`;
+      }
+      if (ui.manualList) {
+        ui.manualList.replaceChildren();
+        if (!missingManuals.length) {
+          const empty = document.createElement("div");
+          empty.className = "check-desc";
+          empty.textContent = t("manual.empty");
+          ui.manualList.append(empty);
+        } else {
+          for (const m of missingManuals) {
+            const box = document.createElement("div");
+            box.className = "resilience-item";
+            const head = document.createElement("div");
+            head.className = "banner-row";
+            const title = document.createElement("strong");
+            title.textContent = m.label;
+            const meta = document.createElement("span");
+            meta.className = "check-desc";
+            meta.textContent = m.bytes != null ? `${m.bytes.toLocaleString()} bytes` : m.filename;
+            head.append(title, meta);
+            box.append(head);
+
+            const kvUrl = document.createElement("div");
+            kvUrl.className = "resilience-kv";
+            const cUrl = document.createElement("code");
+            cUrl.textContent = m.url;
+            kvUrl.append(cUrl, makeCopyButton(m.url));
+            box.append(kvUrl);
+
+            if (m.mirror_url) {
+              const kvM = document.createElement("div");
+              kvM.className = "resilience-kv";
+              const cM = document.createElement("code");
+              cM.textContent = `Mirror: ${m.mirror_url}`;
+              kvM.append(cM, makeCopyButton(m.mirror_url));
+              box.append(kvM);
+            }
+
+            const kvPath = document.createElement("div");
+            kvPath.className = "resilience-kv";
+            const cPath = document.createElement("code");
+            cPath.textContent = `${t("manual.target")}: ${m.target_path}`;
+            kvPath.append(cPath, makeCopyButton(m.target_path));
+            box.append(kvPath);
+
+            const kvHash = document.createElement("div");
+            kvHash.className = "resilience-kv";
+            const cHash = document.createElement("code");
+            cHash.textContent = m.sha256 ? `SHA-256: ${m.sha256}` : t("manual.noHash");
+            kvHash.append(cHash);
+            if (m.sha256) kvHash.append(makeCopyButton(m.sha256));
+            box.append(kvHash);
+
+            ui.manualList.append(box);
+          }
+        }
+      }
+    } catch {
+      /* ignore */
+    }
+  }
+
+  function renderAdoptFeedback(report) {
+    if (!ui.adoptFeedback) return;
+    ui.adoptFeedback.replaceChildren();
+    ui.adoptFeedback.classList.remove("hidden");
+    const summary = document.createElement("div");
+    summary.className = report.refused?.length ? "notice warn" : "notice ok";
+    summary.textContent = t("adopt.summary", {
+      adopted: report.adopted?.length || 0,
+      skipped: report.skipped_existing?.length || 0,
+      refused: report.refused?.length || 0,
+    });
+    ui.adoptFeedback.append(summary);
+    for (const a of report.adopted || []) {
+      const row = document.createElement("div");
+      row.className = "check-desc";
+      row.style.color = "var(--ok)";
+      row.textContent = `✓ ${a}`;
+      ui.adoptFeedback.append(row);
+    }
+    for (const r of report.refused || []) {
+      const row = document.createElement("div");
+      row.className = "resilience-item";
+      const head = document.createElement("strong");
+      head.textContent = `✕ ${r.file} (${r.kind})`;
+      const reason = document.createElement("div");
+      reason.className = "check-desc";
+      reason.textContent = r.reason;
+      row.append(head, reason);
+      ui.adoptFeedback.append(row);
+    }
+  }
+
   function applyLaunchProgress(p) {
     if (!p) return;
     if (p.phase === "ready") {
@@ -472,13 +881,20 @@
       return;
     }
     if (p.phase === "error") {
-      stopLaunchTicker();
       ui.launchBtn.textContent = currentState?.is_ui_running ? t("btn.return") : t("btn.launch");
-      setNotice(t("launch.failed", { err: String(p.detail || p.title || "") }), "err");
+      renderLaunchErrorNotice(String(p.detail || p.title || ""), p.log_lines, p.foreign_port);
       return;
     }
     if (typeof p.percent === "number") {
-      setLaunchProgress(p.percent, p.title || t("launch.startingFallback"), p.detail || "", p.eta_deadline_ms ?? null);
+      setLaunchProgress(
+        p.percent,
+        p.title || t("launch.startingFallback"),
+        p.detail || "",
+        p.eta_deadline_ms ?? null,
+        p.steps,
+        p.log_lines
+      );
+      ensureLaunchPoll();
       if (p.ui_url) {
         if (currentState) currentState.is_ui_running = true;
         ui.launchBtn.textContent = t("btn.return");
@@ -543,13 +959,75 @@
   ui.launchBtn.addEventListener("click", tryLaunch);
   ui.quitBtn.addEventListener("click", () => invoke?.("quit_and_release_vram"));
 
+  ui.applyRecommendedBtn?.addEventListener("click", async () => {
+    const hw = currentState?.hardware;
+    if (!invoke || !hw) return;
+    setBusy(true);
+    try {
+      const st = await invoke("update_settings", {
+        patch: {
+          launch_mode: "manual",
+          lm_precision: hw.recommended_precision,
+          low_vram: Boolean(hw.recommended_low_vram),
+        },
+      });
+      if (ui.precisionSelect) ui.precisionSelect.value = hw.recommended_precision;
+      renderState(st);
+      setNotice(t("hw.applied", { prec: hw.recommended_precision.toUpperCase() }), "ok");
+    } catch (err) {
+      setNotice(t("settings.saveFailed", { err: String(err) }), "err");
+    } finally {
+      setBusy(false);
+    }
+  });
+
+  ui.adoptModelsBtn?.addEventListener("click", async () => {
+    if (!invoke || !dialogOpen) return;
+    const selected = await dialogOpen({
+      directory: true,
+      multiple: false,
+      title: t("adopt.dialogTitle"),
+    });
+    if (typeof selected !== "string" || !selected) return;
+    setBusy(true);
+    setNotice(t("adopt.scanning"), "loading");
+    try {
+      const report = await invoke("adopt_models_from_dir", { path: selected });
+      renderAdoptFeedback(report);
+      const st = await invoke("get_bootstrap_state");
+      renderState(st);
+      refreshResilienceLists();
+      setNotice(
+        t("adopt.summary", {
+          adopted: report.adopted?.length || 0,
+          skipped: report.skipped_existing?.length || 0,
+          refused: report.refused?.length || 0,
+        }),
+        report.refused?.length ? "warn" : "ok"
+      );
+    } catch (err) {
+      setNotice(t("adopt.failed", { err: String(err) }), "err");
+    } finally {
+      setBusy(false);
+    }
+  });
+
+  ui.partialsDetails?.addEventListener("toggle", () => {
+    if (ui.partialsDetails.open) refreshResilienceLists();
+  });
+  ui.manualDownloadsDetails?.addEventListener("toggle", () => {
+    if (ui.manualDownloadsDetails.open) refreshResilienceLists();
+  });
+
   ui.probeNetBtn.addEventListener("click", async () => {
     if (!invoke) return;
     setBusy(true);
     setNotice(t("net.probing"), "loading");
     try {
       const res = await invoke("probe_network");
-      setNotice(res.summary, "ok");
+      lastNetProbe = res;
+      renderNetworkBanner(res, Boolean(currentState?.config?.hf_mirror));
+      setNotice(res.summary, res.proxy_failed ? "err" : res.diagnosis === "ok" ? "ok" : "warn");
     } catch (err) {
       setNotice(t("net.failed", { err: String(err) }), "err");
     } finally {
@@ -1031,6 +1509,16 @@
       const st = await invoke("get_bootstrap_state");
       const ready = renderState(st);
       refreshDeferredState();
+      refreshResilienceLists();
+      if (!ready && !autoProbedOnce) {
+        autoProbedOnce = true;
+        invoke("probe_network")
+          .then((res) => {
+            lastNetProbe = res;
+            renderNetworkBanner(res, Boolean(currentState?.config?.hf_mirror));
+          })
+          .catch(() => {});
+      }
       const launchSt = await invoke("get_launch_status").catch(() => null);
       if (launchSt && launchSt.phase && launchSt.phase !== "idle") {
         applyLaunchProgress(launchSt);

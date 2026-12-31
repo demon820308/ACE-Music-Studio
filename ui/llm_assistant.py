@@ -956,6 +956,65 @@ def format_lyrics_for_model(out_dir: Path, lyrics: str, target_model: str = "fla
     return {"ok": True, "lyrics": out, "model": prof["model"]}
 
 
+def _sanitize_pronunciation_rules(raw_rules, lyrics: str, existing_keys: set[str]) -> list[dict]:
+    if not isinstance(raw_rules, list):
+        return []
+    plain = re.sub(r"\[[^\]]*\]", "", lyrics or "")
+    seen = set(existing_keys or ())
+    out = []
+    for item in raw_rules:
+        if not isinstance(item, dict):
+            continue
+        src = str(item.get("from") or "").strip()
+        dst = str(item.get("to") or "").strip()
+        reason = str(item.get("reason") or "").strip()[:40]
+        if not src or not dst or src == dst or len(src) != len(dst):
+            continue
+        if not (1 <= len(src) <= 6) or "[" in src or "]" in src or "\n" in src or "\r" in src:
+            continue
+        if src not in plain or src in seen:
+            continue
+        seen.add(src)
+        out.append({"from": src, "to": dst, "reason": reason})
+        if len(out) >= 30:
+            break
+    return out
+
+
+def suggest_pronunciation_rules(out_dir: Path, lyrics: str, existing_keys=None) -> dict:
+    src = (lyrics or "").strip()
+    if not src:
+        raise ValueError("请先输入或上传歌词")
+    if len(src) > 8000:
+        raise ValueError("歌词过长，请精简至 8000 字符以内")
+    prof = get_active_profile(out_dir)
+    if not prof:
+        raise RuntimeError("尚未配置 AI 辅助模型")
+
+    existing = {str(k).strip() for k in (existing_keys or []) if str(k).strip()}
+    sys_prompt = (
+        "You are a Mandarin pronunciation checker for AI singing models (YuE2 / ACE Music Flash). "
+        "Identify Chinese polyphone words (多音字词) and rare/literary characters (生僻字/古风词) "
+        "in the given lyrics that a singing model might mispronounce.\n"
+        "STRICT RULES:\n"
+        "1. Return 2-4 character word phrases whenever possible (avoid single characters so other contexts are not broken).\n"
+        "2. Replace ONLY the risky character(s) with common single-pronunciation homophones of the EXACT same tone and syllable.\n"
+        "3. Keep `from` and `to` the EXACT same character length.\n"
+        "4. Skip section tags like [Verse], [Chorus], and skip any phrase already in the existing rules list.\n"
+        "5. Do NOT include ordinary words the model already sings clearly.\n"
+        'Return ONLY valid JSON: {"rules": [{"from": "重逢", "to": "虫逢", "reason": "重读chóng"}]}. '
+        'If none are needed, return {"rules": []}.'
+    )
+    user_msg = src
+    if existing:
+        sample = "、".join(sorted(existing)[:80])
+        user_msg = f"{src}\n\n已存在规则（请勿重复返回）：{sample}"
+    raw = _chat_completion(prof, sys_prompt, user_msg, max_tokens=1024, timeout=60, temperature=0.2)
+    parsed = extract_json_object(raw)
+    rules = _sanitize_pronunciation_rules(parsed.get("rules"), src, existing)
+    return {"ok": True, "rules": rules, "model": prof["model"]}
+
+
 def optimize_prompts(
     out_dir: Path,
     caption: str = "",

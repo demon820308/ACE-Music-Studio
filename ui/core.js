@@ -22,7 +22,7 @@ export const state = {
   playFormat: "mp3",
   pendingSeek: null,
   detailLyrics: { sessionId: null, raw: "", duration: 0, lines: [], activeIdx: -1 },
-  lyricCoverOverride: null,
+  heroMode: null,
   reference: null,
   runningId: null,
   isRunning: false,

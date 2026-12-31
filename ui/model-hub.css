@@ -512,3 +512,154 @@
   background: var(--err, #ef4444);
   filter: brightness(1.08);
 }
+
+.mh-resilience {
+  margin: 10px 0 6px;
+  border: 1px solid rgba(255, 255, 255, 0.1);
+  border-radius: 10px;
+  background: rgba(0, 0, 0, 0.22);
+  padding: 8px 12px;
+}
+.mh-resilience summary {
+  cursor: pointer;
+  font-size: 12.5px;
+  font-weight: 500;
+  color: rgba(255, 255, 255, 0.8);
+}
+.mh-resilience-inner {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  margin-top: 10px;
+}
+.mh-adopt-row {
+  display: flex;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+.mh-adopt-row input[type="text"] {
+  flex: 1;
+  min-width: 240px;
+  padding: 6px 10px;
+  border-radius: 8px;
+  border: 1px solid rgba(255, 255, 255, 0.14);
+  background: rgba(0, 0, 0, 0.35);
+  color: #fff;
+  font-size: 12px;
+}
+.mh-resilience-title {
+  margin: 4px 0 0;
+  font-size: 12px;
+  color: rgba(255, 255, 255, 0.72);
+}
+.mh-resilience-list {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+.mh-resilience-item {
+  border: 1px solid rgba(255, 255, 255, 0.08);
+  border-radius: 8px;
+  padding: 8px 10px;
+  background: rgba(0, 0, 0, 0.28);
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+  font-size: 12px;
+}
+.mh-resilience-kv {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+.mh-resilience-code {
+  flex: 1;
+  min-width: 0;
+  word-break: break-all;
+  font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+  font-size: 11px;
+  color: rgba(255, 255, 255, 0.78);
+}
+.mh-resilience-ok {
+  font-size: 12px;
+  color: #6ee7b7;
+}
+.mh-resilience-err {
+  font-size: 12px;
+  color: #fca5a5;
+}
+.mh-mini-btn {
+  padding: 3px 8px;
+  font-size: 11px;
+}
+
+.mh-advanced-details {
+  margin-top: 8px;
+  border: 1px dashed rgba(255, 255, 255, 0.14);
+  border-radius: 10px;
+  padding: 6px 10px;
+  background: rgba(0, 0, 0, 0.16);
+}
+.mh-advanced-details summary {
+  cursor: pointer;
+  font-size: 12px;
+  color: rgba(255, 255, 255, 0.72);
+  user-select: none;
+}
+.mh-advanced-details[open] summary {
+  margin-bottom: 8px;
+}
+.mh-role-pill {
+  font-size: 10.5px;
+  padding: 1px 6px;
+  border-radius: 999px;
+  background: rgba(148, 168, 255, 0.14);
+  color: #b7c6ff;
+  font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+}
+.mh-shared-pill {
+  font-size: 10.5px;
+  padding: 1px 6px;
+  border-radius: 999px;
+  background: rgba(245, 158, 11, 0.16);
+  color: #fcd34d;
+}
+.mh-storage-bars {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+.mh-storage-row {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  padding: 10px 12px;
+  border-radius: 12px;
+  border: 1px solid rgba(255, 255, 255, 0.08);
+  background: var(--bg-lite, #1d1d1d);
+}
+.mh-storage-row-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  font-size: 12.5px;
+}
+.mh-storage-bar-track {
+  height: 6px;
+  border-radius: 999px;
+  background: rgba(255, 255, 255, 0.08);
+  overflow: hidden;
+}
+.mh-storage-bar-fill {
+  height: 100%;
+  border-radius: 999px;
+  background: linear-gradient(90deg, var(--main, #2950ff), var(--main-light, #94a8ff));
+}
+.mh-catalog-changes {
+  margin: 6px 0 0;
+  padding-left: 18px;
+  font-size: 12px;
+  color: rgba(255, 255, 255, 0.82);
+}

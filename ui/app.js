@@ -11,6 +11,7 @@ import "/retake-studio.js";
 import "/rewrite.js";
 import { initImmersivePlayer } from "/immersive-player.js";
 import { openModelHub, closeModelHub } from "/model-hub.js";
+import { initCreativeTools } from "/studio-creative.js";
 
 $("nav-models")?.addEventListener("click", () => openModelHub("generation"));
 $("nav-create")?.addEventListener("click", () => closeModelHub());
@@ -74,6 +75,7 @@ document.querySelectorAll(".box-resize-handle").forEach((handle) => {
 (async () => {
   await initI18n();
   setSeedMode(state.seedMode, { preserveInput: true });
+  initCreativeTools();
   initImmersivePlayer();
   const langSelect = $("ui-lang-select");
   if (langSelect) {

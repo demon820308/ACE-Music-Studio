@@ -1,12 +1,14 @@
 import { state, $, activeModel, MODEL_LABELS, supportsReference, isEngineSleeping, startEngineBootPoll, showError, fmtTime, SOURCE_LABEL, closeAllModals, closeModal, onModalClose, openModal, api, SONG_DRAG_TYPE, isWholeSongModel, supportsStreaming, showDialog, toast } from "/core.js";
 import { t } from "/i18n.js";
 import { syncYue2CoverState, openSettingsModal, refreshStatus, optimizeHighQualityAndRestart } from "/settings.js";
-import { applyMashupSelection, openScoreUploadModal, renderMashupChips, openMediaSongModal, handleScoreUploadFile, analyzeAbcMeters, normalizeAbcMeters } from "/score-tools.js";
+import { applyMashupSelection, openScoreUploadModal, renderMashupChips, openMediaSongModal, handleScoreUploadFile, analyzeAbcMeters, normalizeAbcMeters, checkAbcScore, fixAbcScore, formatScoreProblemText, openMatchSectionsModal } from "/score-tools.js";
 import { openRecordModal, makeWaveBars, openKeyboardModal } from "/audio-tools.js";
 import { loadLibrary } from "/library.js";
 import { openDetail } from "/player-detail.js";
 import { runInspireLlmWrite, applyLlmExpansion, buildInspireContext, pushLyricsUndo } from "/llm.js";
 import { decodeLyricsBuffer, convertLyricsToModelFormat } from "/lyrics-format.js";
+import { applyDurationModeToPayload, setDurationMode } from "/studio-creative.js";
+import { YUE2_PRON_STORAGE_KEY, YUE2_BUILTIN_PRON_MAP, parseYue2PronRules, applyYue2PronunciationMap, scanPolyphoneContexts, appendYue2PronRules } from "/yue2-pron.js";
 
 // --- Mode & Composer ---
 function syncCoverStyleUI() {
@@ -1161,6 +1163,8 @@ $("btn-reset-form").onclick = () => {
   $("caption").value = "";
   $("lyrics").value = "";
   $("duration").value = "";
+  $("max_duration").value = "";
+  setDurationMode("auto");
   $("bpm").value = "";
   $("keyscale").value = "";
   $("seed").value = "";
@@ -1209,6 +1213,34 @@ export function renderRefCardVisuals(ref) {
       meterWarn.hidden = true;
     }
   }
+  const matchBtn = $("btn-match-sections");
+  if (matchBtn) {
+    matchBtn.hidden = Boolean(ref.direct || !ref.abc || !ref.id);
+  }
+  const checkWarn = $("ref-score-check-warn");
+  if (checkWarn) {
+    if (ref.direct || !ref.abc) {
+      ref._scoreProblem = null;
+      checkWarn.hidden = true;
+    } else {
+      const checkSeq = (ref._scoreCheckSeq = (ref._scoreCheckSeq || 0) + 1);
+      checkAbcScore(ref.abc).then((problem) => {
+        if (state.reference !== ref || ref._scoreCheckSeq !== checkSeq) return;
+        ref._scoreProblem = problem;
+        if (!problem) {
+          checkWarn.hidden = true;
+          return;
+        }
+        checkWarn.hidden = false;
+        if ($("ref-score-check-text")) $("ref-score-check-text").textContent = formatScoreProblemText(problem);
+        const fixBtn = $("btn-ref-fix-score");
+        if (fixBtn) {
+          fixBtn.hidden = !problem.fixable;
+          if (problem.fixable) fixBtn.textContent = t("score.fixBtn");
+        }
+      });
+    }
+  }
 }
 
 if ($("btn-ref-normalize-meter")) {
@@ -1223,6 +1255,65 @@ if ($("btn-ref-normalize-meter")) {
   };
 }
 
+if ($("btn-ref-fix-score")) {
+  $("btn-ref-fix-score").onclick = async () => {
+    const ref = state.reference;
+    const prob = ref?._scoreProblem;
+    if (!ref || ref.direct || !ref.abc || !prob?.fixable) return;
+    try {
+      const res = await fixAbcScore(ref.abc, prob.code);
+      if (!res?.abc || state.reference !== ref) return;
+      ref.abc = res.abc;
+      ref._scoreProblem = null;
+      renderRefCardVisuals(ref);
+      const msg = prob.code === "header_missing"
+        ? t("score.fixedHeader", { fields: (res.added || []).join(" ") })
+        : t("score.fixedColons", { count: res.removed || 0 });
+      toast(msg, "ok");
+    } catch (err) {
+      showError(err.message);
+    }
+  };
+}
+
+if ($("btn-match-sections")) {
+  $("btn-match-sections").onclick = async () => {
+    const ref = state.reference;
+    const lyricsEl = $("lyrics");
+    const lyrics = lyricsEl?.value || "";
+    if (!ref || ref.direct || !ref.abc || !ref.id) return;
+    if (!lyrics.trim()) {
+      showError(t("score.matchEmptyLyrics"));
+      return;
+    }
+    const btn = $("btn-match-sections");
+    btn.disabled = true;
+    try {
+      const res = await runStudioTask(
+        "/api/studio/score/match-sections",
+        { abc: ref.abc, lyrics, song_id: ref.id, async: true },
+        { fallbackLabel: t("score.matchProgress") },
+      );
+      const proposal = res?.proposal;
+      if (!proposal) return;
+      if (proposal.unchanged) {
+        toast(t("score.matchSectionsUnchanged"), "ok");
+        return;
+      }
+      openMatchSectionsModal(proposal, (newLyrics) => {
+        if (!lyricsEl) return;
+        pushLyricsUndo(lyricsEl.value);
+        lyricsEl.value = newLyrics;
+        lyricsEl.dispatchEvent(new Event("input", { bubbles: true }));
+      });
+    } catch (err) {
+      showError(err.message);
+    } finally {
+      btn.disabled = false;
+    }
+  };
+}
+
 export function clearReference() {
   state.reference = null;
   state.mashupRefs = [];
@@ -1230,6 +1321,8 @@ export function clearReference() {
   $("ref-active").hidden = true;
   $("ref-shift-row").hidden = true;
   if ($("ref-meter-warn")) $("ref-meter-warn").hidden = true;
+  if ($("ref-score-check-warn")) $("ref-score-check-warn").hidden = true;
+  if ($("btn-match-sections")) $("btn-match-sections").hidden = true;
   $("cover-dropzone").hidden = false;
   $("ref-shift").value = "0";
   renderRefCardVisuals(null);
@@ -2537,6 +2630,7 @@ $("btn-plan-clear").onclick = () => {
   $("timesignature").value = "";
   $("duration").value = "";
   $("max_duration").value = "";
+  setDurationMode("auto");
   $("bpm").value = "";
   $("keyscale").value = "";
 };
@@ -2776,6 +2870,212 @@ try {
   syncSamplingPresetUI();
 }
 
+function syncYue2PronSubtitle() {
+  const sub = $("yue2-pron-subtitle");
+  if (!sub) return;
+  const enabled = $("yue2-pron-enabled")?.checked ?? true;
+  if (!enabled) {
+    sub.textContent = t("yue2Pron.stateOff");
+    return;
+  }
+  const customCount = Object.keys(parseYue2PronRules($("yue2-pron-custom")?.value || "")).length;
+  sub.textContent = customCount > 0 ? `${t("yue2Pron.stateOn")} · +${customCount}` : t("yue2Pron.stateOn");
+}
+
+function saveYue2PronState() {
+  try {
+    localStorage.setItem(YUE2_PRON_STORAGE_KEY, JSON.stringify({
+      enabled: $("yue2-pron-enabled")?.checked ?? true,
+      custom: $("yue2-pron-custom")?.value || "",
+    }));
+  } catch { /* ignore storage quota errors */ }
+  syncYue2PronSubtitle();
+}
+
+try {
+  const saved = JSON.parse(localStorage.getItem(YUE2_PRON_STORAGE_KEY) || "null");
+  if (saved && typeof saved === "object") {
+    if ($("yue2-pron-enabled") && typeof saved.enabled === "boolean") $("yue2-pron-enabled").checked = saved.enabled;
+    if ($("yue2-pron-custom") && typeof saved.custom === "string") $("yue2-pron-custom").value = saved.custom;
+  }
+} catch { /* ignore corrupt storage */ }
+$("yue2-pron-enabled")?.addEventListener("change", saveYue2PronState);
+$("yue2-pron-custom")?.addEventListener("input", saveYue2PronState);
+window.addEventListener("acemusic:locale-changed", syncYue2PronSubtitle);
+syncYue2PronSubtitle();
+
+function renderYue2PronScanResults(showEmptyNotice = false) {
+  const box = $("yue2-pron-scan-results");
+  if (!box) return;
+  const lyrics = $("lyrics")?.value || "";
+  const customEl = $("yue2-pron-custom");
+  const items = scanPolyphoneContexts(lyrics, customEl?.value || "");
+  box.textContent = "";
+  if (!items.length) {
+    box.hidden = true;
+    if (showEmptyNotice) toast(t("yue2Pron.scanEmpty"), "ok");
+    return;
+  }
+  const frag = document.createDocumentFragment();
+  for (const item of items) {
+    const row = document.createElement("div");
+    row.className = "pron-scan-item";
+    const wordEl = document.createElement("span");
+    wordEl.className = "pron-scan-word";
+    wordEl.textContent = item.word;
+    const chips = document.createElement("span");
+    chips.className = "pron-scan-chips";
+    for (const cand of item.candidates) {
+      const btn = document.createElement("button");
+      btn.type = "button";
+      btn.className = "pron-chip";
+      btn.textContent = `${cand.replacement} (${cand.py})`;
+      btn.addEventListener("click", () => {
+        if (!customEl) return;
+        customEl.value = appendYue2PronRules(customEl.value, [{ from: item.word, to: cand.replacement }]).text;
+        saveYue2PronState();
+        renderYue2PronScanResults(false);
+      });
+      chips.appendChild(btn);
+    }
+    row.append(wordEl, chips);
+    frag.appendChild(row);
+  }
+  box.appendChild(frag);
+  box.hidden = false;
+}
+
+$("btn-yue2-pron-scan")?.addEventListener("click", () => {
+  if (!($("lyrics")?.value || "").trim()) {
+    toast(t("yue2Pron.needLyrics"), "warn");
+    return;
+  }
+  renderYue2PronScanResults(true);
+});
+
+$("btn-yue2-pron-ai")?.addEventListener("click", async () => {
+  const btn = $("btn-yue2-pron-ai");
+  const lyrics = ($("lyrics")?.value || "").trim();
+  if (!lyrics) {
+    toast(t("yue2Pron.needLyrics"), "warn");
+    return;
+  }
+  if (!state.llmConfig?.activeProfileId) {
+    toast(t("yue2Pron.needLlm"), "warn");
+    return;
+  }
+  const customEl = $("yue2-pron-custom");
+  const existingKeys = Object.keys({ ...YUE2_BUILTIN_PRON_MAP, ...parseYue2PronRules(customEl?.value || "") });
+  if (btn) {
+    btn.disabled = true;
+    btn.textContent = t("yue2Pron.aiRunning");
+  }
+  try {
+    const res = await api("/api/studio/llm/pronunciation-rules", { lyrics, existingKeys });
+    const rules = Array.isArray(res?.rules) ? res.rules : [];
+    if (!rules.length) {
+      toast(t("yue2Pron.aiEmpty"), "ok");
+      return;
+    }
+    if (customEl) {
+      customEl.value = appendYue2PronRules(customEl.value, rules).text;
+      saveYue2PronState();
+      if ($("yue2-pron-scan-results") && !$("yue2-pron-scan-results").hidden) {
+        renderYue2PronScanResults(false);
+      }
+    }
+    toast(t("yue2Pron.aiAdded", { count: rules.length }), "ok");
+  } catch (err) {
+    toast(err.message || t("yue2Pron.aiFailed"), "err");
+  } finally {
+    if (btn) {
+      btn.disabled = false;
+      btn.textContent = t("yue2Pron.aiBtn");
+    }
+  }
+});
+
+function parseAbcMeterQuarters(raw) {
+  const s = String(raw || "").trim();
+  if (!s) return null;
+  if (s === "C") return 4;
+  if (s === "C|") return 2;
+  const m = s.match(/^(\d+)\s*\/\s*(\d+)$/);
+  if (!m) return null;
+  const num = Number(m[1]);
+  const den = Number(m[2]);
+  return num > 0 && den > 0 ? (num * 4) / den : null;
+}
+
+function estimateAbcDurationSeconds(abc) {
+  if (!abc || typeof abc !== "string") return 0;
+  let bpm = 120;
+  let meterQ = 4;
+  let inBody = false;
+  let primaryVoice = null;
+  let curVoice = null;
+  let totalQuarters = 0;
+
+  for (const rawLine of abc.split(/\r?\n/)) {
+    const line = rawLine.trim();
+    if (!line || line.startsWith("%")) continue;
+    if (!inBody) {
+      if (/^Q:/i.test(line)) {
+        const q = line.slice(2).trim();
+        const mFrac = q.match(/(\d+)\s*\/\s*(\d+)\s*=\s*(\d+(?:\.\d+)?)/);
+        const mNum = !mFrac ? q.match(/^(\d+(?:\.\d+)?)/) : null;
+        if (mFrac) {
+          const unit = Number(mFrac[1]) / Number(mFrac[2]);
+          const val = Number(mFrac[3]);
+          if (unit > 0 && val > 0) bpm = val * (unit / 0.25);
+        } else if (mNum) {
+          const val = Number(mNum[1]);
+          if (val > 0) bpm = val;
+        }
+      } else if (/^M:/i.test(line)) {
+        const parsed = parseAbcMeterQuarters(line.slice(2));
+        if (parsed) meterQ = parsed;
+      } else if (/^K:/i.test(line)) {
+        inBody = true;
+      }
+      continue;
+    }
+    if (/^M:/i.test(line)) {
+      const parsed = parseAbcMeterQuarters(line.slice(2));
+      if (parsed) meterQ = parsed;
+      continue;
+    }
+    if (/^V:/i.test(line)) {
+      const id = line.slice(2).trim().split(/\s+/)[0] || "";
+      if (primaryVoice === null) primaryVoice = id;
+      curVoice = id;
+      continue;
+    }
+    if (/^[A-Za-z]:/.test(line)) continue;
+    if (primaryVoice !== null && curVoice !== primaryVoice) continue;
+
+    const clean = line.replace(/"[^"]*"/g, "");
+    for (const part of clean.split(/(\[M:[^\]]+\])/i)) {
+      if (!part) continue;
+      const im = part.match(/^\[M:([^\]]+)\]$/i);
+      if (im) {
+        const parsed = parseAbcMeterQuarters(im[1]);
+        if (parsed) meterQ = parsed;
+        continue;
+      }
+      const normalized = part.replace(/\|\]|\|\||:\||\|:/g, "|");
+      for (const seg of normalized.split("|")) {
+        const s = seg.trim();
+        if (!s) continue;
+        const zm = s.match(/^Z(\d*)$/);
+        if (zm) totalQuarters += Number(zm[1] || 1) * meterQ;
+        else if (/[A-Ga-gzZx]/.test(s)) totalQuarters += meterQ;
+      }
+    }
+  }
+  return totalQuarters > 0 && bpm > 0 ? (totalQuarters * 60) / bpm : 0;
+}
+
 function buildGeneratePayload(info, mode, ref, override = null) {
   const model = activeModel(info);
   const whole = isWholeSongModel(model);
@@ -2792,7 +3092,11 @@ function buildGeneratePayload(info, mode, ref, override = null) {
       captionVal = "Preserve the original arrangement, instrumentation, mood, and vocal style of the reference song.";
     }
   }
-  const lyricsVal = override?.lyrics ?? $("lyrics").value;
+  const rawLyricsVal = override?.lyrics ?? $("lyrics").value;
+  const lyricsVal = applyYue2PronunciationMap(rawLyricsVal, {
+    enabled: $("yue2-pron-enabled")?.checked ?? true,
+    customText: $("yue2-pron-custom")?.value || "",
+  });
 
   const payload = {
     caption: captionVal,
@@ -2807,8 +3111,7 @@ function buildGeneratePayload(info, mode, ref, override = null) {
   const isInspireInst = mode === "inspire" && Boolean(state.inspireInst);
   const langVal = isInspireInst ? "" : ($("language").value || override?.language || "");
   if (langVal) payload.language = langVal;
-  if ($("duration").value) payload.duration = Number($("duration").value);
-  if ($("max_duration").value) payload.max_duration = Number($("max_duration").value);
+  applyDurationModeToPayload(payload);
   // Delegate per-track random seeding to the engine when batch > 1 in random mode to avoid duplicate tracks.
   if (!(state.seedMode === "random" && payload.batch > 1)) {
     const rawSeed = $("seed").value.trim();
@@ -2869,10 +3172,16 @@ function buildGeneratePayload(info, mode, ref, override = null) {
       const amt = Number(shift.slice(1)) || 0;
       if (shift[0] === "o" && amt) payload.score_octaves = amt;
       if (shift[0] === "s" && amt) payload.score_semitones = amt;
-      if (!payload.duration && ref.seconds) {
-        payload.duration = isYue2
-          ? Math.min(360, Math.max(1, Math.ceil(ref.seconds)))
-          : Math.round(ref.seconds * 100) / 100;
+      const cap = isYue2 ? 360 : 600;
+      if (payload.duration) {
+        // Keep manual duration as integer seconds so Flash <think> stays in-distribution and YuE2 accepts it.
+        payload.duration = Math.min(cap, Math.max(1, Math.round(payload.duration)));
+      } else if (!payload.max_duration) {
+        // Let Flash/YuE2 end naturally from the ABC score; only pass a buffered max_duration ceiling.
+        const baseSec = Math.max(Number(ref.seconds) || 0, estimateAbcDurationSeconds(ref.abc));
+        if (baseSec > 0) {
+          payload.max_duration = Math.min(cap, Math.max(1, Math.ceil(baseSec + 20)));
+        }
       }
     }
   }
@@ -2968,6 +3277,17 @@ $("btn-generate").onclick = async () => {
       }
       return;
     }
+    if (!direct && ref.abc) {
+      const problem = await checkAbcScore(ref.abc);
+      if (genToken !== state.pendingGenToken || !state.isRunning || state.reference !== ref) return;
+      if (problem) {
+        setRunningUI(false);
+        ref._scoreProblem = problem;
+        renderRefCardVisuals(ref);
+        showError(t("score.preflightBlocked", { detail: formatScoreProblemText(problem) }));
+        return;
+      }
+    }
   }
 
   const batchCount = Math.max(1, Math.min(8, Number($("batch").value) || 1));
@@ -3023,7 +3343,16 @@ $("btn-generate").onclick = async () => {
   if (wasSleeping) startEngineBootPoll();
   try {
     setProgress(wasSleeping ? t("boot.loading") : "正在提交任务...", null, null, "");
+    const scoreRef = (needsRef && state.reference?.id && !payload.reference_id)
+      ? { id: state.reference.id, title: state.reference.title || "" }
+      : null;
     const version = await api("/api/sessions", payload);
+    if (scoreRef && version?.id) {
+      api(`/api/studio/sessions/${version.id}/reference`, {
+        reference_id: scoreRef.id,
+        reference_title: scoreRef.title,
+      }).catch(() => {});
+    }
     if (state.seedMode === "inc" && payload.seed != null) {
       $("seed").value = String(payload.seed + 1);
     }

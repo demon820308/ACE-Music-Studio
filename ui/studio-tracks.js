@@ -1,7 +1,9 @@
 // Multi-track Studio (v0.3.3 audio.cpp) panel mounted inside #modal-stems.
-import { api, toast } from "/core.js";
+import { $, api, toast, state, activeModel, closeAllModals, triggerDownload } from "/core.js";
 import { t } from "/i18n.js";
 import { loadLibrary } from "/library.js";
+import { uploadAudioFile, setMode, renderRefCardVisuals } from "/composer.js";
+import { parseMidiToAbc } from "/score-import.js";
 
 let currentSong = null;
 let pollTimer = null;
@@ -39,6 +41,31 @@ function applyGain(name) {
   a.muted = muted;
 }
 
+export async function sendAudioUrlAsCoverRef(url, filename, btnEl = null) {
+  if (btnEl) btnEl.disabled = true;
+  try {
+    const res = await fetch(url);
+    if (!res.ok) throw new Error(`HTTP ${res.status}`);
+    const blob = await res.blob();
+    const file = new File([blob], filename, { type: blob.type || "audio/wav" });
+    stopAllTrackAudio();
+    closeAllModals();
+    await uploadAudioFile(file, true, "cover");
+  } finally {
+    if (btnEl) btnEl.disabled = false;
+  }
+}
+
+function extractLyricsText(data) {
+  if (Array.isArray(data?.lines) && data.lines.length) {
+    return data.lines
+      .map((l) => String(l?.text ?? (typeof l === "string" ? l : "")).trim())
+      .filter(Boolean)
+      .join("\n");
+  }
+  return String(data?.text ?? data?.lyrics ?? "").trim();
+}
+
 function ensurePanel() {
   if (panelEl) return panelEl;
   const body = document.querySelector("#modal-stems .stems-body");
@@ -52,7 +79,7 @@ function ensurePanel() {
       <span class="muted" style="font-size:12px;" id="st3-badge"></span>
     </div>
     <div style="display:flex;align-items:center;gap:6px;flex-wrap:wrap;" id="st3-controls">
-      <select id="st3-model" style="flex:1;min-width:160px;padding:5px 8px;border-radius:6px;background:rgba(0,0,0,0.28);color:inherit;border:1px solid rgba(255,255,255,0.12);font-size:12px;"></select>
+      <select id="st3-model" style="flex:1;min-width:160px;padding:5px 8px;border-radius:6px;background:var(--bg-dark,#101010);color:var(--text,#ffffff);color-scheme:dark;border:1px solid rgba(255,255,255,0.12);font-size:12px;"></select>
       <button type="button" class="btn-subtle" id="st3-install-btn" style="font-size:12px;padding:5px 10px;"></button>
       <button type="button" class="btn-subtle" id="st3-split-btn" style="font-size:12px;padding:5px 10px;"></button>
       <button type="button" class="btn-subtle" id="st3-cancel-btn" style="font-size:12px;padding:5px 10px;" hidden></button>
@@ -121,14 +148,18 @@ function renderTracks(sid, tracks) {
   saveBtn.hidden = !tracks.length;
   if (!tracks.length) return;
 
+  const safeTitle = (currentSong?.title || sid).replace(/[\\/:*?"<>|]/g, "_");
   for (const tr of tracks) {
     const name = tr.name || tr.id || "";
     if (!name) continue;
+    const labelText = tr.label || name;
+    const encName = encodeURIComponent(name);
+    const wavUrl = `/api/sessions/${sid}/stems/${encName}/audio.wav`;
     const row = document.createElement("div");
-    row.style.cssText = "display:flex;align-items:center;gap:6px;padding:6px 8px;border-radius:6px;background:rgba(0,0,0,0.2);font-size:12px;";
+    row.style.cssText = "display:flex;align-items:center;flex-wrap:wrap;gap:6px;padding:6px 8px;border-radius:6px;background:rgba(0,0,0,0.2);font-size:12px;";
     const label = document.createElement("span");
     label.style.cssText = "min-width:74px;font-weight:500;";
-    label.textContent = tr.label || name;
+    label.textContent = labelText;
     row.appendChild(label);
 
     const playBtn = document.createElement("button");
@@ -139,7 +170,7 @@ function renderTracks(sid, tracks) {
     playBtn.onclick = () => {
       let a = trackAudios.get(name);
       if (!a) {
-        a = new Audio(`/api/sessions/${sid}/stems/${encodeURIComponent(name)}.opus`);
+        a = new Audio(`/api/sessions/${sid}/stems/${encName}.opus`);
         trackAudios.set(name, a);
       }
       applyGain(name);
@@ -191,11 +222,23 @@ function renderTracks(sid, tracks) {
     row.appendChild(vol);
 
     const dl = document.createElement("a");
-    dl.href = `/api/sessions/${sid}/stems/${encodeURIComponent(name)}/audio.wav`;
+    dl.href = wavUrl;
+    dl.download = `${safeTitle}-${name}.wav`;
     dl.textContent = "WAV";
     dl.className = "btn-subtle";
     dl.style.cssText = "padding:2px 6px;font-size:11px;text-decoration:none;";
     row.appendChild(dl);
+
+    const refBtn = document.createElement("button");
+    refBtn.type = "button";
+    refBtn.className = "btn-subtle";
+    refBtn.textContent = t("studio.useAsRef");
+    refBtn.style.cssText = "padding:2px 6px;font-size:11px;";
+    refBtn.onclick = () => {
+      sendAudioUrlAsCoverRef(wavUrl, `${safeTitle}-${name}.wav`, refBtn)
+        .catch((err) => toast(err.message, "err"));
+    };
+    row.appendChild(refBtn);
 
     const midiBtn = document.createElement("button");
     midiBtn.type = "button";
@@ -204,12 +247,67 @@ function renderTracks(sid, tracks) {
     midiBtn.style.cssText = "padding:2px 6px;font-size:11px;";
     midiBtn.onclick = async () => {
       try {
-        await api(`/api/sessions/${sid}/stems/${encodeURIComponent(name)}/notes`, {});
+        await api(`/api/sessions/${sid}/stems/${encName}/notes`, {});
         toast(`${name} → MIDI`);
-        refresh();
+        startPolling();
       } catch (err) { toast(err.message, "err"); }
     };
     row.appendChild(midiBtn);
+
+    if (Boolean(tr.notes || tr.hasNotes)) {
+      const midiUrl = `/api/sessions/${sid}/stems/${encName}/notes.mid`;
+      const midiDl = document.createElement("a");
+      midiDl.href = midiUrl;
+      midiDl.download = `${safeTitle}-${name}.mid`;
+      midiDl.textContent = t("studio.downloadMidi");
+      midiDl.className = "btn-subtle";
+      midiDl.style.cssText = "padding:2px 6px;font-size:11px;text-decoration:none;";
+      midiDl.onclick = (e) => {
+        e.preventDefault();
+        triggerDownload(midiUrl, `${safeTitle}-${name}.mid`);
+      };
+      row.appendChild(midiDl);
+
+      const useScoreBtn = document.createElement("button");
+      useScoreBtn.type = "button";
+      useScoreBtn.className = "btn-subtle";
+      useScoreBtn.textContent = t("studio.useAsScore");
+      useScoreBtn.style.cssText = "padding:2px 6px;font-size:11px;";
+      useScoreBtn.onclick = async () => {
+        useScoreBtn.disabled = true;
+        try {
+          const res = await fetch(midiUrl);
+          if (!res.ok) throw new Error(`HTTP ${res.status}`);
+          const buf = await res.arrayBuffer();
+          const title = `${currentSong?.title || sid} - ${labelText}`;
+          const abc = parseMidiToAbc(buf, title);
+          stopAllTrackAudio();
+          closeAllModals();
+          setMode("cover");
+          state.reference = {
+            id: `stem-${sid}-${name}`,
+            title,
+            abc,
+            seconds: currentSong?.seconds || 0,
+            status: "ready",
+            direct: false,
+          };
+          $("cover-section").hidden = false;
+          $("cover-dropzone").hidden = true;
+          $("ref-active").hidden = false;
+          $("ref-title").textContent = state.reference.title;
+          $("ref-status").textContent = t("studio.midiRefReady", { track: labelText });
+          $("ref-shift-row").hidden = false;
+          renderRefCardVisuals(state.reference);
+          toast(activeModel() === "ace-step-1.5" ? t("studio.scoreModelHint") : t("studio.midiApplied"));
+        } catch (err) {
+          toast(err.message, "err");
+        } finally {
+          useScoreBtn.disabled = false;
+        }
+      };
+      row.appendChild(useScoreBtn);
+    }
 
     if (/vocal/i.test(name)) {
       const lyrBtn = document.createElement("button");
@@ -219,12 +317,42 @@ function renderTracks(sid, tracks) {
       lyrBtn.style.cssText = "padding:2px 6px;font-size:11px;";
       lyrBtn.onclick = async () => {
         try {
-          await api(`/api/sessions/${sid}/stems/${encodeURIComponent(name)}/lyrics`, {});
+          await api(`/api/sessions/${sid}/stems/${encName}/lyrics`, {});
           toast(`${name} ASR`);
-          refresh();
+          startPolling();
         } catch (err) { toast(err.message, "err"); }
       };
       row.appendChild(lyrBtn);
+
+      if (Boolean(tr.lyrics || tr.hasLyrics)) {
+        const fillLyrBtn = document.createElement("button");
+        fillLyrBtn.type = "button";
+        fillLyrBtn.className = "btn-subtle";
+        fillLyrBtn.textContent = t("studio.fillLyrics");
+        fillLyrBtn.style.cssText = "padding:2px 6px;font-size:11px;";
+        fillLyrBtn.onclick = async () => {
+          fillLyrBtn.disabled = true;
+          try {
+            const data = await api(`/api/sessions/${sid}/stems/${encName}/lyrics`);
+            const text = extractLyricsText(data);
+            if (!text) {
+              toast(t("studio.lyricsEmpty"), "err");
+              return;
+            }
+            stopAllTrackAudio();
+            closeAllModals();
+            setMode("cover");
+            $("lyrics").value = text;
+            $("lyrics").dispatchEvent(new Event("input", { bubbles: true }));
+            toast(t("studio.lyricsFilled"));
+          } catch (err) {
+            toast(err.message, "err");
+          } finally {
+            fillLyrBtn.disabled = false;
+          }
+        };
+        row.appendChild(fillLyrBtn);
+      }
     }
 
     const delBtn = document.createElement("button");
@@ -234,7 +362,7 @@ function renderTracks(sid, tracks) {
     delBtn.style.cssText = "padding:2px 6px;font-size:11px;margin-left:auto;";
     delBtn.onclick = async () => {
       try {
-        await api(`/api/sessions/${sid}/stems/${encodeURIComponent(name)}/delete`, {});
+        await api(`/api/sessions/${sid}/stems/${encName}/delete`, {});
         refresh();
       } catch (err) { toast(err.message, "err"); }
     };
@@ -292,10 +420,10 @@ async function refresh() {
 
   try {
     const stems = await api(`/api/sessions/${sid}/stems`);
-    if (stems?.progress?.active || stems?.status === "running") {
+    if (stems?.progress?.active || stems?.status === "running" || stems?.job?.active) {
       busy = true;
       progEl.hidden = false;
-      progEl.textContent = stems.progress?.message || "正在分轨处理中…";
+      progEl.textContent = stems.progress?.message || stems.job?.message || "正在分轨处理中…";
     }
     const list = Array.isArray(stems?.stems) ? stems.stems : Array.isArray(stems?.tracks) ? stems.tracks : [];
     renderTracks(sid, list);

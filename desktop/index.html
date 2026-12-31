@@ -42,6 +42,24 @@
 
     <!-- View 1: Onboarding & Installer -->
     <section id="viewSetup" class="shell">
+      <div id="hardwareCard" class="card">
+        <div class="card-header">
+          <div>
+            <h2 class="card-title" data-i18n="hw.title">硬件画像与推荐配置</h2>
+            <div id="hwReason" class="card-sub" data-i18n="hw.probing">正在探测 GPU、显存、内存与可用空间...</div>
+          </div>
+          <button id="applyRecommendedBtn" class="primary" type="button" data-i18n="hw.applyBtn">一键采用推荐组合</button>
+        </div>
+        <div class="hw-grid">
+          <div class="hw-stat"><span data-i18n="hw.gpu">显卡</span><strong id="hwGpu">--</strong></div>
+          <div class="hw-stat"><span data-i18n="hw.vram">显存</span><strong id="hwVram">--</strong></div>
+          <div class="hw-stat"><span data-i18n="hw.ram">内存</span><strong id="hwRam">--</strong></div>
+          <div class="hw-stat"><span data-i18n="hw.cuda">CUDA</span><strong id="hwCuda">--</strong></div>
+          <div class="hw-stat"><span data-i18n="hw.disk">可用磁盘</span><strong id="hwDisk">--</strong></div>
+          <div class="hw-stat"><span data-i18n="hw.rec">推荐档位</span><strong id="hwRec">--</strong></div>
+        </div>
+      </div>
+
       <div class="card">
         <div class="card-header">
           <h2 class="card-title" data-i18n="dir.title">数据与模型目录</h2>
@@ -76,8 +94,13 @@
       <div class="card">
         <div class="card-header">
           <h2 class="card-title" data-i18n="components.title">本地组件状态</h2>
-          <button id="probeNetBtn" type="button" data-i18n="components.probeNet">探测网络源</button>
+          <div class="row">
+            <button id="adoptModelsBtn" type="button" data-i18n="adopt.btn">导入已有模型</button>
+            <button id="probeNetBtn" type="button" data-i18n="components.probeNet">探测网络源</button>
+          </div>
         </div>
+
+        <div id="networkBanner" class="notice hidden"></div>
 
         <div class="check-grid">
           <div class="check-item">
@@ -111,23 +134,34 @@
         </div>
 
         <div class="row" style="justify-content: space-between; padding-top: 4px;">
+          <span id="recommendedSummaryBadge" class="card-sub"></span>
           <div class="row">
-            <label for="precisionSelect" style="font-size:12px;color:var(--muted);" data-i18n="precision.label">模型精度</label>
-            <select id="precisionSelect" style="width:auto;min-width:170px;">
-              <option value="auto" data-i18n="precision.auto">自动匹配显存（推荐）</option>
-              <option value="int8" data-i18n="precision.int8">int8（8-bit 均衡）</option>
-              <option value="int4" data-i18n="precision.int4">int4（低显存优先）</option>
-              <option value="fp8" data-i18n="precision.fp8">fp8（40系/新架构）</option>
-              <option value="bf16" data-i18n="precision.bf16">bf16（高显存原精度）</option>
-              <option value="mxfp8" data-i18n="precision.mxfp8">mxfp8（Blackwell）</option>
-            </select>
-          </div>
-          <div class="row">
-            <button id="installEngineBtn" type="button" data-i18n="btn.installEngine">下载 / 更新引擎</button>
-            <button id="installYue2Btn" type="button" data-i18n="btn.installYue2">安装 YuE2</button>
             <button id="installModelsBtn" class="primary" type="button" data-i18n="btn.installModels">安装运行时与模型</button>
           </div>
         </div>
+
+        <details class="setup-advanced">
+          <summary data-i18n="setup.advanced">高级安装选项（精度、单独更新引擎、YuE2）</summary>
+          <div class="row" style="justify-content: space-between; padding-top: 10px;">
+            <div class="row">
+              <label for="precisionSelect" style="font-size:12px;color:var(--muted);" data-i18n="precision.label">模型精度</label>
+              <select id="precisionSelect" style="width:auto;min-width:170px;">
+                <option value="auto" data-i18n="precision.auto">自动匹配显存（推荐）</option>
+                <option value="int8" data-i18n="precision.int8">int8（8-bit 均衡）</option>
+                <option value="int4" data-i18n="precision.int4">int4（低显存优先）</option>
+                <option value="fp8" data-i18n="precision.fp8">fp8（40系/新架构）</option>
+                <option value="bf16" data-i18n="precision.bf16">bf16（高显存原精度）</option>
+                <option value="mxfp8" data-i18n="precision.mxfp8">mxfp8（Blackwell）</option>
+              </select>
+            </div>
+            <div class="row">
+              <button id="installEngineBtn" type="button" data-i18n="btn.installEngine">下载 / 更新引擎</button>
+              <button id="installYue2Btn" type="button" data-i18n="btn.installYue2">安装 YuE2</button>
+            </div>
+          </div>
+        </details>
+
+        <div id="adoptFeedback" class="resilience-box hidden"></div>
 
         <div id="progressWrap" class="progress-wrap">
           <div class="progress-head">
@@ -139,6 +173,16 @@
           </div>
           <pre id="progressLog" class="log-box"></pre>
         </div>
+
+        <details id="partialsDetails" class="setup-advanced">
+          <summary id="partialsSummary" data-i18n="partials.title">未完成下载（.part 续传 / 清理）</summary>
+          <div id="partialsList" class="resilience-list"></div>
+        </details>
+
+        <details id="manualDownloadsDetails" class="setup-advanced">
+          <summary id="manualSummary" data-i18n="manual.title">手动下载兜底信息（URL / 路径 / 字节数 / SHA-256）</summary>
+          <div id="manualList" class="resilience-list"></div>
+        </details>
       </div>
     </section>
 
