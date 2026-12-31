@@ -1,3 +1,6 @@
 # Ensure Windows batch scripts always keep CRLF line endings (required for UTF-8 chcp 65001)
 *.bat text eol=crlf
 *.ps1 text eol=crlf
+
+# Preserve exact bytes of signed catalog files across all OS checkouts
+docs/catalog/** -text
