@@ -516,6 +516,10 @@
                     <button type="button" class="seed-mode-btn" data-dur-mode="at_most" aria-pressed="false" data-i18n="dur.atMost">不超过</button>
                   </span>
                 </div>
+                <div id="dur-estimate-hint" class="muted" style="font-size:11px;margin-top:4px;display:flex;align-items:center;justify-content:space-between;gap:6px;" hidden>
+                  <span id="dur-estimate-text"></span>
+                  <button type="button" class="seed-mode-btn" id="btn-dur-apply" style="flex-shrink:0;" data-i18n="dur.apply">采纳</button>
+                </div>
               </div>
               <div class="field" id="field-duration" hidden>
                 <label for="duration" data-i18n="ui.h351">目标时长 (秒)</label>
@@ -715,16 +719,20 @@
           <select id="workspace-select" class="compact-select" title="切换工作区" data-i18n-title="ui.h128">
             <option value="default" data-i18n="ui.h448">默认工作区</option>
           </select>
+          <select id="playlist-filter" class="compact-select" title="切换专辑" data-i18n-title="album.switch">
+            <option value="" data-i18n="album.all">全部专辑</option>
+          </select>
           <div class="lib-menu-anchor">
-            <button type="button" class="icon-chip" id="btn-lib-menu" title="管理工作区与播放列表" data-i18n-title="ui.h359"><svg width="14" height="14" viewBox="0 0 24 24" fill="currentColor"><circle cx="5" cy="12" r="2"/><circle cx="12" cy="12" r="2"/><circle cx="19" cy="12" r="2"/></svg></button>
+            <button type="button" class="icon-chip" id="btn-lib-menu" title="管理工作区与专辑" data-i18n-title="ui.h359"><svg width="14" height="14" viewBox="0 0 24 24" fill="currentColor"><circle cx="5" cy="12" r="2"/><circle cx="12" cy="12" r="2"/><circle cx="19" cy="12" r="2"/></svg></button>
             <div class="filter-popover lib-mgr-pop" id="lib-mgr-pop">
               <button type="button" class="pop-act" data-libact="create_workspace"><svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round"><path d="M12 5v14M5 12h14"/></svg><span data-i18n="ui.h274">新建工作区</span></button>
               <button type="button" class="pop-act" data-libact="rename_workspace"><svg width="13" height="13" viewBox="0 0 24 24" fill="currentColor"><path d="M3 17.25V21h3.75L17.81 9.94l-3.75-3.75L3 17.25ZM20.71 7.04a1 1 0 0 0 0-1.41l-2.34-2.34a1 1 0 0 0-1.41 0l-1.83 1.83 3.75 3.75 1.83-1.83Z"/></svg><span data-i18n="ui.h412">重命名当前工作区</span></button>
               <button type="button" class="pop-act danger-soft" data-libact="delete_workspace"><svg width="13" height="13" viewBox="0 0 24 24" fill="currentColor"><path d="M6 7h12v13a2 2 0 0 1-2 2H8a2 2 0 0 1-2-2V7Zm3-4h6l1 2h4v2H4V5h4l1-2Z"/></svg><span data-i18n="ui.h135">删除当前工作区</span></button>
               <hr class="pop-sep">
-              <button type="button" class="pop-act" data-libact="create_playlist"><svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round"><path d="M12 5v14M5 12h14"/></svg><span data-i18n="ui.h275">新建播放列表</span></button>
-              <button type="button" class="pop-act" data-libact="rename_playlist"><svg width="13" height="13" viewBox="0 0 24 24" fill="currentColor"><path d="M3 17.25V21h3.75L17.81 9.94l-3.75-3.75L3 17.25ZM20.71 7.04a1 1 0 0 0 0-1.41l-2.34-2.34a1 1 0 0 0-1.41 0l-1.83 1.83 3.75 3.75 1.83-1.83Z"/></svg><span data-i18n="ui.h413">重命名当前播放列表</span></button>
-              <button type="button" class="pop-act danger-soft" data-libact="delete_playlist"><svg width="13" height="13" viewBox="0 0 24 24" fill="currentColor"><path d="M6 7h12v13a2 2 0 0 1-2 2H8a2 2 0 0 1-2-2V7Zm3-4h6l1 2h4v2H4V5h4l1-2Z"/></svg><span data-i18n="ui.h136">删除当前播放列表</span></button>
+              <button type="button" class="pop-act" data-libact="create_playlist"><svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round"><path d="M12 5v14M5 12h14"/></svg><span data-i18n="ui.h275">新建专辑</span></button>
+              <button type="button" class="pop-act" data-libact="edit_playlist"><svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="9"/><circle cx="12" cy="12" r="2.5"/></svg><span data-i18n="album.editCurrent">编辑当前专辑信息</span></button>
+              <button type="button" class="pop-act" data-libact="rename_playlist"><svg width="13" height="13" viewBox="0 0 24 24" fill="currentColor"><path d="M3 17.25V21h3.75L17.81 9.94l-3.75-3.75L3 17.25ZM20.71 7.04a1 1 0 0 0 0-1.41l-2.34-2.34a1 1 0 0 0-1.41 0l-1.83 1.83 3.75 3.75 1.83-1.83Z"/></svg><span data-i18n="ui.h413">重命名当前专辑</span></button>
+              <button type="button" class="pop-act danger-soft" data-libact="delete_playlist"><svg width="13" height="13" viewBox="0 0 24 24" fill="currentColor"><path d="M6 7h12v13a2 2 0 0 1-2 2H8a2 2 0 0 1-2-2V7Zm3-4h6l1 2h4v2H4V5h4l1-2Z"/></svg><span data-i18n="ui.h136">删除当前专辑</span></button>
             </div>
           </div>
         </div>
@@ -757,15 +765,6 @@
             <label class="chk-row"><input type="checkbox" class="flt-source" value="upload" checked> <span data-i18n="ui.h050">上传</span></label>
             <hr class="pop-sep">
             <div class="pop-field">
-              <span class="muted" data-i18n="ui.h261">播放列表</span>
-              <div class="inline-field">
-                <select id="playlist-filter" class="compact-select">
-                  <option value="" data-i18n="ui.h107">全部</option>
-                </select>
-                <button type="button" class="icon-chip" id="btn-new-playlist" title="新建播放列表" data-i18n-title="ui.h275">+</button>
-              </div>
-            </div>
-            <div class="pop-field">
               <span class="muted" data-i18n="ui.h244">排序</span>
               <select id="lib-sort" class="compact-select">
                 <option value="newest" data-i18n="ui.h289">最新优先</option>
@@ -778,6 +777,21 @@
         <button type="button" class="pill-toggle" id="quick-liked" data-i18n="ui.h209">已喜欢</button>
         <button type="button" class="pill-toggle" id="quick-upload" data-i18n="ui.h050">上传</button>
         <button type="button" class="pill-toggle" id="btn-blind-compare" data-i18n="ab.btn">盲听 A/B</button>
+      </div>
+
+      <div class="album-banner" id="album-banner" hidden>
+        <img id="album-banner-cover" class="album-banner-cover" src="/logo.jpg" alt="" onerror="this.src='/logo.jpg'">
+        <div class="album-banner-info">
+          <div class="album-banner-title" id="album-banner-name"></div>
+          <div class="album-banner-meta muted" id="album-banner-meta"></div>
+          <div class="album-banner-desc" id="album-banner-desc"></div>
+        </div>
+        <button type="button" class="pill-btn sm" id="btn-album-banner-edit" data-i18n="album.editBtn">编辑专辑</button>
+      </div>
+
+      <div class="family-banner" id="family-banner" hidden>
+        <div class="family-banner-text" id="family-banner-text"></div>
+        <button type="button" class="pill-btn sm" id="btn-exit-family" data-i18n="lineage.exitFamily">退出筛选</button>
       </div>
 
       <div class="lib-list" id="lib-list"></div>
@@ -831,6 +845,7 @@
             <button type="button" class="circle-btn" id="detail-like" title="喜欢" data-i18n-title="ui.h167"><svg width="15" height="15" viewBox="0 0 24 24" fill="currentColor"><path d="M2 20h3a1 1 0 0 0 1-1v-8a1 1 0 0 0-1-1H2v10Zm20-9.5a2 2 0 0 0-2-2h-5.31l.85-4.08.03-.32c0-.41-.17-.79-.44-1.06L14.17 2 7.59 8.59C7.22 8.95 7 9.45 7 10v9a2 2 0 0 0 2 2h8.18a2 2 0 0 0 1.85-1.24l2.8-6.71c.11-.27.17-.56.17-.86v-1.69Z"/></svg></button>
             <button type="button" class="circle-btn" id="detail-dislike" title="不喜欢" data-i18n-title="ui.h058"><svg width="15" height="15" viewBox="0 0 24 24" fill="currentColor"><path d="M22 4h-3a1 1 0 0 0-1 1v8a1 1 0 0 0 1 1h3V4ZM2 13.5a2 2 0 0 0 2 2h5.31l-.85 4.08-.03.32c0 .41.17.79.44 1.06L9.83 22l6.58-6.59c.37-.36.59-.86.59-1.41V5a2 2 0 0 0-2-2H6.82a2 2 0 0 0-1.85 1.24l-2.8 6.71c-.11.27-.17.56-.17.86v1.69Z"/></svg></button>
             <button type="button" class="circle-btn" id="detail-share" title="分享 / 复制信息" data-i18n-title="ui.h119"><svg width="15" height="15" viewBox="0 0 24 24" fill="currentColor"><path d="M14 9V5l7 7-7 7v-4.1c-5 0-8.5 1.6-11 5.1 1-5 4-10 11-11Z"/></svg></button>
+            <button type="button" class="circle-btn" id="detail-lock" title="锁定（防止删除）" data-i18n-title="song.lock" aria-pressed="false"><svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect x="4" y="10" width="16" height="12" rx="2"/><path d="M8 10V7a4 4 0 0 1 7.75-1.35"/></svg></button>
           </div>
         </div>
 
@@ -889,6 +904,14 @@
             </button>
           </div>
 
+          <div class="detail-block" id="detail-covers-block" hidden>
+            <div class="detail-block-head">
+              <span data-i18n="lineage.treeTitle">谱系关系</span>
+              <button type="button" class="mini-tag" id="btn-detail-family-filter" data-i18n="lineage.filterFamily">同家族筛选</button>
+            </div>
+            <div class="detail-lineage-tree" id="detail-lineage-tree"></div>
+          </div>
+
           <div class="detail-block" id="detail-plan-block" hidden>
             <div class="detail-block-head">
               <span data-i18n="ui.h329">灵感</span>
@@ -929,6 +952,22 @@
             </div>
           </div>
 
+          <div class="detail-block" id="detail-albums-block">
+            <div class="detail-block-head">
+              <span data-i18n="ui.h261">专辑</span>
+              <button type="button" class="lyric-tool-btn" id="btn-detail-new-album" title="新建专辑并移入" data-i18n-title="album.newAndAdd">+</button>
+            </div>
+            <div id="detail-playlists" class="playlist-chips"></div>
+          </div>
+
+          <div class="detail-block" id="detail-release-block">
+            <div class="detail-block-head">
+              <span data-i18n="release.title">发行信息</span>
+              <button type="button" class="lyric-tool-btn" id="btn-edit-release" data-i18n="release.editBtn">编辑 / 导出</button>
+            </div>
+            <div class="detail-block-body muted" id="detail-release-summary" style="white-space:pre-wrap;font-size:12px;"></div>
+          </div>
+
           <div class="detail-retake-jump" id="retake-panel">
             <div class="detail-retake-text">
               <strong data-i18n="ui.h418">重绘 / 局部修复</strong>
@@ -938,9 +977,8 @@
           </div>
 
           <details class="detail-adv">
-            <summary><span data-i18n="ui.h262">播放列表与日志</span><span class="muted">Trace</span></summary>
+            <summary><span data-i18n="ui.h262">生成日志</span><span class="muted">Trace</span></summary>
             <div class="detail-adv-body">
-              <div id="detail-playlists" class="playlist-chips"></div>
               <div id="detail-timeline" class="timeline-bars"></div>
               <div class="detail-block-head">
                 <span data-i18n="ui.h336">生成事件日志</span>
@@ -981,6 +1019,7 @@
           <button type="button" class="player-icon-btn" id="bar-like" title="喜欢" data-i18n-title="ui.h167"><svg width="15" height="15" viewBox="0 0 24 24" fill="currentColor"><path d="M2 20h3a1 1 0 0 0 1-1v-8a1 1 0 0 0-1-1H2v10Zm20-9.5a2 2 0 0 0-2-2h-5.31l.85-4.08.03-.32c0-.41-.17-.79-.44-1.06L14.17 2 7.59 8.59C7.22 8.95 7 9.45 7 10v9a2 2 0 0 0 2 2h8.18a2 2 0 0 0 1.85-1.24l2.8-6.71c.11-.27.17-.56.17-.86v-1.69Z"/></svg></button>
           <button type="button" class="player-icon-btn" id="bar-dislike" title="不喜欢" data-i18n-title="ui.h058"><svg width="15" height="15" viewBox="0 0 24 24" fill="currentColor"><path d="M22 4h-3a1 1 0 0 0-1 1v8a1 1 0 0 0 1 1h3V4ZM2 13.5a2 2 0 0 0 2 2h5.31l-.85 4.08-.03.32c0 .41.17.79.44 1.06L9.83 22l6.58-6.59c.37-.36.59-.86.59-1.41V5a2 2 0 0 0-2-2H6.82a2 2 0 0 0-1.85 1.24l-2.8 6.71c-.11.27-.17.56-.17.86v1.69Z"/></svg></button>
           <button type="button" class="player-icon-btn" id="bar-share" title="分享 / 复制信息" data-i18n-title="ui.h119"><svg width="15" height="15" viewBox="0 0 24 24" fill="currentColor"><path d="M14 9V5l7 7-7 7v-4.1c-5 0-8.5 1.6-11 5.1 1-5 4-10 11-11Z"/></svg></button>
+          <button type="button" class="player-icon-btn" id="bar-lock" title="锁定（防止删除）" data-i18n-title="song.lock" aria-pressed="false"><svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect x="4" y="10" width="16" height="12" rx="2"/><path d="M8 10V7a4 4 0 0 1 7.75-1.35"/></svg></button>
           <button type="button" class="player-icon-btn" id="bar-more" title="更多操作" data-i18n-title="ui.h285"><svg width="15" height="15" viewBox="0 0 24 24" fill="currentColor"><circle cx="5" cy="12" r="2"/><circle cx="12" cy="12" r="2"/><circle cx="19" cy="12" r="2"/></svg></button>
           <div class="vol-anchor">
             <button type="button" class="player-icon-btn" id="btn-mute" title="静音" data-i18n-title="ui.h436"><svg width="15" height="15" viewBox="0 0 24 24" fill="currentColor"><path d="M3 9v6h4l5 5V4L7 9H3Zm13.5 3A4.5 4.5 0 0 0 14 7.97v8.05c1.48-.73 2.5-2.25 2.5-4.02ZM14 3.23v2.06c2.89.86 5 3.54 5 6.71s-2.11 5.85-5 6.71v2.06c4.01-.91 7-4.49 7-8.77s-2.99-7.86-7-8.77Z"/></svg></button>
@@ -2170,6 +2209,131 @@
     </div>
   </div>
 
+  <!-- Album Metadata Modal -->
+  <div class="modal-backdrop" id="modal-album-meta">
+    <div class="modal-card meta-modal-card">
+      <div class="modal-head">
+        <h3 data-i18n="album.metaTitle">专辑信息</h3>
+        <button type="button" class="circle-btn modal-close">&times;</button>
+      </div>
+      <div class="modal-body">
+        <div class="meta-cover-row">
+          <img id="album-meta-cover" class="meta-cover-preview" src="/logo.jpg" alt="" onerror="this.src='/logo.jpg'">
+          <div class="meta-cover-actions">
+            <div class="muted" style="font-size:12px;" data-i18n="album.cover">专辑封面</div>
+            <input type="file" id="album-cover-input" accept="image/png,image/jpeg,image/webp" hidden>
+            <button type="button" class="pill-btn sm" id="btn-album-cover-upload" data-i18n="album.uploadCover">上传封面</button>
+          </div>
+        </div>
+        <div class="meta-grid-2">
+          <label class="field-col">
+            <span class="muted" data-i18n="album.name">专辑名称</span>
+            <input type="text" id="album-meta-name" maxlength="100">
+          </label>
+          <label class="field-col">
+            <span class="muted" data-i18n="album.artist">艺人 / 发行方</span>
+            <input type="text" id="album-meta-artist" maxlength="200">
+          </label>
+          <label class="field-col">
+            <span class="muted" data-i18n="album.genre">流派 / 风格</span>
+            <input type="text" id="album-meta-genre" maxlength="200">
+          </label>
+          <label class="field-col">
+            <span class="muted" data-i18n="album.releaseDate">发行日期</span>
+            <input type="date" id="album-meta-date">
+          </label>
+        </div>
+        <label class="field-col">
+          <span class="muted" data-i18n="album.desc">专辑描述</span>
+          <textarea id="album-meta-desc" rows="4" maxlength="4000" data-i18n-placeholder="album.descPlaceholder" placeholder="填写专辑简介、创作背景或发行说明..."></textarea>
+        </label>
+      </div>
+      <div class="modal-foot">
+        <button type="button" class="pill-btn modal-close" data-i18n="ui.h151">取消</button>
+        <button type="button" class="pill-btn primary" id="btn-album-meta-save" data-i18n="ui.h093">保存</button>
+      </div>
+    </div>
+  </div>
+
+  <!-- Song Release Metadata Modal -->
+  <div class="modal-backdrop" id="modal-song-release">
+    <div class="modal-card meta-modal-card">
+      <div class="modal-head">
+        <h3 data-i18n="release.modalTitle">歌曲发行信息（平台上传）</h3>
+        <button type="button" class="circle-btn modal-close">&times;</button>
+      </div>
+      <div class="modal-body">
+        <div class="meta-cover-row">
+          <img id="rel-cover" class="meta-cover-preview" src="/logo.jpg" alt="" onerror="this.src='/logo.jpg'">
+          <div class="meta-cover-actions">
+            <div class="muted" style="font-size:12px;" data-i18n="ui.h198">封面</div>
+            <button type="button" class="pill-btn sm" id="btn-rel-cover" data-i18n="album.uploadCover">上传封面</button>
+          </div>
+        </div>
+        <div class="meta-grid-2">
+          <label class="field-col">
+            <span class="muted" data-i18n="release.songTitle">歌曲名称</span>
+            <input type="text" id="rel-title" maxlength="200">
+          </label>
+          <label class="field-col">
+            <span class="muted" data-i18n="release.artist">演唱者 / 艺人</span>
+            <input type="text" id="rel-artist" maxlength="200">
+          </label>
+          <label class="field-col">
+            <span class="muted" data-i18n="release.lyricist">作词</span>
+            <input type="text" id="rel-lyricist" maxlength="200">
+          </label>
+          <label class="field-col">
+            <span class="muted" data-i18n="release.composer">作曲</span>
+            <input type="text" id="rel-composer" maxlength="200">
+          </label>
+          <label class="field-col">
+            <span class="muted" data-i18n="release.arranger">编曲</span>
+            <input type="text" id="rel-arranger" maxlength="200">
+          </label>
+          <label class="field-col">
+            <span class="muted" data-i18n="release.album">所属专辑</span>
+            <input type="text" id="rel-album" readonly>
+          </label>
+          <label class="field-col">
+            <span class="muted" data-i18n="release.genre">流派 / 风格</span>
+            <input type="text" id="rel-genre" maxlength="200">
+          </label>
+          <label class="field-col">
+            <span class="muted" data-i18n="release.language">语种</span>
+            <input type="text" id="rel-language" maxlength="100">
+          </label>
+          <label class="field-col">
+            <span class="muted" data-i18n="release.releaseDate">发行日期</span>
+            <input type="date" id="rel-date">
+          </label>
+        </div>
+        <label class="field-col">
+          <span class="muted" data-i18n="release.desc">歌曲描述 / 简介</span>
+          <textarea id="rel-desc" rows="3" maxlength="4000" data-i18n-placeholder="release.descPlaceholder" placeholder="填写歌曲介绍、灵感故事或平台推荐文案..."></textarea>
+        </label>
+        <div class="field-col">
+          <div class="meta-lyrics-head">
+            <span class="muted" data-i18n="release.lyrics">歌词（上传用）</span>
+            <div class="detail-lyrics-tools">
+              <button type="button" class="lyric-tool-btn" id="btn-rel-sync-lyrics" data-i18n="release.syncLyrics">填入最新歌词</button>
+              <button type="button" class="lyric-tool-btn" id="btn-rel-copy-lyrics" data-i18n="release.copyLyrics">复制歌词</button>
+              <button type="button" class="lyric-tool-btn" id="btn-rel-download-lrc" data-i18n="release.downloadLrc">下载 .lrc</button>
+            </div>
+          </div>
+          <div class="muted" id="rel-lyrics-hint" style="font-size:11px;"></div>
+          <textarea id="rel-lyrics" class="meta-lyrics-textarea" rows="8" maxlength="30000"></textarea>
+        </div>
+      </div>
+      <div class="modal-foot">
+        <button type="button" class="pill-btn" id="btn-rel-copy-all" data-i18n="release.copyAll">复制全部信息</button>
+        <div style="flex:1"></div>
+        <button type="button" class="pill-btn modal-close" data-i18n="ui.h151">取消</button>
+        <button type="button" class="pill-btn primary" id="btn-rel-save" data-i18n="ui.h093">保存</button>
+      </div>
+    </div>
+  </div>
+
   <audio id="audio" preload="metadata"></audio>
   <!-- Floating Song Context Menu (...) -->
   <div class="song-ctx-menu" id="song-ctx-menu">
@@ -2184,6 +2348,10 @@
       </div>
     </div>
     <hr class="pop-sep">
+    <div class="ctx-sub-wrap">
+      <button type="button" class="ctx-item ctx-has-sub" data-ctx="album"><svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="9"/><circle cx="12" cy="12" r="2.5"/></svg><span data-i18n="album.moveTo">移入专辑</span><span class="ctx-chev"><svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><path d="m9 18 6-6-6-6"/></svg></span></button>
+      <div class="ctx-submenu ctx-album-submenu" id="song-ctx-albums"></div>
+    </div>
     <button type="button" class="ctx-item" data-ctx="save-prompt"><svg width="14" height="14" viewBox="0 0 24 24" fill="currentColor"><path d="M6 3h12a2 2 0 0 1 2 2v16l-8-4-8 4V5a2 2 0 0 1 2-2Z"/></svg><span data-i18n="ui.h185">存为词库</span></button>
     <button type="button" class="ctx-item" data-ctx="download"><svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><path d="M12 4v13"/><path d="m7 12 5 5 5-5"/><path d="M4 20h16"/></svg><span data-i18n="ui.h054">下载</span></button>
     <button type="button" class="ctx-item" data-ctx="evidence"><svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M12 22s8-4 8-10V5l-8-3-8 3v7c0 6 8 10 8 10Z"/><path d="m9 12 2 2 4-4"/></svg><span data-i18n="ev.menuBtn">导出权属证据包</span></button>

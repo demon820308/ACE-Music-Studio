@@ -784,6 +784,7 @@ def _run_align_lyrics(vdir: Path, raw_lyrics: str | None, on_progress=None) -> s
         from align_lyrics import align_lyrics_for_session
 
         lrc = align_lyrics_for_session(vdir, raw_lyrics=raw_lyrics, on_progress=on_progress)
+    lrc = _strip_lrc_tags(lrc)
     (vdir / "lyrics.lrc").write_text(lrc, encoding="utf-8")
     return lrc
 
@@ -1040,16 +1041,126 @@ def _read_local_session_summary(vdir: Path) -> dict | None:
     }
 
 
-def _build_local_sessions_payload() -> bytes:
+def _read_local_library() -> dict:
+    lib_file = OUT_DIR / "versions" / "library.json"
+    if lib_file.is_file():
+        try:
+            data = json.loads(lib_file.read_text(encoding="utf-8"))
+            if isinstance(data, dict):
+                wss = data.get("workspaces") if isinstance(data.get("workspaces"), list) else [{"id": "default", "name": ""}]
+                pls = data.get("playlists") if isinstance(data.get("playlists"), list) else []
+                return {"workspaces": wss, "playlists": pls}
+        except Exception:
+            pass
+    return {"workspaces": [{"id": "default", "name": ""}], "playlists": []}
+
+
+_ALBUMS_META_LOCK = threading.Lock()
+_LRC_TS_PREFIX_RE = re.compile(r"^(?:\[\d{1,2}:\d{2}(?:\.\d{1,3})?\]\s*)+")
+_LRC_TAG_ONLY_RE = re.compile(r"^\[[^\]]+\]$")
+_ALBUM_COVER_TYPES = {"image/jpeg": ".jpg", "image/png": ".png", "image/webp": ".webp"}
+_ALBUM_COVER_MIME = {".jpg": "image/jpeg", ".jpeg": "image/jpeg", ".png": "image/png", ".webp": "image/webp"}
+
+
+def _strip_lrc_tags(text: str) -> str:
+    """Drop empty or section-tag-only lines (e.g. [Bridge], [Outro]) from timestamped LRC."""
+    raw = str(text or "")
+    has_ts = bool(re.search(r"\[\d{1,2}:\d{2}(?:\.\d{1,3})?\]", raw))
+    out: list[str] = []
+    for ln in raw.splitlines():
+        s = ln.strip()
+        if not s:
+            continue
+        m = _LRC_TS_PREFIX_RE.match(s)
+        if m:
+            body = s[m.end():].strip()
+            if not body or _LRC_TAG_ONLY_RE.match(body):
+                continue
+            out.append(s)
+        elif has_ts and _LRC_TAG_ONLY_RE.match(s):
+            continue
+        else:
+            out.append(s)
+    return ("\n".join(out) + "\n") if out else ""
+
+
+def _read_albums_meta() -> dict:
+    meta_file = OUT_DIR / "versions" / "studio-albums.json"
+    if meta_file.is_file():
+        try:
+            data = json.loads(meta_file.read_text(encoding="utf-8"))
+            if isinstance(data, dict):
+                return data
+        except Exception:
+            pass
+    return {}
+
+
+def _write_albums_meta(data: dict) -> None:
+    _atomic_write_json(OUT_DIR / "versions" / "studio-albums.json", data)
+
+
+def _album_cover_path(album_id: str) -> Path | None:
+    covers_dir = OUT_DIR / "versions" / "studio-album-covers"
+    for ext in (".jpg", ".jpeg", ".png", ".webp"):
+        p = covers_dir / f"{album_id}{ext}"
+        if p.is_file():
+            return p
+    return None
+
+
+def _format_album_meta_entry(album_id: str, raw: dict | None) -> dict:
+    entry = raw if isinstance(raw, dict) else {}
+    cover_path = _album_cover_path(album_id)
+    return {
+        "id": album_id,
+        "description": str(entry.get("description") or ""),
+        "artist": str(entry.get("artist") or ""),
+        "genre": str(entry.get("genre") or ""),
+        "release_date": str(entry.get("release_date") or ""),
+        "has_cover": cover_path is not None,
+        "cover_url": f"/api/studio/albums/{album_id}/cover" if cover_path is not None else "",
+    }
+
+
+def _read_song_release(vdir: Path) -> dict:
+    rel_file = vdir / "studio-release.json"
+    if rel_file.is_file():
+        try:
+            data = json.loads(rel_file.read_text(encoding="utf-8"))
+            if isinstance(data, dict):
+                return data
+        except Exception:
+            pass
+    return {}
+
+
+def _build_local_sessions_payload(workspace: str = "default", playlist: str = "") -> bytes:
     items = []
+    allowed_ids = None
+    if playlist:
+        lib = _read_local_library()
+        for pl in lib["playlists"]:
+            if isinstance(pl, dict) and pl.get("id") == playlist:
+                songs = pl.get("songs")
+                allowed_ids = set(songs) if isinstance(songs, list) else set()
+                break
+        if allowed_ids is None:
+            allowed_ids = set()
     versions_dir = OUT_DIR / "versions"
     if versions_dir.is_dir():
         for vdir in versions_dir.iterdir():
             if not vdir.is_dir():
                 continue
             item = _read_local_session_summary(vdir)
-            if item:
-                items.append(item)
+            if not item:
+                continue
+            if allowed_ids is not None:
+                if item["id"] not in allowed_ids:
+                    continue
+            elif workspace and (item.get("workspace") or "default") != workspace:
+                continue
+            items.append(item)
     items.sort(key=lambda x: (x.get("order", 0), x.get("updated", 0.0)), reverse=True)
     return json.dumps({"sessions": items}, ensure_ascii=False).encode("utf-8")
 
@@ -1179,6 +1290,11 @@ PLAN_CODES_RE = re.compile(r"/api/studio/sessions/([A-Za-z0-9_-]{4,64})/plan-cod
 RERENDER_RE = re.compile(r"/api/studio/sessions/([A-Za-z0-9_-]{4,64})/rerender")
 EVIDENCE_PACK_RE = re.compile(r"^/api/studio/sessions/([A-Za-z0-9_-]{4,64})/evidence-pack$")
 LINEAGE_RE = re.compile(r"^/api/studio/sessions/([A-Za-z0-9_-]{4,64})/reference$")
+ALBUM_META_RE = re.compile(r"^/api/studio/albums/([A-Za-z0-9_-]{1,64})$")
+ALBUM_COVER_RE = re.compile(r"^/api/studio/albums/([A-Za-z0-9_-]{1,64})/cover$")
+SONG_RELEASE_RE = re.compile(r"^/api/studio/sessions/([A-Za-z0-9_-]{4,64})/release$")
+SONG_LOCK_RE = re.compile(r"^/api/studio/sessions/([A-Za-z0-9_-]{4,64})/lock$")
+LOCK_SIDECAR = "studio-lock.flag"
 STEM_ORDER = (("vocals", "人声"), ("instrumental", "伴奏"), ("drums", "鼓"), ("bass", "贝斯"), ("other", "其他"))
 AUDIO_TYPES = {
     "mp3": "audio/mpeg",
@@ -1243,6 +1359,28 @@ def _mark_custom_cover(sid: str) -> None:
         tmp.unlink(missing_ok=True)
 
 
+def _is_song_locked(sid: str) -> bool:
+    if not sid or not re.fullmatch(r"[A-Za-z0-9_-]{4,64}", str(sid)):
+        return False
+    return (OUT_DIR / "versions" / str(sid) / LOCK_SIDECAR).is_file()
+
+
+def _set_song_locked(sid: str, locked: bool) -> bool:
+    vdir = OUT_DIR / "versions" / sid
+    flag = vdir / LOCK_SIDECAR
+    if locked:
+        tmp = vdir / f".{LOCK_SIDECAR}.{os.getpid()}.tmp"
+        try:
+            tmp.write_text(f"{int(time.time())}\n", encoding="utf-8")
+            os.replace(tmp, flag)
+        except Exception:
+            tmp.unlink(missing_ok=True)
+            raise
+    else:
+        flag.unlink(missing_ok=True)
+    return locked
+
+
 def _has_modules(py: str, mods: tuple[str, ...]) -> bool:
     code = f"import importlib.util, sys; sys.exit(0 if all(importlib.util.find_spec(m) for m in {mods!r}) else 1)"
     try:
@@ -1288,11 +1426,22 @@ def _find_align_python() -> str | None:
 
 
 def _audio_stamp(vdir: Path) -> float:
-    # audio.f32/export-* are rewritten on every export, so only render sources decide staleness.
-    return max(
-        (p.stat().st_mtime for p in vdir.iterdir() if p.name == "session.json" or p.suffix in (".npy", ".npz")),
-        default=0.0,
-    )
+    # audio.f32/export-* are rewritten on every export, and session.json's mtime
+    # changes on metadata edits (rating/title/workspace) without altering audio.
+    stamps = [p.stat().st_mtime for p in vdir.iterdir() if p.suffix in (".npy", ".npz")]
+    sess = vdir / "session.json"
+    if sess.is_file():
+        try:
+            data = json.loads(sess.read_text(encoding="utf-8"))
+            updated = data.get("updated") if isinstance(data, dict) else None
+            if isinstance(updated, (int, float)) and not isinstance(updated, bool) and updated > 0:
+                stamps.append(float(updated))
+            elif not stamps:
+                stamps.append(sess.stat().st_mtime)
+        except Exception:
+            if not stamps:
+                stamps.append(sess.stat().st_mtime)
+    return max(stamps, default=0.0)
 
 
 def _parse_range(header: str, size: int):
@@ -1368,10 +1517,11 @@ class StudioHandler(SimpleHTTPRequestHandler):
             }
         )
 
-    def _proxy(self):
+    def _proxy(self, body=None):
         target = BACKEND_URL + self.path
-        length = int(self.headers.get("Content-Length") or 0)
-        body = self.rfile.read(length) if length > 0 else None
+        if body is None:
+            length = int(self.headers.get("Content-Length") or 0)
+            body = self.rfile.read(length) if length > 0 else None
 
         headers = {
             k: v for k, v in self.headers.items() if k.lower() not in HOP_BY_HOP
@@ -1406,8 +1556,14 @@ class StudioHandler(SimpleHTTPRequestHandler):
                     logger.exception("Offline local library upload failed")
                     self._send_json(HTTPStatus.INTERNAL_SERVER_ERROR, {"error": str(exc)})
                     return int(HTTPStatus.INTERNAL_SERVER_ERROR)
+            if self.command == "GET" and path_only == "/api/library":
+                self._send_json(HTTPStatus.OK, _read_local_library())
+                return int(HTTPStatus.OK)
             if self.command == "GET" and path_only == "/api/sessions":
-                raw = self._enrich_sessions_payload(_build_local_sessions_payload())
+                qs = urllib.parse.parse_qs(urllib.parse.urlparse(self.path).query)
+                ws = (qs.get("workspace") or ["default"])[0]
+                pl = (qs.get("playlist") or [""])[0]
+                raw = self._enrich_sessions_payload(_build_local_sessions_payload(workspace=ws, playlist=pl))
                 self.send_response(HTTPStatus.OK)
                 self.send_header("Content-Type", "application/json; charset=utf-8")
                 self.send_header("Content-Length", str(len(raw)))
@@ -1609,7 +1765,9 @@ class StudioHandler(SimpleHTTPRequestHandler):
         lrc_file = vdir / "lyrics.lrc"
         style_cache = llm_assistant.read_style_cache(vdir)
         sess_file = vdir / "session.json"
-        if not lrc_file.is_file() and not style_cache and not sess_file.is_file():
+        rel_file = vdir / "studio-release.json"
+        lock_file = vdir / LOCK_SIDECAR
+        if not lrc_file.is_file() and not style_cache and not sess_file.is_file() and not rel_file.is_file() and not lock_file.is_file():
             return raw
         try:
             data = json.loads(raw.decode("utf-8"))
@@ -1651,9 +1809,14 @@ class StudioHandler(SimpleHTTPRequestHandler):
             except Exception as err:
                 logger.warning("Resolve provenance for %s failed: %s", sid, err)
             if lrc_file.is_file():
-                data["studio_lrc"] = lrc_file.read_text(encoding="utf-8")
+                data["studio_lrc"] = _strip_lrc_tags(lrc_file.read_text(encoding="utf-8"))
+            if rel_file.is_file():
+                release = _read_song_release(vdir)
+                if release:
+                    data["studio_release"] = release
             if style_cache:
                 data["studio_style_cache"] = style_cache
+            data.setdefault("song", {})["locked"] = lock_file.is_file()
             return json.dumps(data, ensure_ascii=False).encode("utf-8")
         except Exception as err:
             logger.warning("Enrich session detail %s failed: %s", sid, err)
@@ -3119,6 +3282,22 @@ class StudioHandler(SimpleHTTPRequestHandler):
             item["has_lyrics"] = bool((opts.get("lyrics") or "").strip())
             if song.get("comment") and not item.get("comment"):
                 item["comment"] = song["comment"]
+            sc = {}
+            lineage_file = OUT_DIR / "versions" / sid / evidence_pack.LINEAGE_SIDECAR
+            if lineage_file.is_file():
+                try:
+                    loaded_sc = json.loads(lineage_file.read_text(encoding="utf-8"))
+                    if isinstance(loaded_sc, dict):
+                        sc = loaded_sc
+                except Exception:
+                    sc = {}
+            ref_id = str(opts.get("reference_id") or song.get("reference_id") or sc.get("reference_id") or "").strip()
+            ref_title = str(opts.get("reference_title") or sc.get("reference_title") or "").strip()
+            if ref_id:
+                item["reference_id"] = ref_id
+            if ref_title:
+                item["reference_title"] = ref_title
+            item["locked"] = _is_song_locked(sid)
         return json.dumps(data, ensure_ascii=False).encode("utf-8")
 
     def _write_upstream_response(self, status, headers, stream):
@@ -3292,6 +3471,29 @@ class StudioHandler(SimpleHTTPRequestHandler):
         if path_only == "/api/studio/addons/status":
             installed = self._is_audio_encoder_installed()
             return self._send_json(HTTPStatus.OK, {"audio_encoder": installed, "hissyfilter": installed})
+        if path_only == "/api/studio/albums":
+            meta = _read_albums_meta()
+            ids = set(meta.keys())
+            for pl in _read_local_library().get("playlists", []):
+                if isinstance(pl, dict) and pl.get("id"):
+                    ids.add(str(pl["id"]))
+            return self._send_json(HTTPStatus.OK, {"albums": {aid: _format_album_meta_entry(aid, meta.get(aid)) for aid in ids}})
+        album_cover_m = ALBUM_COVER_RE.fullmatch(path_only)
+        if album_cover_m:
+            cover_path = _album_cover_path(album_cover_m[1])
+            if cover_path is None:
+                return self._send_json(HTTPStatus.NOT_FOUND, {"error": "Album cover not found"})
+            data = cover_path.read_bytes()
+            self.send_response(HTTPStatus.OK)
+            self.send_header("Content-Type", _ALBUM_COVER_MIME.get(cover_path.suffix.lower(), "image/jpeg"))
+            self.send_header("Content-Length", str(len(data)))
+            self.send_header("Cache-Control", "no-cache")
+            self.end_headers()
+            self.wfile.write(data)
+            return
+        song_rel_m = SONG_RELEASE_RE.fullmatch(path_only)
+        if song_rel_m:
+            return self._send_json(HTTPStatus.OK, {"id": song_rel_m[1], "release": _read_song_release(OUT_DIR / "versions" / song_rel_m[1])})
         if path_only == "/api/studio-config":
             payload = json.dumps(
                 {
@@ -3606,6 +3808,75 @@ class StudioHandler(SimpleHTTPRequestHandler):
         lin_m = LINEAGE_RE.fullmatch(path_only)
         if lin_m:
             return self._handle_save_session_reference(lin_m[1])
+        album_cover_m = ALBUM_COVER_RE.fullmatch(path_only)
+        if album_cover_m:
+            aid = album_cover_m[1]
+            ctype = (self.headers.get("Content-Type") or "").split(";", 1)[0].strip().lower()
+            ext = _ALBUM_COVER_TYPES.get(ctype)
+            if not ext:
+                return self._send_json(HTTPStatus.BAD_REQUEST, {"error": "Only JPG, PNG, or WebP images are supported"})
+            try:
+                length = int(self.headers.get("Content-Length") or 0)
+            except ValueError:
+                length = 0
+            if length <= 0 or length > 10 * 1024 * 1024:
+                return self._send_json(HTTPStatus.BAD_REQUEST, {"error": "Image size must be between 1 byte and 10 MB"})
+            raw_img = self.rfile.read(length)
+            covers_dir = OUT_DIR / "versions" / "studio-album-covers"
+            covers_dir.mkdir(parents=True, exist_ok=True)
+            dst = covers_dir / f"{aid}{ext}"
+            tmp = covers_dir / f".{aid}.{os.getpid()}.tmp"
+            tmp.write_bytes(raw_img)
+            for old_ext in (".jpg", ".jpeg", ".png", ".webp"):
+                old_p = covers_dir / f"{aid}{old_ext}"
+                if old_p != dst and old_p.is_file():
+                    old_p.unlink(missing_ok=True)
+            os.replace(tmp, dst)
+            return self._send_json(HTTPStatus.OK, {"ok": True, "cover_url": f"/api/studio/albums/{aid}/cover"})
+        album_meta_m = ALBUM_META_RE.fullmatch(path_only)
+        if album_meta_m:
+            aid = album_meta_m[1]
+            try:
+                req = self._read_json_body()
+            except Exception:
+                return self._send_json(HTTPStatus.BAD_REQUEST, {"error": "Invalid JSON body"})
+            if not isinstance(req, dict):
+                return self._send_json(HTTPStatus.BAD_REQUEST, {"error": "Invalid JSON body"})
+            with _ALBUMS_META_LOCK:
+                all_meta = _read_albums_meta()
+                cur = all_meta.get(aid) if isinstance(all_meta.get(aid), dict) else {}
+                cur["description"] = str(req.get("description") or "").strip()[:4000]
+                cur["artist"] = str(req.get("artist") or "").strip()[:200]
+                cur["genre"] = str(req.get("genre") or "").strip()[:200]
+                cur["release_date"] = str(req.get("release_date") or "").strip()[:32]
+                all_meta[aid] = cur
+                _write_albums_meta(all_meta)
+            return self._send_json(HTTPStatus.OK, {"ok": True, "album": _format_album_meta_entry(aid, cur)})
+        song_rel_m = SONG_RELEASE_RE.fullmatch(path_only)
+        if song_rel_m:
+            sid = song_rel_m[1]
+            vdir = OUT_DIR / "versions" / sid
+            if not vdir.is_dir():
+                return self._send_json(HTTPStatus.NOT_FOUND, {"error": "Session directory not found"})
+            try:
+                req = self._read_json_body()
+            except Exception:
+                return self._send_json(HTTPStatus.BAD_REQUEST, {"error": "Invalid JSON body"})
+            if not isinstance(req, dict):
+                return self._send_json(HTTPStatus.BAD_REQUEST, {"error": "Invalid JSON body"})
+            saved = {
+                "artist": str(req.get("artist") or "").strip()[:200],
+                "lyricist": str(req.get("lyricist") or "").strip()[:200],
+                "composer": str(req.get("composer") or "").strip()[:200],
+                "arranger": str(req.get("arranger") or "").strip()[:200],
+                "genre": str(req.get("genre") or "").strip()[:200],
+                "language": str(req.get("language") or "").strip()[:100],
+                "release_date": str(req.get("release_date") or "").strip()[:32],
+                "description": str(req.get("description") or "").strip()[:4000],
+                "lyrics": str(req.get("lyrics") or "")[:30000],
+            }
+            _atomic_write_json(vdir / "studio-release.json", saved)
+            return self._send_json(HTTPStatus.OK, {"ok": True, "release": saved})
         if path_only == "/api/studio/rvc-bridge/convert":
             return self._handle_rvc_bridge_convert()
         if path_only == "/api/studio/save-download":
@@ -3630,6 +3901,31 @@ class StudioHandler(SimpleHTTPRequestHandler):
             ok, err = _ensure_engine_awake()
             if not ok:
                 return self._send_json(HTTPStatus.SERVICE_UNAVAILABLE, {"error": err})
+        song_lock_m = SONG_LOCK_RE.fullmatch(path_only)
+        if song_lock_m:
+            sid = song_lock_m[1]
+            vdir = OUT_DIR / "versions" / sid
+            if not vdir.is_dir():
+                return self._send_json(HTTPStatus.NOT_FOUND, {"error": "Session directory not found"})
+            try:
+                req = self._read_json_body()
+            except Exception:
+                return self._send_json(HTTPStatus.BAD_REQUEST, {"error": "Invalid JSON body"})
+            if not isinstance(req, dict) or not isinstance(req.get("locked"), bool):
+                return self._send_json(HTTPStatus.BAD_REQUEST, {"error": "locked boolean is required"})
+            _set_song_locked(sid, req["locked"])
+            return self._send_json(HTTPStatus.OK, {"ok": True, "id": sid, "locked": req["locked"]})
+        if path_only == "/api/library":
+            length = int(self.headers.get("Content-Length") or 0)
+            raw_body = self.rfile.read(length) if length > 0 else b""
+            if raw_body:
+                try:
+                    req = json.loads(raw_body.decode("utf-8"))
+                except Exception:
+                    req = None
+                if isinstance(req, dict) and req.get("action") == "delete_song" and _is_song_locked(req.get("id")):
+                    return self._send_json(HTTPStatus.CONFLICT, {"error": "作品已锁定，请先解锁后再删除"})
+            return self._proxy(body=raw_body) if self._should_proxy() else self.send_error(HTTPStatus.NOT_FOUND)
         return self._proxy() if self._should_proxy() else self.send_error(HTTPStatus.NOT_FOUND)
 
     def do_PUT(self):
@@ -3639,6 +3935,10 @@ class StudioHandler(SimpleHTTPRequestHandler):
         return self._proxy() if self._should_proxy() else self.send_error(HTTPStatus.NOT_FOUND)
 
     def do_DELETE(self):
+        path_only = self.path.split("?", 1)[0]
+        del_m = re.fullmatch(r"/api/sessions/([A-Za-z0-9_-]{4,64})", path_only)
+        if del_m and _is_song_locked(del_m.group(1)):
+            return self._send_json(HTTPStatus.CONFLICT, {"error": "作品已锁定，请先解锁后再删除"})
         return self._proxy() if self._should_proxy() else self.send_error(HTTPStatus.NOT_FOUND)
 
     def do_OPTIONS(self):

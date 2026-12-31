@@ -3111,7 +3111,6 @@ function buildGeneratePayload(info, mode, ref, override = null) {
   const isInspireInst = mode === "inspire" && Boolean(state.inspireInst);
   const langVal = isInspireInst ? "" : ($("language").value || override?.language || "");
   if (langVal) payload.language = langVal;
-  applyDurationModeToPayload(payload);
   // Delegate per-track random seeding to the engine when batch > 1 in random mode to avoid duplicate tracks.
   if (!(state.seedMode === "random" && payload.batch > 1)) {
     const rawSeed = $("seed").value.trim();
@@ -3119,14 +3118,22 @@ function buildGeneratePayload(info, mode, ref, override = null) {
     if (rawSeed !== "" && Number.isFinite(seedVal) && seedVal >= 0) payload.seed = seedVal;
   }
 
+  const bpmVal = override?.bpm ?? ($("bpm").value ? Number($("bpm").value) : null);
+  const keyVal = override?.keyscale ?? $("keyscale").value.trim();
+  const tsVal = $("timesignature").value.trim();
   if (!hideTheory) {
-    const bpmVal = override?.bpm ?? ($("bpm").value ? Number($("bpm").value) : null);
-    const keyVal = override?.keyscale ?? $("keyscale").value.trim();
-    const tsVal = $("timesignature").value.trim();
     if (bpmVal) payload.bpm = bpmVal;
     if (keyVal) payload.keyscale = keyVal;
     if (tsVal) payload.timesignature = tsVal;
   }
+  applyDurationModeToPayload(payload, {
+    lyrics: rawLyricsVal,
+    caption: captionVal,
+    bpm: hideTheory ? null : bpmVal,
+    timesignature: tsVal,
+    useRef,
+    maxCap: isYue2 ? 360 : 600,
+  });
 
   if (isYue2) {
     let cot = document.querySelector('input[name="yue2_cot"]:checked')?.value || "flash_lm";

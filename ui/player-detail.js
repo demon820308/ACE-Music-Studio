@@ -1,6 +1,6 @@
-import { state, api, $, activeModel, fmtShortDate, fmtTime, audio, toast, showError, SVG_PLAY, SVG_LOADING, SVG_PAUSE, SVG_MUTE, SVG_VOL, showDialog, triggerDownload } from "/core.js";
+import { state, api, $, activeModel, fmtShortDate, fmtTime, audio, toast, showError, SVG_PLAY, SVG_LOADING, SVG_PAUSE, SVG_MUTE, SVG_VOL, SVG_LOCK, SVG_UNLOCK, showDialog, triggerDownload, openModal, closeModal } from "/core.js";
 import { t } from "/i18n.js";
-import { renderLibrary, loadLibrary, filteredSessions, openSongContextMenu } from "/library.js";
+import { renderLibrary, loadLibrary, filteredSessions, openSongContextMenu, getSongAlbumIds, toggleSongInAlbum, createAlbumWithSong, buildLineageIndex, setFamilyFilter } from "/library.js";
 import { syncRetakeVisibility, switchModelTo } from "/settings.js";
 import { setReference, setMode, setSeedMode, syncStyleChips, setRunningUI, pollEvents, runStudioTask } from "/composer.js";
 import { openStemsModal, openEvidenceModal } from "/audio-tools.js";
@@ -59,6 +59,13 @@ export async function openDetail(id, autoplay = false) {
     $("detail-dislike").classList.toggle("active", (song.rating || 0) < 0);
     $("bar-like").classList.toggle("active", (song.rating || 0) > 0);
     $("bar-dislike").classList.toggle("active", (song.rating || 0) < 0);
+    const locked = Boolean(song.locked);
+    syncLockBtn($("detail-lock"), locked);
+    syncLockBtn($("bar-lock"), locked);
+    if ($("btn-detail-delete")) {
+      $("btn-detail-delete").disabled = locked;
+      $("btn-detail-delete").title = locked ? t("song.lockedDeleteBlocked") : "";
+    }
     if ($("detail-workspace")) $("detail-workspace").value = song.workspace || "default";
 
     const src = opts.repaired_from ? "重绘" : (opts.upload ? "上传" : (opts.score ? "翻唱" : "灵感"));
@@ -87,6 +94,47 @@ export async function openDetail(id, autoplay = false) {
       };
     }
 
+    const coversBlock = $("detail-covers-block");
+    const treeEl = $("detail-lineage-tree");
+    if (coversBlock && treeEl) {
+      const lineage = buildLineageIndex(state.sessions);
+      const familyIds = lineage.byId.has(id) ? lineage.getFamilyIds(id) : new Set();
+      if (familyIds.size > 1) {
+        const rootId = lineage.getRootId(id);
+        treeEl.replaceChildren();
+        const visited = new Set();
+        const appendNode = (nid, depth) => {
+          if (!nid || visited.has(nid)) return;
+          visited.add(nid);
+          const nodeSong = lineage.byId.get(nid);
+          if (!nodeSong) return;
+          const btn = document.createElement("button");
+          btn.type = "button";
+          btn.className = `lineage-node${nid === id ? " is-current" : ""}`;
+          btn.style.paddingLeft = `${8 + depth * 14}px`;
+          if (depth > 0) {
+            const br = document.createElement("span");
+            br.className = "lineage-node-branch";
+            br.textContent = "└";
+            btn.append(br);
+          }
+          const lbl = document.createElement("span");
+          lbl.className = "lineage-node-title";
+          lbl.textContent = nodeSong.title || t("lib.untitled");
+          btn.append(lbl);
+          btn.onclick = () => { if (nid !== id) openDetail(nid, false); };
+          treeEl.append(btn);
+          for (const ch of lineage.childrenById.get(nid) || []) appendNode(ch, depth + 1);
+        };
+        appendNode(rootId, 0);
+        const famBtn = $("btn-detail-family-filter");
+        if (famBtn) famBtn.onclick = () => setFamilyFilter(rootId);
+        coversBlock.hidden = false;
+      } else {
+        coversBlock.hidden = true;
+      }
+    }
+
     const planText = (opts.plan_caption || "").trim();
     $("detail-plan-block").hidden = !planText;
     $("detail-plan").textContent = planText;
@@ -101,7 +149,7 @@ export async function openDetail(id, autoplay = false) {
     if (toggleCap) toggleCap.hidden = true;
 
     const rawLyrics = (opts.lyrics || "").trim();
-    const effectiveLyrics = (detail.studio_lrc || rawLyrics).trim();
+    const effectiveLyrics = stripSectionTagsFromLrc((detail.studio_lrc || rawLyrics).trim());
     let currentLyrics = effectiveLyrics;
     $("detail-lyrics").textContent = formatLyricsForDisplay(currentLyrics) || "暂无歌词";
     const heroLyricsInput = $("detail-hero-lyrics-input");
@@ -179,28 +227,8 @@ export async function openDetail(id, autoplay = false) {
     renderDetailLyrics(id, effectiveLyrics, song.seconds || (state.playingId === id ? audio.duration : 0), song.title, cap || src);
     updateDownloadLink(id);
 
-    // Playlists chips
-    const plWrap = $("detail-playlists");
-    plWrap.replaceChildren();
-    const songPls = new Set(song.playlists || []);
-    for (const pl of state.collections.playlists || []) {
-      const btn = document.createElement("button");
-      btn.type = "button";
-      btn.className = `mini-tag${songPls.has(pl.id) ? " active" : ""}`;
-      btn.textContent = pl.name || pl.id;
-      btn.onclick = async () => {
-        const next = new Set(songPls);
-        if (next.has(pl.id)) next.delete(pl.id);
-        else next.add(pl.id);
-        await api(`/api/sessions/${id}/song`, { playlists: [...next] });
-        await openDetail(id, false);
-        await loadLibrary();
-      };
-      plWrap.append(btn);
-    }
-    if (!plWrap.children.length) {
-      plWrap.innerHTML = '<span class="muted" style="font-size:11px;">暂无播放列表</span>';
-    }
+    renderDetailAlbums(id);
+    renderDetailReleaseSummary(detail);
 
     // Stage Timeline & Trace log
     const evs = detail.events || [];
@@ -300,6 +328,28 @@ export function saveLyricCal(id, cal) {
       localStorage.setItem(`acemusic_lrc_cal_${id}`, JSON.stringify(cal));
     }
   } catch {}
+}
+
+function stripSectionTagsFromLrc(text) {
+  const raw = String(text || "");
+  const hasTs = /\[\d{1,2}:\d{2}(?:\.\d{1,3})?\]/.test(raw);
+  if (!hasTs) return raw.trim();
+  const lrcPrefixRe = /^(?:\[\d{1,2}:\d{2}(?:\.\d{1,3})?\]\s*)+/;
+  const tagOnlyRe = /^\[[^\]]+\]$/;
+  const out = [];
+  for (const ln of raw.split(/\r?\n/)) {
+    const s = ln.trim();
+    if (!s) continue;
+    const m = s.match(lrcPrefixRe);
+    if (m) {
+      const body = s.slice(m[0].length).trim();
+      if (!body || tagOnlyRe.test(body)) continue;
+      out.push(s);
+    } else if (!tagOnlyRe.test(s)) {
+      out.push(s);
+    }
+  }
+  return out.join("\n").trim();
 }
 
 function formatLyricsForDisplay(raw) {
@@ -606,9 +656,11 @@ function renderDetailLyrics(id, rawLyrics, durationSec, title, sub) {
       });
       if (res?.lrc) {
         ok = true;
+        const cleanLrc = stripSectionTagsFromLrc(res.lrc);
+        if (state.activeDetail) state.activeDetail.studio_lrc = cleanLrc;
         saveLyricCal(id, { offset: 0, anchors: [] });
-        renderDetailLyrics(id, res.lrc, durationSec, title, sub);
-        window.dispatchEvent(new CustomEvent("studio-lyrics-changed", { detail: { id, lyrics: res.lrc, clearFia: true } }));
+        renderDetailLyrics(id, cleanLrc, durationSec, title, sub);
+        window.dispatchEvent(new CustomEvent("studio-lyrics-changed", { detail: { id, lyrics: cleanLrc, clearFia: true } }));
         toast("歌词自动对齐完成", "ok");
       }
     } catch (err) {
@@ -904,6 +956,33 @@ for (const [btnId, val] of [["detail-like", 1], ["detail-dislike", -1], ["bar-li
   };
 }
 
+function syncLockBtn(btn, locked) {
+  if (!btn) return;
+  btn.classList.toggle("is-locked", locked);
+  btn.innerHTML = locked ? SVG_LOCK : SVG_UNLOCK;
+  btn.title = locked ? t("song.unlock") : t("song.lock");
+  btn.setAttribute("aria-pressed", String(locked));
+}
+
+for (const btnId of ["detail-lock", "bar-lock"]) {
+  const btn = $(btnId);
+  if (!btn) continue;
+  btn.onclick = async () => {
+    const id = btnId.startsWith("bar-") ? (state.playingId || state.activeId) : state.activeId;
+    if (!id) return;
+    const item = state.sessions.find((s) => s.id === id);
+    const cur = Boolean(state.activeId === id ? state.activeDetail?.song?.locked : item?.locked);
+    const next = !cur;
+    try {
+      await api(`/api/studio/sessions/${id}/lock`, { locked: next });
+      toast(next ? t("song.locked") : t("song.unlocked"), "ok");
+      if (state.activeId === id) await openDetail(id, false);
+      else syncLockBtn($("bar-lock"), next);
+      await loadLibrary();
+    } catch (err) { showError(err.message); }
+  };
+}
+
 $("detail-workspace").onchange = async (e) => {
   if (!state.activeId) return;
   try {
@@ -911,6 +990,176 @@ $("detail-workspace").onchange = async (e) => {
     await loadLibrary();
   } catch (err) { showError(err.message); }
 };
+
+function renderDetailAlbums(songId) {
+  const plWrap = $("detail-playlists");
+  if (!plWrap) return;
+  plWrap.replaceChildren();
+  const songAlbums = getSongAlbumIds(songId);
+  for (const pl of state.collections.playlists || []) {
+    const btn = document.createElement("button");
+    btn.type = "button";
+    btn.className = `mini-tag${songAlbums.has(pl.id) ? " active" : ""}`;
+    btn.textContent = pl.name || pl.id;
+    btn.onclick = async () => {
+      try {
+        await toggleSongInAlbum(pl.id, songId);
+      } catch (err) {
+        showError(err.message);
+      }
+    };
+    plWrap.append(btn);
+  }
+  if (!plWrap.children.length) {
+    const empty = document.createElement("span");
+    empty.className = "muted";
+    empty.style.fontSize = "11px";
+    empty.textContent = t("ui.j128");
+    plWrap.append(empty);
+  }
+}
+
+$("btn-detail-new-album")?.addEventListener("click", async () => {
+  if (!state.activeId) return;
+  try {
+    await createAlbumWithSong(state.activeId);
+  } catch (err) {
+    showError(err.message);
+  }
+});
+
+window.addEventListener("studio-collections-updated", () => {
+  if (state.activeId) renderDetailAlbums(state.activeId);
+});
+
+function renderDetailReleaseSummary(detail) {
+  const el = $("detail-release-summary");
+  if (!el) return;
+  const rel = detail?.studio_release || {};
+  const metaParts = [
+    rel.artist ? `${t("release.artist")}: ${rel.artist}` : "",
+    rel.lyricist ? `${t("release.lyricist")}: ${rel.lyricist}` : "",
+    rel.composer ? `${t("release.composer")}: ${rel.composer}` : "",
+    rel.genre || "",
+    rel.release_date || "",
+  ].filter(Boolean);
+  const lines = [];
+  if (metaParts.length) lines.push(metaParts.join(" · "));
+  if (rel.description) {
+    lines.push(rel.description.length > 120 ? `${rel.description.slice(0, 120)}…` : rel.description);
+  }
+  el.textContent = lines.length ? lines.join("\n") : t("release.emptyHint");
+}
+
+function _latestCleanLyricsForRelease(detail) {
+  return stripSectionTagsFromLrc((detail?.studio_lrc || detail?.options?.lyrics || "").trim());
+}
+
+function _updateRelLyricsHint(text) {
+  const hint = $("rel-lyrics-hint");
+  if (!hint) return;
+  const hasTs = /\[\d{1,2}:\d{2}(?:\.\d{1,3})?\]/.test(String(text || ""));
+  hint.textContent = hasTs ? t("release.lyricsHintLrc") : t("release.lyricsHintPlain");
+}
+
+function openSongReleaseModal() {
+  if (!state.activeId || !state.activeDetail) return;
+  const id = state.activeId;
+  const detail = state.activeDetail;
+  const song = detail.song || {};
+  const opts = detail.options || {};
+  const rel = detail.studio_release || {};
+  const albumIds = getSongAlbumIds(id);
+  const albumNames = (state.collections.playlists || [])
+    .filter((p) => albumIds.has(p.id))
+    .map((p) => p.name || p.id);
+  const defaultDate = song.updated ? new Date(song.updated * 1000).toISOString().slice(0, 10) : new Date().toISOString().slice(0, 10);
+  const autoLyrics = _latestCleanLyricsForRelease(detail);
+  const lyricsVal = rel.lyrics ? stripSectionTagsFromLrc(rel.lyrics) : autoLyrics;
+
+  $("rel-cover").src = `/api/sessions/${id}/cover?v=${Date.now()}`;
+  $("rel-title").value = song.title || "";
+  $("rel-artist").value = rel.artist || "";
+  $("rel-lyricist").value = rel.lyricist || "";
+  $("rel-composer").value = rel.composer || "";
+  $("rel-arranger").value = rel.arranger || "";
+  $("rel-album").value = albumNames.length ? albumNames.join(" / ") : t("release.noAlbum");
+  $("rel-genre").value = rel.genre || "";
+  $("rel-language").value = rel.language || opts.vocal_language || opts.language || "";
+  $("rel-date").value = rel.release_date || defaultDate;
+  $("rel-desc").value = rel.description || "";
+  $("rel-lyrics").value = lyricsVal;
+  _updateRelLyricsHint(lyricsVal);
+  openModal("modal-song-release");
+}
+
+$("btn-edit-release")?.addEventListener("click", openSongReleaseModal);
+$("btn-rel-cover")?.addEventListener("click", () => $("cover-upload-input")?.click());
+$("btn-rel-sync-lyrics")?.addEventListener("click", () => {
+  const clean = _latestCleanLyricsForRelease(state.activeDetail);
+  $("rel-lyrics").value = clean;
+  _updateRelLyricsHint(clean);
+});
+$("btn-rel-copy-lyrics")?.addEventListener("click", async () => {
+  await navigator.clipboard?.writeText($("rel-lyrics").value || "");
+  toast(t("release.copied"), "ok");
+});
+$("btn-rel-download-lrc")?.addEventListener("click", () => {
+  const text = $("rel-lyrics").value || "";
+  const title = ($("rel-title").value.trim() || "lyrics").replace(/[\\/:*?"<>|]/g, "_");
+  const blob = new Blob([text], { type: "text/plain;charset=utf-8" });
+  triggerDownload(blob, `${title}.lrc`);
+});
+$("btn-rel-copy-all")?.addEventListener("click", async () => {
+  const lines = [
+    `${t("release.songTitle")}: ${$("rel-title").value.trim()}`,
+    `${t("release.artist")}: ${$("rel-artist").value.trim()}`,
+    `${t("release.lyricist")}: ${$("rel-lyricist").value.trim()}`,
+    `${t("release.composer")}: ${$("rel-composer").value.trim()}`,
+    `${t("release.arranger")}: ${$("rel-arranger").value.trim()}`,
+    `${t("release.album")}: ${$("rel-album").value.trim()}`,
+    `${t("release.genre")}: ${$("rel-genre").value.trim()}`,
+    `${t("release.language")}: ${$("rel-language").value.trim()}`,
+    `${t("release.releaseDate")}: ${$("rel-date").value.trim()}`,
+    `${t("release.desc")}: ${$("rel-desc").value.trim()}`,
+    "",
+    $("rel-lyrics").value.trim(),
+  ].filter((ln, i, arr) => i >= arr.length - 1 || !ln.endsWith(": "));
+  await navigator.clipboard?.writeText(lines.join("\n"));
+  toast(t("release.copied"), "ok");
+});
+$("btn-rel-save")?.addEventListener("click", async () => {
+  if (!state.activeId || !state.activeDetail) return;
+  const id = state.activeId;
+  const nextTitle = $("rel-title").value.trim();
+  const prevTitle = state.activeDetail.song?.title || "";
+  const payload = {
+    artist: $("rel-artist").value.trim(),
+    lyricist: $("rel-lyricist").value.trim(),
+    composer: $("rel-composer").value.trim(),
+    arranger: $("rel-arranger").value.trim(),
+    genre: $("rel-genre").value.trim(),
+    language: $("rel-language").value.trim(),
+    release_date: $("rel-date").value.trim(),
+    description: $("rel-desc").value.trim(),
+    lyrics: $("rel-lyrics").value,
+  };
+  try {
+    if (nextTitle && nextTitle !== prevTitle) {
+      await api(`/api/sessions/${id}/song`, { title: nextTitle });
+      if (state.activeDetail.song) state.activeDetail.song.title = nextTitle;
+      $("detail-title").value = nextTitle;
+    }
+    const res = await api(`/api/studio/sessions/${id}/release`, payload);
+    state.activeDetail.studio_release = res?.release || payload;
+    renderDetailReleaseSummary(state.activeDetail);
+    closeModal("modal-song-release");
+    if (nextTitle && nextTitle !== prevTitle) await loadLibrary();
+    toast(t("release.saved"), "ok");
+  } catch (err) {
+    showError(err.message);
+  }
+});
 
 $("btn-change-cover").onclick = () => $("cover-upload-input").click();
 $("cover-upload-input").onchange = async (e) => {
@@ -1062,6 +1311,10 @@ if ($("btn-render-with-yue2")) {
 
 $("btn-detail-delete").onclick = async () => {
   if (!state.activeId) return;
+  if (state.activeDetail?.song?.locked) {
+    toast(t("song.lockedDeleteBlocked"), "err");
+    return;
+  }
   const ok = await showDialog({ title: "删除作品", message: "确定删除这首作品吗？删除后无法恢复。" });
   if (!ok) return;
   try {

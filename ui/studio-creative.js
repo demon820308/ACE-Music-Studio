@@ -2,9 +2,11 @@
 import { $, api, toast, state, openModal, closeAllModals, onModalClose, showError, fmtTime } from "/core.js";
 import { t } from "/i18n.js";
 import { loadLibrary } from "/library.js";
+import { resolveAutoDurationFloor } from "/duration-estimator.js";
 
 const VALID_DUR_MODES = ["auto", "about", "at_most"];
 let currentDurMode = "auto";
+let lastDurEstimate = null;
 let planCodesModalEl = null;
 let blindModalEl = null;
 let blindAudioA = null;
@@ -49,9 +51,51 @@ export function setDurationMode(mode, { preserveValue = false } = {}) {
     if (next !== "about" && $("duration")) $("duration").value = "";
     if (next !== "at_most" && $("max_duration")) $("max_duration").value = "";
   }
+  updateDurationEstimateUI();
 }
 
-export function applyDurationModeToPayload(payload) {
+export function updateDurationEstimateUI() {
+  const wrap = $("dur-estimate-hint");
+  const textEl = $("dur-estimate-text");
+  const applyBtn = $("btn-dur-apply");
+  if (!wrap || !textEl) return;
+
+  const lyrics = $("lyrics")?.value || "";
+  const caption = $("caption")?.value || "";
+  const bpm = $("bpm")?.value ? Number($("bpm").value) : null;
+  const timesignature = $("timesignature")?.value?.trim() || "";
+  const est = resolveAutoDurationFloor({ lyrics, bpm, caption, timesignature });
+  lastDurEstimate = est;
+
+  if (!est) {
+    wrap.hidden = true;
+    return;
+  }
+
+  wrap.hidden = false;
+  const time = fmtTime(est.recommendedSec);
+  const bpmLabel = Math.round(est.bpm);
+  if (currentDurMode === "auto" && est.shouldAutoApply) {
+    textEl.textContent = t("dur.estAutoFloor", { lines: est.vocalLines, bpm: bpmLabel, time, sec: est.recommendedSec });
+    textEl.style.color = "var(--warn)";
+  } else if (currentDurMode === "auto" && !est.bpmKnown && est.vocalLines >= 44) {
+    textEl.textContent = t("dur.estWarnNoBpm", { lines: est.vocalLines, bpm: bpmLabel, time });
+    textEl.style.color = "var(--warn)";
+  } else if (est.bpmKnown) {
+    textEl.textContent = t("dur.estHint", { lines: est.vocalLines, bpm: bpmLabel, time, sec: est.recommendedSec });
+    textEl.style.color = "";
+  } else {
+    textEl.textContent = t("dur.estHintApprox", { lines: est.vocalLines, bpm: bpmLabel, time, sec: est.recommendedSec });
+    textEl.style.color = "";
+  }
+
+  if (applyBtn) {
+    const alreadyApplied = currentDurMode === "about" && Math.round(Number($("duration")?.value)) === est.recommendedSec;
+    applyBtn.hidden = alreadyApplied;
+  }
+}
+
+export function applyDurationModeToPayload(payload, ctx = {}) {
   delete payload.duration;
   delete payload.max_duration;
   if (currentDurMode === "about") {
@@ -60,6 +104,18 @@ export function applyDurationModeToPayload(payload) {
   } else if (currentDurMode === "at_most") {
     const v = Number($("max_duration")?.value);
     if (Number.isFinite(v) && v > 0) payload.max_duration = v;
+  } else if (currentDurMode === "auto" && !ctx.useRef) {
+    const est = resolveAutoDurationFloor({
+      lyrics: ctx.lyrics,
+      caption: ctx.caption,
+      bpm: ctx.bpm,
+      timesignature: ctx.timesignature,
+      maxCap: ctx.maxCap,
+    });
+    if (est?.shouldAutoApply) {
+      payload.duration = est.recommendedSec;
+      toast(t("dur.autoApplied", { sec: est.recommendedSec, time: fmtTime(est.recommendedSec) }));
+    }
   }
   return payload;
 }
@@ -68,6 +124,20 @@ function initDurationModeUI() {
   document.querySelectorAll("[data-dur-mode]").forEach((btn) => {
     btn.onclick = () => setDurationMode(btn.dataset.durMode, { preserveValue: true });
   });
+  const applyBtn = $("btn-dur-apply");
+  if (applyBtn) {
+    applyBtn.onclick = () => {
+      if (!lastDurEstimate) return;
+      if ($("duration")) $("duration").value = String(lastDurEstimate.recommendedSec);
+      setDurationMode("about", { preserveValue: true });
+    };
+  }
+  for (const id of ["lyrics", "bpm", "timesignature", "caption", "duration"]) {
+    const el = $(id);
+    if (!el) continue;
+    el.addEventListener("input", updateDurationEstimateUI);
+    el.addEventListener("change", updateDurationEstimateUI);
+  }
   setDurationMode(inferDurationMode({ duration: $("duration")?.value, max_duration: $("max_duration")?.value }), { preserveValue: true });
 }
 
@@ -77,73 +147,13 @@ function durModeLabel(mode) {
   return t("dur.auto");
 }
 
-function ensureDetailPlanCodesBlock() {
-  let block = $("detail-plan-codes-block");
-  if (block) return block;
-  const anchor = $("detail-plan-block");
-  if (!anchor?.parentElement) return null;
-  block = document.createElement("div");
-  block.className = "detail-block";
-  block.id = "detail-plan-codes-block";
-  block.hidden = true;
-  block.innerHTML = `
-    <div class="detail-block-head">
-      <span id="detail-pc-title"></span>
-      <div class="detail-lyrics-tools">
-        <button type="button" class="lyric-tool-btn" id="btn-pc-edit"></button>
-        <button type="button" class="lyric-tool-btn active" id="btn-pc-rerender"></button>
-      </div>
-    </div>
-    <div class="detail-block-body" id="detail-pc-summary" style="font-size:12px;display:flex;gap:6px;flex-wrap:wrap;align-items:center;"></div>
-  `;
-  anchor.parentElement.insertBefore(block, anchor);
-  return block;
-}
-
-function renderPlanCodesBadges(snap) {
-  const wrap = $("detail-pc-summary");
-  if (!wrap) return;
-  wrap.replaceChildren();
-  const badges = [];
-  if (snap.saved) badges.push(t("pc.badgeSaved"));
-  badges.push(`${durModeLabel(snap.duration_mode)}${snap.duration ? ` ${snap.duration}s` : (snap.max_duration ? ` ${snap.max_duration}s` : "")}`);
-  if (snap.plan_caption) badges.push("Plan");
-  if (snap.score) badges.push("ABC");
-  if (snap.music_codes) badges.push("Codes");
-  if (snap.has_checkpoint_npz) badges.push("NPZ");
-  for (const label of badges) {
-    const tag = document.createElement("span");
-    tag.className = "mini-tag active";
-    tag.style.cursor = "default";
-    tag.textContent = label;
-    wrap.appendChild(tag);
-  }
-}
-
 export async function refreshDetailPlanCodes(id, detail) {
-  const block = ensureDetailPlanCodesBlock();
-  if (!block || !id) return;
-  $("detail-pc-title").textContent = t("pc.title");
-  $("btn-pc-edit").textContent = t("pc.editBtn");
-  $("btn-pc-rerender").textContent = t("pc.rerenderBtn");
-  $("btn-pc-edit").onclick = () => openPlanCodesModal(id);
-  $("btn-pc-rerender").onclick = () => rerenderSessionById(id);
-
-  try {
-    const snap = await api(`/api/studio/sessions/${encodeURIComponent(id)}/plan-codes`);
-    if (state.activeId !== id) return;
-    const hasData = Boolean(snap?.saved || snap?.plan_caption || snap?.score || snap?.music_codes || snap?.has_checkpoint_npz);
-    block.hidden = !hasData;
-    if (hasData) renderPlanCodesBadges(snap);
-  } catch {
-    block.hidden = true;
-  }
-
+  if (!id) return;
   const saveBtn = $("btn-save-plan-codes");
   if (saveBtn) {
     saveBtn.onclick = async () => {
       $("detail-create-menu")?.classList.remove("open");
-      await savePlanCodesForSession(id);
+      await openPlanCodesModal(id);
     };
   }
   const rerenderBtn = $("btn-rerender-session");
@@ -160,13 +170,6 @@ async function savePlanCodesForSession(id, body = {}) {
   try {
     const snap = await api(`/api/studio/sessions/${encodeURIComponent(id)}/plan-codes`, body);
     toast(t("pc.saved"));
-    if (state.activeId === id) {
-      const block = ensureDetailPlanCodesBlock();
-      if (block) {
-        block.hidden = false;
-        renderPlanCodesBadges(snap);
-      }
-    }
     return snap;
   } catch (err) {
     toast(t("pc.saveFailed", { err: err.message || err }), "err");

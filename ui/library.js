@@ -1,4 +1,4 @@
-import { state, $, api, fmtTime, audio, SVG_PAUSE, SVG_PLAY, SOURCE_LABEL, fmtMeter, SVG_LIKE, SVG_DISLIKE, SVG_SHARE, SVG_NOTE, SVG_DL, SVG_MORE, showDialog, showError, toast, triggerDownload } from "/core.js";
+import { state, $, api, fmtTime, audio, SVG_PAUSE, SVG_PLAY, SOURCE_LABEL, fmtMeter, SVG_LIKE, SVG_DISLIKE, SVG_SHARE, SVG_LOCK, SVG_UNLOCK, SVG_NOTE, SVG_DL, SVG_MORE, showDialog, showError, toast, triggerDownload, openModal, closeModal } from "/core.js";
 import { t } from "/i18n.js";
 import { openDetail, playAudioSafe } from "/player-detail.js";
 import { setRunningUI, pollEvents, songDrag, setReference } from "/composer.js";
@@ -83,7 +83,85 @@ function dayLabel(ts) {
   return d.toLocaleDateString("zh-CN", { month: "short", day: "numeric" });
 }
 
+export function buildLineageIndex(sessions = state.sessions) {
+  const byId = new Map();
+  const childrenById = new Map();
+  for (const s of sessions || []) {
+    if (!s?.id) continue;
+    byId.set(s.id, s);
+  }
+  for (const s of byId.values()) {
+    const pid = s.reference_id;
+    if (pid && pid !== s.id && byId.has(pid)) {
+      let arr = childrenById.get(pid);
+      if (!arr) { arr = []; childrenById.set(pid, arr); }
+      arr.push(s.id);
+    }
+  }
+  const getRootId = (id) => {
+    let cur = id;
+    const seen = new Set([cur]);
+    while (cur) {
+      const pid = byId.get(cur)?.reference_id;
+      if (!pid || !byId.has(pid) || seen.has(pid)) break;
+      seen.add(pid);
+      cur = pid;
+    }
+    return cur;
+  };
+  const getFamilyIds = (id) => {
+    const root = getRootId(id);
+    const out = new Set();
+    const stack = [root];
+    while (stack.length) {
+      const cid = stack.pop();
+      if (!cid || out.has(cid)) continue;
+      out.add(cid);
+      for (const ch of childrenById.get(cid) || []) {
+        if (!out.has(ch)) stack.push(ch);
+      }
+    }
+    return out;
+  };
+  const getDescendantCount = (id) => Math.max(0, getFamilyIdsFrom(id) - 1);
+  const getFamilyIdsFrom = (id) => {
+    const out = new Set();
+    const stack = [id];
+    while (stack.length) {
+      const cid = stack.pop();
+      if (!cid || out.has(cid)) continue;
+      out.add(cid);
+      for (const ch of childrenById.get(cid) || []) {
+        if (!out.has(ch)) stack.push(ch);
+      }
+    }
+    return out.size;
+  };
+  return { byId, childrenById, getRootId, getFamilyIds, getDescendantCount };
+}
+
+export function setFamilyFilter(songId) {
+  if (!songId) {
+    state.familyRootId = null;
+  } else {
+    const idx = buildLineageIndex(state.sessions);
+    state.familyRootId = idx.getRootId(songId);
+  }
+  renderLibrary();
+}
+
 export function filteredSessions() {
+  if (state.familyRootId) {
+    const idx = buildLineageIndex(state.sessions);
+    const family = idx.getFamilyIds(state.familyRootId);
+    const list = state.sessions.filter((s) => s.status === "complete" && family.has(s.id));
+    if (list.length) {
+      if (state.sort === "oldest") return [...list].sort((a, b) => (a.updated || 0) - (b.updated || 0));
+      if (state.sort === "title") return [...list].sort((a, b) => String(a.title || "").localeCompare(String(b.title || ""), "zh-CN"));
+      return list;
+    }
+    state.familyRootId = null;
+  }
   const q = state.search.trim().toLowerCase();
   const list = state.sessions.filter((s) => {
     if (s.status !== "complete") return false;
@@ -103,17 +181,129 @@ export function filteredSessions() {
   return list;
 }
 
+let albumMetaMap = {};
+let editingAlbumId = null;
+
+export function getAlbumMeta(albumId) {
+  return albumMetaMap[albumId] || {};
+}
+
+export function renderAlbumBanner() {
+  const banner = $("album-banner");
+  if (!banner) return;
+  if (!state.playlist) {
+    banner.hidden = true;
+    return;
+  }
+  const pl = (state.collections.playlists || []).find((p) => p.id === state.playlist);
+  if (!pl) {
+    banner.hidden = true;
+    return;
+  }
+  const meta = getAlbumMeta(pl.id);
+  const cover = $("album-banner-cover");
+  if (cover) {
+    cover.src = meta.has_cover && meta.cover_url ? `${meta.cover_url}?v=${Date.now()}` : "/logo.jpg";
+  }
+  $("album-banner-name").textContent = pl.name || pl.id;
+  const count = Array.isArray(pl.songs) ? pl.songs.length : 0;
+  const metaParts = [meta.artist, meta.genre, meta.release_date, t("album.trackCount", { count })].filter(Boolean);
+  $("album-banner-meta").textContent = metaParts.join(" · ");
+  const descEl = $("album-banner-desc");
+  descEl.textContent = meta.description || "";
+  descEl.hidden = !meta.description;
+  banner.hidden = false;
+}
+
+export function openAlbumMetaModal(albumId) {
+  const pl = (state.collections.playlists || []).find((p) => p.id === albumId);
+  if (!pl) return showError(t("ui.j019"));
+  editingAlbumId = albumId;
+  const meta = getAlbumMeta(albumId);
+  $("album-meta-cover").src = meta.has_cover && meta.cover_url ? `${meta.cover_url}?v=${Date.now()}` : "/logo.jpg";
+  $("album-meta-name").value = pl.name || "";
+  $("album-meta-artist").value = meta.artist || "";
+  $("album-meta-genre").value = meta.genre || "";
+  $("album-meta-date").value = meta.release_date || "";
+  $("album-meta-desc").value = meta.description || "";
+  openModal("modal-album-meta");
+}
+
+export function applyCollections(data) {
+  const workspaces = Array.isArray(data?.workspaces) ? data.workspaces : [];
+  const playlists = Array.isArray(data?.playlists) ? data.playlists : [];
+  state.collections = { workspaces, playlists };
+  if (state.workspace && state.workspace !== "default" && !workspaces.some((w) => w.id === state.workspace)) {
+    state.workspace = "default";
+  }
+  if (state.playlist && !playlists.some((p) => p.id === state.playlist)) {
+    state.playlist = "";
+  }
+  syncCollectionSelects();
+  renderAlbumBanner();
+  window.dispatchEvent(new CustomEvent("studio-collections-updated"));
+}
+
+export async function loadCollections() {
+  const [data, metaRes] = await Promise.all([
+    api("/api/library"),
+    api("/api/studio/albums").catch(() => null),
+  ]);
+  if (metaRes?.albums && typeof metaRes.albums === "object") {
+    albumMetaMap = metaRes.albums;
+  }
+  applyCollections(data);
+  return data;
+}
+
+export async function mutateLibrary(payload) {
+  const data = await api("/api/library", payload);
+  if (data?.workspaces || data?.playlists) applyCollections(data);
+  return data;
+}
+
+export function getSongAlbumIds(songId) {
+  const ids = new Set();
+  for (const pl of state.collections.playlists || []) {
+    if (Array.isArray(pl.songs) && pl.songs.includes(songId)) ids.add(pl.id);
+  }
+  return ids;
+}
+
+export async function toggleSongInAlbum(albumId, songId) {
+  if (!albumId || !songId) return;
+  const pl = (state.collections.playlists || []).find((p) => p.id === albumId);
+  const albumName = pl?.name || albumId;
+  const inAlbum = getSongAlbumIds(songId).has(albumId);
+  await mutateLibrary({ action: inAlbum ? "remove_song" : "add_song", id: albumId, song: songId });
+  toast(t(inAlbum ? "album.removed" : "album.added", { name: albumName }));
+  if (state.playlist === albumId) {
+    await loadLibrary();
+  }
+}
+
+export async function createAlbumWithSong(songId) {
+  const name = await showDialog({ title: t("ui.h275"), message: t("ui.j018"), inputDefault: "" });
+  if (!name) return;
+  const res = await mutateLibrary({ action: "create_playlist", name });
+  const pls = Array.isArray(res?.playlists) ? res.playlists : [];
+  const created = [...pls].reverse().find((p) => p.name === name) || pls.at(-1);
+  if (created?.id && songId) {
+    await mutateLibrary({ action: "add_song", id: created.id, song: songId });
+    toast(t("album.added", { name: created.name || name }));
+  }
+}
+
 function syncCollectionSelects() {
   const wss = state.collections.workspaces || [];
   const pls = state.collections.playlists || [];
   for (const selId of ["workspace-select", "detail-workspace"]) {
     const sel = $(selId);
     if (!sel) continue;
-    const prev = sel.value || "default";
     sel.replaceChildren();
     const defOpt = document.createElement("option");
     defOpt.value = "default";
-    defOpt.textContent = "默认工作区";
+    defOpt.textContent = t("ui.h448");
     sel.append(defOpt);
     for (const w of wss) {
       if (w.id === "default") continue;
@@ -122,37 +312,38 @@ function syncCollectionSelects() {
       opt.textContent = w.name || w.id;
       sel.append(opt);
     }
-    sel.value = [...sel.options].some((o) => o.value === prev) ? prev : "default";
+    const target = state.workspace || "default";
+    sel.value = [...sel.options].some((o) => o.value === target) ? target : "default";
   }
   const pf = $("playlist-filter");
   if (pf) {
-    const prev = pf.value || "";
     pf.replaceChildren();
     const allOpt = document.createElement("option");
     allOpt.value = "";
-    allOpt.textContent = "全部";
+    allOpt.textContent = t("album.all");
     pf.append(allOpt);
     for (const p of pls) {
       const opt = document.createElement("option");
       opt.value = p.id;
-      opt.textContent = p.name || p.id;
+      const count = Array.isArray(p.songs) ? p.songs.length : 0;
+      opt.textContent = `${p.name || p.id} (${count})`;
       pf.append(opt);
     }
-    pf.value = [...pf.options].some((o) => o.value === prev) ? prev : "";
+    const target = state.playlist || "";
+    pf.value = [...pf.options].some((o) => o.value === target) ? target : "";
   }
 }
 
 export async function loadLibrary() {
+  await loadCollections().catch(() => null);
   const seen = new Set();
   const sessions = [];
-  let firstData = null;
   let offset = 0;
   // shortcut: caps client-side paging at 50 pages; switch to server-side search/paging for multi-thousand-song libraries
   for (let pageIdx = 0; pageIdx < 50; pageIdx++) {
     const qs = new URLSearchParams({ limit: "100", offset: String(offset), workspace: state.workspace || "default" });
     if (state.playlist) qs.set("playlist", state.playlist);
     const data = await api(`/api/sessions?${qs.toString()}`);
-    if (!firstData) firstData = data;
     const page = data.sessions || [];
     for (const s of page) {
       if (s && s.id && !seen.has(s.id)) {
@@ -164,10 +355,6 @@ export async function loadLibrary() {
     offset += page.length;
   }
   state.sessions = sessions;
-  if (firstData?.workspaces || firstData?.playlists) {
-    state.collections = { workspaces: firstData.workspaces || [], playlists: firstData.playlists || [] };
-    syncCollectionSelects();
-  }
   renderLibrary();
   syncActiveSession(state.sessions);
   syncRetakeSessionState();
@@ -197,7 +384,18 @@ function syncActiveSession(sessions) {
 export function renderLibrary() {
   const list = $("lib-list");
   list.replaceChildren();
+  const lineage = buildLineageIndex(state.sessions);
   const items = filteredSessions();
+  const famBanner = $("family-banner");
+  if (famBanner) {
+    if (state.familyRootId && lineage.byId.has(state.familyRootId)) {
+      const rootSong = lineage.byId.get(state.familyRootId);
+      $("family-banner-text").textContent = t("lineage.familyBanner", { name: rootSong.title || t("lib.untitled"), n: items.length });
+      famBanner.hidden = false;
+    } else {
+      famBanner.hidden = true;
+    }
+  }
   const countEl = $("lib-count");
   if (countEl) {
     const total = state.sessions.filter((s) => s.status === "complete").length;
@@ -225,6 +423,7 @@ export function renderLibrary() {
     const src = s.source || "generated";
     const row = document.createElement("div");
     row.className = `song-item${s.id === state.activeId ? " active" : ""}${s.id === state.playingId ? " playing" : ""}`;
+    row.dataset.songId = s.id;
     row.onpointerdown = (e) => {
       if (e.button !== 0 || e.target.closest("button, a, input, select, .play-overlay")) return;
       songDrag.song = { id: s.id, title: s.title, seconds: s.seconds };
@@ -271,6 +470,19 @@ export function renderLibrary() {
     badge.className = `src-badge ${src}`;
     badge.textContent = SOURCE_LABEL[src] || "原创";
     titleRow.append(title, badge);
+    const coverCount = lineage.getDescendantCount(s.id);
+    if (coverCount > 0) {
+      const ccBtn = document.createElement("button");
+      ccBtn.type = "button";
+      ccBtn.className = "cover-count-badge";
+      ccBtn.textContent = t("lineage.coverCount", { n: coverCount });
+      ccBtn.title = t("lineage.filterFamily");
+      ccBtn.onclick = (e) => {
+        e.stopPropagation();
+        setFamilyFilter(state.familyRootId === lineage.getRootId(s.id) ? null : s.id);
+      };
+      titleRow.append(ccBtn);
+    }
 
     const metaParts = [
       src === "upload" ? "上传音频" : (s.caption || (src === "retake" ? "重绘修复" : (src === "cover" ? "翻唱作品" : "原创作品"))),
@@ -282,6 +494,32 @@ export function renderLibrary() {
     const sub = document.createElement("div");
     sub.className = "song-sub";
     sub.textContent = metaParts.join(" · ");
+
+    let lineageLink = null;
+    if (s.reference_id || s.reference_title) {
+      const refSong = s.reference_id ? lineage.byId.get(s.reference_id) : null;
+      const parentName = refSong?.title || s.reference_title || t("lib.untitled");
+      lineageLink = document.createElement("button");
+      lineageLink.type = "button";
+      lineageLink.className = "song-lineage-link";
+      lineageLink.textContent = t("lineage.from", { name: parentName });
+      if (s.reference_id) {
+        lineageLink.onmouseenter = () => {
+          document.querySelector(`.song-item[data-song-id="${s.reference_id}"]`)?.classList.add("lineage-highlight");
+        };
+        lineageLink.onmouseleave = () => {
+          document.querySelector(`.song-item[data-song-id="${s.reference_id}"]`)?.classList.remove("lineage-highlight");
+        };
+      }
+      lineageLink.onclick = (e) => {
+        e.stopPropagation();
+        if (s.reference_id && lineage.byId.has(s.reference_id)) {
+          openDetail(s.reference_id, false);
+        } else {
+          toast(t("lineage.missingOriginal"), "err");
+        }
+      };
+    }
 
     const reactions = document.createElement("div");
     reactions.className = "song-reactions";
@@ -321,8 +559,29 @@ export function renderLibrary() {
       navigator.clipboard?.writeText(text);
     };
 
-    reactions.append(likeBtn, dislikeBtn, shareBtn);
-    info.append(titleRow, sub, reactions);
+    const lockBtn = document.createElement("button");
+    lockBtn.type = "button";
+    const isLocked = Boolean(s.locked);
+    lockBtn.className = `react-btn${isLocked ? " is-locked" : ""}`;
+    lockBtn.innerHTML = isLocked ? SVG_LOCK : SVG_UNLOCK;
+    lockBtn.title = isLocked ? t("song.unlock") : t("song.lock");
+    lockBtn.setAttribute("aria-pressed", String(isLocked));
+    lockBtn.onclick = async (e) => {
+      e.stopPropagation();
+      const next = !Boolean(s.locked);
+      try {
+        await api(`/api/studio/sessions/${s.id}/lock`, { locked: next });
+        toast(next ? t("song.locked") : t("song.unlocked"), "ok");
+        if (state.activeId === s.id) await openDetail(s.id, false);
+        await loadLibrary();
+      } catch (err) {
+        showError(err.message);
+      }
+    };
+
+    reactions.append(likeBtn, dislikeBtn, shareBtn, lockBtn);
+    if (lineageLink) info.append(titleRow, sub, lineageLink, reactions);
+    else info.append(titleRow, sub, reactions);
 
     const actionsCol = document.createElement("div");
     actionsCol.className = "song-actions-col";
@@ -429,9 +688,63 @@ $("song-dl-menu")?.addEventListener("click", (e) => {
   triggerDownload(url, filename);
 });
 function closeSongContextMenu() {
-  $("song-ctx-menu")?.classList.remove("open");
+  const menu = $("song-ctx-menu");
+  menu?.classList.remove("open");
+  menu?.querySelectorAll(".ctx-sub-wrap.open").forEach((el) => el.classList.remove("open"));
   ctxSong = null;
 }
+function renderSongCtxAlbums(song) {
+  const wrap = $("song-ctx-albums");
+  if (!wrap) return;
+  wrap.replaceChildren();
+  const pls = state.collections.playlists || [];
+  const songAlbums = getSongAlbumIds(song.id);
+  for (const pl of pls) {
+    const item = document.createElement("button");
+    item.type = "button";
+    const active = songAlbums.has(pl.id);
+    item.className = `ctx-item${active ? " is-active" : ""}`;
+    const name = document.createElement("span");
+    name.textContent = pl.name || pl.id;
+    item.append(name);
+    if (active) {
+      const check = document.createElement("span");
+      check.className = "ctx-check";
+      check.textContent = "✓";
+      item.append(check);
+    }
+    item.onclick = async (e) => {
+      e.stopPropagation();
+      closeSongContextMenu();
+      try {
+        await toggleSongInAlbum(pl.id, song.id);
+      } catch (err) {
+        showError(err.message);
+      }
+    };
+    wrap.append(item);
+  }
+  if (pls.length) {
+    const sep = document.createElement("hr");
+    sep.className = "pop-sep";
+    wrap.append(sep);
+  }
+  const addNew = document.createElement("button");
+  addNew.type = "button";
+  addNew.className = "ctx-item";
+  addNew.textContent = `+ ${t("album.newAndAdd")}`;
+  addNew.onclick = async (e) => {
+    e.stopPropagation();
+    closeSongContextMenu();
+    try {
+      await createAlbumWithSong(song.id);
+    } catch (err) {
+      showError(err.message);
+    }
+  };
+  wrap.append(addNew);
+}
+
 export function openSongContextMenu(song, anchorEl) {
   const menu = $("song-ctx-menu");
   if (ctxSong?.id === song.id && menu.classList.contains("open")) {
@@ -440,6 +753,12 @@ export function openSongContextMenu(song, anchorEl) {
   }
   closeDownloadFormatMenu();
   ctxSong = song;
+  const ctxDelBtn = menu?.querySelector('[data-ctx="delete"]');
+  if (ctxDelBtn) {
+    ctxDelBtn.disabled = Boolean(song.locked);
+    ctxDelBtn.title = song.locked ? t("song.lockedDeleteBlocked") : "";
+  }
+  renderSongCtxAlbums(song);
   positionFloatingMenu(menu, anchorEl);
 }
 
@@ -447,7 +766,15 @@ $("song-ctx-menu")?.addEventListener("click", async (e) => {
   const btn = e.target.closest("[data-ctx]");
   if (!btn || !ctxSong) return;
   const action = btn.dataset.ctx;
-  if (action === "create") return;
+  if (action === "create" || action === "album") {
+    const wrap = btn.closest(".ctx-sub-wrap");
+    if (wrap) {
+      const willOpen = !wrap.classList.contains("open");
+      $("song-ctx-menu")?.querySelectorAll(".ctx-sub-wrap.open").forEach((el) => el.classList.remove("open"));
+      wrap.classList.toggle("open", willOpen);
+    }
+    return;
+  }
   const song = ctxSong;
   closeSongContextMenu();
   if (action === "stems") {
@@ -475,6 +802,10 @@ $("song-ctx-menu")?.addEventListener("click", async (e) => {
   } else if (action === "detail") {
     await openDetail(song.id, false);
   } else if (action === "delete") {
+    if (song.locked) {
+      toast(t("song.lockedDeleteBlocked"), "err");
+      return;
+    }
     const ok = await showDialog({ title: t("lib.deleteTitle"), message: t("lib.deleteConfirm", { name: song.title || t("lib.untitled") }) });
     if (!ok) return;
     try {
@@ -498,12 +829,68 @@ $("workspace-select").onchange = (e) => {
 };
 $("playlist-filter").onchange = (e) => {
   state.playlist = e.target.value;
+  renderAlbumBanner();
   loadLibrary().catch((err) => showError(err.message));
 };
+$("btn-album-banner-edit")?.addEventListener("click", () => {
+  if (state.playlist) openAlbumMetaModal(state.playlist);
+});
+$("album-banner-cover")?.addEventListener("click", () => {
+  if (state.playlist) openAlbumMetaModal(state.playlist);
+});
+$("btn-album-cover-upload")?.addEventListener("click", () => $("album-cover-input")?.click());
+$("album-cover-input")?.addEventListener("change", async (e) => {
+  const file = e.target.files?.[0];
+  e.target.value = "";
+  if (!file || !editingAlbumId) return;
+  try {
+    const res = await fetch(`/api/studio/albums/${editingAlbumId}/cover`, {
+      method: "POST",
+      headers: { "Content-Type": file.type || "image/jpeg" },
+      body: file,
+    });
+    const data = await res.json().catch(() => ({}));
+    if (!res.ok) throw new Error(data.error || `HTTP ${res.status}`);
+    const cur = albumMetaMap[editingAlbumId] || { id: editingAlbumId };
+    cur.has_cover = true;
+    cur.cover_url = data.cover_url || `/api/studio/albums/${editingAlbumId}/cover`;
+    albumMetaMap[editingAlbumId] = cur;
+    $("album-meta-cover").src = `${cur.cover_url}?v=${Date.now()}`;
+    renderAlbumBanner();
+    toast(t("album.coverSaved"), "ok");
+  } catch (err) {
+    showError(err.message);
+  }
+});
+$("btn-album-meta-save")?.addEventListener("click", async () => {
+  if (!editingAlbumId) return;
+  const aid = editingAlbumId;
+  const pl = (state.collections.playlists || []).find((p) => p.id === aid);
+  const nextName = $("album-meta-name").value.trim();
+  const payload = {
+    artist: $("album-meta-artist").value.trim(),
+    genre: $("album-meta-genre").value.trim(),
+    release_date: $("album-meta-date").value.trim(),
+    description: $("album-meta-desc").value.trim(),
+  };
+  try {
+    if (nextName && pl && nextName !== pl.name) {
+      await mutateLibrary({ action: "rename_playlist", id: aid, name: nextName });
+    }
+    const res = await api(`/api/studio/albums/${aid}`, payload);
+    if (res?.album) albumMetaMap[aid] = res.album;
+    renderAlbumBanner();
+    closeModal("modal-album-meta");
+    toast(t("album.saved"), "ok");
+  } catch (err) {
+    showError(err.message);
+  }
+});
 $("lib-sort").onchange = (e) => {
   state.sort = e.target.value;
   renderLibrary();
 };
+$("btn-exit-family")?.addEventListener("click", () => setFamilyFilter(null));
 $("btn-lib-menu").onclick = (e) => {
   e.stopPropagation();
   $("lib-mgr-pop").classList.toggle("open");
@@ -537,43 +924,50 @@ async function runLibraryAction(action) {
   $("lib-mgr-pop").classList.remove("open");
   try {
     if (action === "create_workspace") {
-      const name = await showDialog({ title: "新建工作区", message: "输入新工作区名称：", inputDefault: "" });
+      const name = await showDialog({ title: t("ui.h274"), message: t("ui.j011"), inputDefault: "" });
       if (!name) return;
-      await api("/api/library", { action, name });
+      const res = await mutateLibrary({ action, name });
+      const created = res?.workspaces?.at(-1);
+      if (created?.id) state.workspace = created.id;
     } else if (action === "rename_workspace") {
-      if (state.workspace === "default") return showError("默认工作区不能重命名");
+      if (state.workspace === "default") return showError(t("ui.j012"));
       const cur = state.collections.workspaces.find((w) => w.id === state.workspace);
-      const name = await showDialog({ title: "重命名工作区", message: "输入新名称：", inputDefault: cur?.name || "" });
+      const name = await showDialog({ title: t("ui.j013"), message: t("ui.j014"), inputDefault: cur?.name || "" });
       if (!name) return;
-      await api("/api/library", { action, id: state.workspace, name });
+      await mutateLibrary({ action, id: state.workspace, name });
     } else if (action === "delete_workspace") {
-      if (state.workspace === "default") return showError("默认工作区不能删除");
-      const ok = await showDialog({ title: "删除工作区", message: "确定删除当前工作区吗？" });
+      if (state.workspace === "default") return showError(t("ui.j015"));
+      const ok = await showDialog({ title: t("ui.j016"), message: t("ui.j017") });
       if (!ok) return;
-      await api("/api/library", { action, id: state.workspace });
+      await mutateLibrary({ action, id: state.workspace });
       state.workspace = "default";
     } else if (action === "create_playlist") {
-      const name = await showDialog({ title: "新建播放列表", message: "输入新播放列表名称：", inputDefault: "" });
+      const name = await showDialog({ title: t("ui.h275"), message: t("ui.j018"), inputDefault: "" });
       if (!name) return;
-      await api("/api/library", { action, name });
+      const res = await mutateLibrary({ action, name });
+      const created = res?.playlists?.at(-1);
+      if (created?.id) state.playlist = created.id;
+    } else if (action === "edit_playlist") {
+      if (!state.playlist) return showError(t("ui.j019"));
+      openAlbumMetaModal(state.playlist);
+      return;
     } else if (action === "rename_playlist") {
-      if (!state.playlist) return showError("请先在筛选器中选择一个播放列表");
+      if (!state.playlist) return showError(t("ui.j019"));
       const cur = state.collections.playlists.find((p) => p.id === state.playlist);
-      const name = await showDialog({ title: "重命名播放列表", message: "输入新名称：", inputDefault: cur?.name || "" });
+      const name = await showDialog({ title: t("ui.j020"), message: t("ui.j014"), inputDefault: cur?.name || "" });
       if (!name) return;
-      await api("/api/library", { action, id: state.playlist, name });
+      await mutateLibrary({ action, id: state.playlist, name });
     } else if (action === "delete_playlist") {
-      if (!state.playlist) return showError("请先在筛选器中选择一个播放列表");
-      const ok = await showDialog({ title: "删除播放列表", message: "确定删除当前播放列表吗？" });
+      if (!state.playlist) return showError(t("ui.j021"));
+      const ok = await showDialog({ title: t("ui.j021"), message: t("ui.j022") });
       if (!ok) return;
-      await api("/api/library", { action, id: state.playlist });
+      await mutateLibrary({ action, id: state.playlist });
       state.playlist = "";
     }
     await loadLibrary();
   } catch (err) { showError(err.message); }
 }
 document.querySelectorAll("[data-libact]").forEach((b) => { b.onclick = () => runLibraryAction(b.dataset.libact); });
-$("btn-new-playlist").onclick = () => runLibraryAction("create_playlist");
 
 $("btn-song-export").onclick = () => {
   const opts = state.activeDetail?.options;

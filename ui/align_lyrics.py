@@ -126,6 +126,28 @@ def _fmt_lrc_time(sec: float) -> str:
     return f"[{m:02d}:{s:05.2f}]"
 
 
+def strip_lrc_section_tags(lrc_text: str) -> str:
+    """Drop empty or section-tag-only lines (e.g. [Bridge], [Outro]) from timestamped LRC."""
+    raw = str(lrc_text or "")
+    has_ts = bool(re.search(r"\[\d{1,2}:\d{2}(?:\.\d{1,3})?\]", raw))
+    out: list[str] = []
+    for ln in raw.splitlines():
+        s = ln.strip()
+        if not s:
+            continue
+        m = LRC_PREFIX_RE.match(s)
+        if m:
+            body = s[m.end():].strip()
+            if not body or TAG_LINE_RE.match(body):
+                continue
+            out.append(s)
+        elif has_ts and TAG_LINE_RE.match(s):
+            continue
+        else:
+            out.append(s)
+    return ("\n".join(out) + "\n") if out else ""
+
+
 def align_lyrics_for_session(version_dir: Path, raw_lyrics: str | None = None, on_progress=None) -> str:
     """Run MMS_FA forced alignment on a session directory and return standard LRC text."""
     if raw_lyrics is None:
@@ -175,16 +197,14 @@ def align_lyrics_for_session(version_dir: Path, raw_lyrics: str | None = None, o
 
     for ln in lines:
         stripped = LRC_PREFIX_RE.sub("", ln).strip()
-        if not stripped:
-            continue
-        clean_lines.append(stripped)
-        if TAG_LINE_RE.match(stripped):
-            line_word_ranges.append(None)
+        if not stripped or TAG_LINE_RE.match(stripped):
             continue
         words = _text_to_mms_tokens(stripped, valid_labels)
         if not words:
+            clean_lines.append(stripped)
             line_word_ranges.append(None)
             continue
+        clean_lines.append(stripped)
         start_idx = len(transcript_words)
         transcript_words.extend(words)
         line_word_ranges.append((start_idx, len(transcript_words)))
