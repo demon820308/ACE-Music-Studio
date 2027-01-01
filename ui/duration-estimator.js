@@ -103,8 +103,9 @@ export function estimateLyricsDuration({ lyrics, bpm, caption, timesignature, ma
   const beatsPerBar = parseBeatsPerBar(timesignature);
   const barSec = (beatsPerBar * 60) / effBpm;
 
-  const baseMin = effBpm < 68 ? 1.25 : effBpm <= 105 ? 1.5 : 1.75;
-  const baseRec = effBpm < 68 ? 1.45 : effBpm <= 105 ? 1.65 : 1.95;
+  // Slow ballads typically take ~1.8-2.0 bars/line; keep 83-105 BPM at 1.5-1.65.
+  const baseMin = effBpm <= 82 ? 1.8 : effBpm <= 105 ? 1.5 : 1.75;
+  const baseRec = effBpm <= 82 ? 2.0 : effBpm <= 105 ? 1.65 : 1.95;
 
   let minBars = 0;
   let recBars = 0;
@@ -160,6 +161,6 @@ export function estimateLyricsDuration({ lyrics, bpm, caption, timesignature, ma
 export function resolveAutoDurationFloor(opts = {}) {
   const est = estimateLyricsDuration(opts);
   if (!est) return null;
-  const shouldAutoApply = Boolean(est.bpmKnown && est.vocalLines >= 44 && est.minSafeSec >= 235);
+  const shouldAutoApply = Boolean(est.bpmKnown && est.minSafeSec >= 235);
   return { ...est, shouldAutoApply };
 }

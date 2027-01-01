@@ -253,6 +253,28 @@ pub(crate) fn sha256_file_hex(path: &Path) -> Result<String, String> {
     Ok(format!("{:x}", hasher.finalize()))
 }
 
+fn part_sha_sidecar_path(part_path: &Path) -> PathBuf {
+    PathBuf::from(format!("{}.sha256", part_path.display()))
+}
+
+/// Reuses a complete cached archive on exact SHA-256 match; clears stale partial bytes from another version.
+fn reconcile_part_cache(part_path: &Path, expected_sha: &str) -> bool {
+    let sidecar = part_sha_sidecar_path(part_path);
+    if part_path.is_file() {
+        if let Ok(existing_sha) = sha256_file_hex(part_path) {
+            if existing_sha == expected_sha {
+                return true;
+            }
+        }
+        let recorded = fs::read_to_string(&sidecar).ok().map(|s| s.trim().to_ascii_lowercase());
+        if recorded.as_deref() != Some(expected_sha) {
+            let _ = fs::remove_file(part_path);
+        }
+    }
+    let _ = fs::write(&sidecar, expected_sha);
+    false
+}
+
 pub fn is_safe_archive_path(path: &Path) -> bool {
     !path.as_os_str().is_empty()
         && path
@@ -397,28 +419,24 @@ pub fn install_or_update_engine(app: &AppHandle, cfg: &StudioConfig) -> Result<P
             }
         };
 
-        // Reuse already-complete cached download if SHA-256 matches.
-        if part_path.is_file() {
-            if let Ok(existing_sha) = sha256_file_hex(&part_path) {
-                if existing_sha == expected_sha {
-                    emit_progress(
-                        app,
-                        InstallerProgress {
-                            stage: "engine_verify".to_string(),
-                            percent: Some(100.0),
-                            downloaded_bytes: fs::metadata(&part_path).map(|m| m.len()).unwrap_or(0),
-                            total_bytes: fs::metadata(&part_path).map(|m| m.len()).ok(),
-                            speed_mb_s: None,
-                            eta_sec: Some(0),
-                            message: "命中本地完整缓存且 SHA-256 校验通过，直接安装。".to_string(),
-                            done: false,
-                            error: None,
-                        },
-                    );
-                    verified = true;
-                    break;
-                }
-            }
+        // Reuse already-complete cached download if SHA-256 matches; reset stale partials from other versions.
+        if reconcile_part_cache(&part_path, &expected_sha) {
+            emit_progress(
+                app,
+                InstallerProgress {
+                    stage: "engine_verify".to_string(),
+                    percent: Some(100.0),
+                    downloaded_bytes: fs::metadata(&part_path).map(|m| m.len()).unwrap_or(0),
+                    total_bytes: fs::metadata(&part_path).map(|m| m.len()).ok(),
+                    speed_mb_s: None,
+                    eta_sec: Some(0),
+                    message: "命中本地完整缓存且 SHA-256 校验通过，直接安装。".to_string(),
+                    done: false,
+                    error: None,
+                },
+            );
+            verified = true;
+            break;
         }
 
         let download_url = format!("{base}/{}", asset.archive_name);
@@ -445,6 +463,7 @@ pub fn install_or_update_engine(app: &AppHandle, cfg: &StudioConfig) -> Result<P
                     }
                     Ok(actual) => {
                         let _ = fs::remove_file(&part_path);
+                        let _ = fs::remove_file(part_sha_sidecar_path(&part_path));
                         last_err = format!("SHA-256 不匹配（期望 {expected_sha}，实际 {actual}）");
                     }
                     Err(e) => {
@@ -525,6 +544,7 @@ pub fn install_or_update_engine(app: &AppHandle, cfg: &StudioConfig) -> Result<P
     }
 
     let _ = fs::remove_file(&archive_path);
+    let _ = fs::remove_file(part_sha_sidecar_path(&part_path));
 
     emit_progress(
         app,
@@ -1089,6 +1109,35 @@ mod tests {
         assert_eq!(normalize_version("acemusic 0.2.2"), "0.2.2");
         assert_eq!(normalize_version("v0.3.1"), "0.3.1");
         assert_eq!(normalize_version("0.3.1"), "0.3.1");
+    }
+
+    #[test]
+    fn reconciles_part_cache_across_versions() {
+        let dir = std::env::temp_dir().join(format!("ace-part-cache-test-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let part = dir.join("acemusic-windows-amd64.zip.part");
+        let sidecar = part_sha_sidecar_path(&part);
+        let expected = format!("{:x}", Sha256::digest(b"hello"));
+
+        // Exact match reuses complete cached archive.
+        fs::write(&part, b"hello").unwrap();
+        assert!(reconcile_part_cache(&part, &expected));
+        assert!(part.is_file());
+
+        // Stale partial from an earlier version is wiped before Range resume.
+        fs::write(&part, b"old-partial").unwrap();
+        fs::write(&sidecar, "0000000000000000000000000000000000000000000000000000000000000000").unwrap();
+        assert!(!reconcile_part_cache(&part, &expected));
+        assert!(!part.exists());
+        assert_eq!(fs::read_to_string(&sidecar).unwrap(), expected);
+
+        // Partial matching the recorded expected SHA is kept for resume.
+        fs::write(&part, b"hel").unwrap();
+        assert!(!reconcile_part_cache(&part, &expected));
+        assert!(part.is_file());
+
+        let _ = fs::remove_dir_all(&dir);
     }
 
     #[test]

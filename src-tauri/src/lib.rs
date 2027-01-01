@@ -327,6 +327,7 @@ pub struct SettingsPatch {
     pub backend_port: Option<u16>,
     pub ui_port: Option<u16>,
     pub close_to_tray: Option<bool>,
+    pub audiocpp_gpu_mode: Option<String>,
 }
 
 fn build_bootstrap_state(
@@ -1086,6 +1087,12 @@ fn update_settings(
     if let Some(tray_close) = patch.close_to_tray {
         cfg.close_to_tray = tray_close;
     }
+    if let Some(gpu_mode) = patch.audiocpp_gpu_mode {
+        match gpu_mode.as_str() {
+            "auto" | "cpu" => cfg.audiocpp_gpu_mode = gpu_mode,
+            other => return Err(format!("不支持的 audio.cpp 显卡加速模式：{other}")),
+        }
+    }
 
     save_config_atomic(&config_file_path(), &cfg)?;
     if let Some(settings_path) = acemusic_settings_path() {
@@ -1579,7 +1586,7 @@ fn start_update_bridge(app: AppHandle) -> Option<String> {
                         )
                     }
                     ("POST", "/navigate/launcher") => {
-                        tray::open_settings_view_with_hash(&app, "setup");
+                        tray::open_settings_view(&app);
                         ("200 OK", serde_json::json!({ "ok": true }).to_string())
                     }
                     ("GET", "/engine/status") => {

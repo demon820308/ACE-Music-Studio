@@ -1,7 +1,8 @@
-import { state, $, api, fmtTime, audio, SVG_PAUSE, SVG_PLAY, SOURCE_LABEL, fmtMeter, SVG_LIKE, SVG_DISLIKE, SVG_SHARE, SVG_LOCK, SVG_UNLOCK, SVG_NOTE, SVG_DL, SVG_MORE, showDialog, showError, toast, triggerDownload, openModal, closeModal } from "/core.js";
+import { state, $, api, fmtTime, audio, SVG_PAUSE, SVG_PLAY, SOURCE_LABEL, MODEL_LABELS, fmtMeter, SVG_LIKE, SVG_DISLIKE, SVG_SHARE, SVG_LOCK, SVG_UNLOCK, SVG_NOTE, SVG_DL, SVG_MORE, showDialog, showError, toast, triggerDownload, openModal, closeModal } from "/core.js";
 import { t } from "/i18n.js";
 import { openDetail, playAudioSafe } from "/player-detail.js";
-import { setRunningUI, pollEvents, songDrag, setReference } from "/composer.js";
+import { setRunningUI, pollEvents, songDrag, setReference, startRemixReference, setSingerRef, setStyleRef } from "/composer.js";
+import { getReferenceCapabilities } from "/ref-controls.js";
 import { openStemsModal, openEvidenceModal } from "/audio-tools.js";
 import { openRetakeWorkspace, syncRetakeSessionState } from "/retake-studio.js";
 
@@ -495,11 +496,11 @@ export function renderLibrary() {
     sub.className = "song-sub";
     sub.textContent = metaParts.join(" · ");
 
-    let lineageLink = null;
+    let lineageRow = null;
     if (s.reference_id || s.reference_title) {
       const refSong = s.reference_id ? lineage.byId.get(s.reference_id) : null;
       const parentName = refSong?.title || s.reference_title || t("lib.untitled");
-      lineageLink = document.createElement("button");
+      const lineageLink = document.createElement("button");
       lineageLink.type = "button";
       lineageLink.className = "song-lineage-link";
       lineageLink.textContent = t("lineage.from", { name: parentName });
@@ -519,6 +520,15 @@ export function renderLibrary() {
           toast(t("lineage.missingOriginal"), "err");
         }
       };
+      lineageRow = document.createElement("div");
+      lineageRow.className = "song-lineage-row";
+      lineageRow.append(lineageLink);
+      if (s.model) {
+        const modelTag = document.createElement("span");
+        modelTag.className = "song-model-tag";
+        modelTag.textContent = `· ${MODEL_LABELS[s.model] || s.model}`;
+        lineageRow.append(modelTag);
+      }
     }
 
     const reactions = document.createElement("div");
@@ -580,7 +590,7 @@ export function renderLibrary() {
     };
 
     reactions.append(likeBtn, dislikeBtn, shareBtn, lockBtn);
-    if (lineageLink) info.append(titleRow, sub, lineageLink, reactions);
+    if (lineageRow) info.append(titleRow, sub, lineageRow, reactions);
     else info.append(titleRow, sub, reactions);
 
     const actionsCol = document.createElement("div");
@@ -588,15 +598,45 @@ export function renderLibrary() {
 
     const actionsTop = document.createElement("div");
     actionsTop.className = "song-actions-top";
+    const segGroup = document.createElement("div");
+    segGroup.className = "ref-seg-group";
+
     const coverBtn = document.createElement("button");
     coverBtn.type = "button";
-    coverBtn.className = "cover-pill";
-    coverBtn.innerHTML = `${SVG_NOTE}<span>翻唱</span>`;
+    coverBtn.className = "ref-seg-btn primary";
+    coverBtn.title = t("ref.btnCoverTip");
+    coverBtn.innerHTML = `${SVG_NOTE}<span>${t("ref.btnCoverShort")}</span>`;
     coverBtn.onclick = (e) => {
       e.stopPropagation();
       setReference({ id: s.id, title: s.title, seconds: s.seconds });
     };
-    actionsTop.append(coverBtn);
+
+    const voiceBtn = document.createElement("button");
+    voiceBtn.type = "button";
+    voiceBtn.className = "ref-seg-btn ref-seg-vs";
+    voiceBtn.title = t("ref.btnVoiceTip");
+    voiceBtn.textContent = t("ref.btnVoiceShort");
+    voiceBtn.onclick = (e) => {
+      e.stopPropagation();
+      setSingerRef({ id: s.id, title: s.title, seconds: s.seconds });
+    };
+
+    const div = document.createElement("span");
+    div.className = "ref-seg-div ref-seg-vs";
+    div.setAttribute("aria-hidden", "true");
+
+    const styleBtn = document.createElement("button");
+    styleBtn.type = "button";
+    styleBtn.className = "ref-seg-btn ref-seg-vs";
+    styleBtn.title = t("ref.btnStyleTip");
+    styleBtn.textContent = t("ref.btnStyleShort");
+    styleBtn.onclick = (e) => {
+      e.stopPropagation();
+      setStyleRef({ id: s.id, title: s.title, seconds: s.seconds });
+    };
+
+    segGroup.append(coverBtn, voiceBtn, div, styleBtn);
+    actionsTop.append(segGroup);
 
     const actionsBot = document.createElement("div");
     actionsBot.className = "song-actions-bot";
@@ -743,6 +783,29 @@ function renderSongCtxAlbums(song) {
     }
   };
   wrap.append(addNew);
+  const removeTargets = state.playlist && songAlbums.has(state.playlist)
+    ? [state.playlist]
+    : [...songAlbums];
+  if (removeTargets.length) {
+    const removeBtn = document.createElement("button");
+    removeBtn.type = "button";
+    removeBtn.className = "ctx-item danger";
+    removeBtn.textContent = t("album.removeFromCurrent");
+    removeBtn.onclick = async (e) => {
+      e.stopPropagation();
+      closeSongContextMenu();
+      try {
+        for (const albumId of removeTargets) {
+          if (getSongAlbumIds(song.id).has(albumId)) {
+            await toggleSongInAlbum(albumId, song.id);
+          }
+        }
+      } catch (err) {
+        showError(err.message);
+      }
+    };
+    wrap.append(removeBtn);
+  }
 }
 
 export function openSongContextMenu(song, anchorEl) {
@@ -758,6 +821,11 @@ export function openSongContextMenu(song, anchorEl) {
     ctxDelBtn.disabled = Boolean(song.locked);
     ctxDelBtn.title = song.locked ? t("song.lockedDeleteBlocked") : "";
   }
+  const caps = getReferenceCapabilities(state.modelInfo);
+  const ctxSinger = menu?.querySelector('[data-ctx="same-singer"]');
+  const ctxStyle = menu?.querySelector('[data-ctx="same-style"]');
+  if (ctxSinger) ctxSinger.hidden = !caps.voiceStyleRefs;
+  if (ctxStyle) ctxStyle.hidden = !caps.voiceStyleRefs;
   renderSongCtxAlbums(song);
   positionFloatingMenu(menu, anchorEl);
 }
@@ -786,6 +854,12 @@ $("song-ctx-menu")?.addEventListener("click", async (e) => {
     $("btn-score-open").click();
   } else if (action === "cover") {
     setReference({ id: song.id, title: song.title, seconds: song.seconds }, "cover");
+  } else if (action === "remix") {
+    startRemixReference(song);
+  } else if (action === "same-singer") {
+    setSingerRef({ id: song.id, title: song.title, seconds: song.seconds });
+  } else if (action === "same-style") {
+    setStyleRef({ id: song.id, title: song.title, seconds: song.seconds });
   } else if (action === "custom-cover") {
     setReference({ id: song.id, title: song.title, seconds: song.seconds }, "create");
   } else if (action === "reuse") {

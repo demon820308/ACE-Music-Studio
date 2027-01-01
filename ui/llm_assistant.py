@@ -14,9 +14,14 @@ import urllib.parse
 import urllib.request
 import uuid
 
-PROVIDERS = ("ollama", "openai", "anthropic", "gemini")
+import logging
+
+logger = logging.getLogger("acemusic.llm")
+
+PROVIDERS = ("ollama", "lmstudio", "openai", "anthropic", "gemini")
 DEFAULT_URLS = {
     "ollama": "http://127.0.0.1:11434/v1",
+    "lmstudio": "http://127.0.0.1:1234/v1",
     "openai": "https://api.openai.com/v1",
     "anthropic": "https://api.anthropic.com",
     "gemini": "https://generativelanguage.googleapis.com/v1beta",
@@ -203,7 +208,7 @@ def _resolve_runtime_profile(out_dir: Path, payload: dict) -> dict:
     return {"provider": provider, "baseUrl": base_url, "apiKey": raw_key, "model": model}
 
 
-def _http_json(url: str, method: str = "GET", headers: dict = None, body: dict = None, timeout: int = 45) -> dict:
+def _http_json(url: str, method: str = "GET", headers: dict = None, body: dict = None, timeout: float = 45) -> dict:
     data = json.dumps(body, ensure_ascii=False).encode("utf-8") if body is not None else None
     req_headers = {"Accept": "application/json"}
     if data is not None:
@@ -242,6 +247,32 @@ def _extract_model_ids(data: dict) -> list:
     return sorted(ids)
 
 
+def _ollama_root_url(base_url: str) -> str:
+    return re.sub(r"/v1$", "", str(base_url or "").strip().rstrip("/"), flags=re.I)
+
+
+def unload_ollama_model(profile: dict | None, timeout: float = 3.0) -> dict:
+    """Ask local Ollama to evict the loaded model (keep_alive: 0); never raises."""
+    if not isinstance(profile, dict):
+        return {"ok": True, "skipped": True, "reason": "no_profile"}
+    if str(profile.get("provider") or "").strip().lower() != "ollama":
+        return {"ok": True, "skipped": True, "reason": "not_ollama"}
+    model = str(profile.get("model") or "").strip()
+    base = str(profile.get("baseUrl") or "").strip()
+    if not model or not re.match(r"^https?://.+", base, re.I):
+        return {"ok": False, "skipped": True, "reason": "missing_config"}
+    url = f"{_ollama_root_url(base)}/api/generate"
+    clamped_timeout = min(max(float(timeout or 3.0), 0.1), 3.0)
+    key = str(profile.get("apiKey") or "").strip()
+    headers = {"Authorization": f"Bearer {key}"} if key else {}
+    try:
+        _http_json(url, method="POST", headers=headers, body={"model": model, "keep_alive": 0}, timeout=clamped_timeout)
+        return {"ok": True, "skipped": False, "model": model, "url": url}
+    except Exception as e:
+        logger.debug("Ollama unload failed (%s): %s", url, e)
+        return {"ok": False, "skipped": False, "model": model, "url": url, "error": str(e)}
+
+
 def fetch_models(out_dir: Path, payload: dict) -> list:
     prof = _resolve_runtime_profile(out_dir, payload)
     base = prof["baseUrl"].rstrip("/")
@@ -251,7 +282,7 @@ def fetch_models(out_dir: Path, payload: dict) -> list:
     key = prof["apiKey"]
 
     if provider == "ollama":
-        root = re.sub(r"/v1$", "", base, flags=re.I)
+        root = _ollama_root_url(base)
         try:
             data = _http_json(f"{root}/api/tags", timeout=15)
             models = [m.get("name") for m in (data.get("models") or []) if isinstance(m, dict) and m.get("name")]

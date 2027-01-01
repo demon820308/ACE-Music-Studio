@@ -21,10 +21,10 @@ import {
   onModalClose,
   triggerDownload,
 } from "/core.js";
-import { setMode, openPickSongModal, uploadAudioFile, setRunningUI, setProgress, pollEvents, registerRetakeDropHandler, runStudioTask } from "/composer.js";
+import { setMode, openPickSongModal, uploadAudioFile, setRunningUI, setProgress, pollEvents, registerRetakeDropHandler, runStudioTask, renderSectionSkeletonCompare } from "/composer.js";
 import { loadLibrary } from "/library.js";
 import { openDetail } from "/player-detail.js";
-import { refreshStatus } from "/settings.js";
+import { refreshStatus, optimizeHighQualityAndRestart } from "/settings.js";
 
 const TRACK_LABELS = {
   full: "整首歌",
@@ -109,7 +109,7 @@ function saveRetakeStateNow() {
     cloneGain: $("clone-gain")?.value ?? "0",
     cloneMatchLoudness: Boolean($("clone-match-loudness")?.checked ?? true),
     aiScope: document.querySelector('input[name="ai_retake_scope"]:checked')?.value || "continue",
-    aiRangeTrack: document.querySelector('input[name="ai_range_track"]:checked')?.value || "full",
+    aiRangeTrack: document.querySelector('input[name="ai_range_track"]:checked')?.value || "native",
     aiFade: $("ai-retake-fade")?.value ?? "80",
     aiSeed: $("ai-retake-seed")?.value ?? "",
     aiSeedMode: rs.aiSeedMode,
@@ -161,11 +161,15 @@ const parseTimeInput = (raw) => {
 };
 const isModalOpen = () => Boolean($("modal-retake")?.classList.contains("open"));
 
+export const isSongEncoded = (song = rs.song, detail = rs.detail) =>
+  Boolean(detail?.song?.encoded ?? detail?.encoded ?? song?.encoded);
+
 export function canAiRetakeSong(song = rs.song, detail = rs.detail) {
-  if (!song) return { ok: false, reason: "请先选择一首作品" };
+  if (!song) return { ok: false, reason: "请先选择一首作品", action: null };
   if (isWholeSongModel()) {
     return {
       ok: false,
+      action: null,
       reason: t("retake.wholeModelUnsupported", { model: MODEL_LABELS[activeModel()] || activeModel() }),
     };
   }
@@ -173,19 +177,28 @@ export function canAiRetakeSong(song = rs.song, detail = rs.detail) {
   if (recordedModel && WHOLE_SONG_MODELS.has(recordedModel)) {
     return {
       ok: false,
+      action: null,
       reason: t("retake.recordedWholeModelUnsupported", { model: MODEL_LABELS[recordedModel] || recordedModel }),
     };
   }
   if (detail?.options?.music === false) {
-    return { ok: false, reason: "纯方案作品没有音频生成游标，无法 AI 重绘。" };
+    return { ok: false, action: null, reason: "纯方案作品没有音频生成游标，无法 AI 重绘。" };
   }
-  if (song.source === "upload") {
+  if (song.source === "upload" && !isSongEncoded(song, detail)) {
+    if (state.audioEncoderInstalled === false) {
+      return {
+        ok: false,
+        action: "install_encoder",
+        reason: t("retake.uploadNeedEncoder"),
+      };
+    }
     return {
       ok: false,
-      reason: "外部上传音频没有模型生成游标，不支持 AI 续写重绘（可使用「同曲克隆修复」或「切片 / 参考」）。",
+      action: "encode",
+      reason: t("retake.uploadNeedEncode"),
     };
   }
-  return { ok: true, reason: "" };
+  return { ok: true, reason: "", action: null };
 }
 
 function stopPreview() {
@@ -838,14 +851,90 @@ function syncTrackPills() {
 
 export function syncRetakeAiCompatibility() {
   const warn = $("retake-ai-unsupported");
+  const warnText = $("retake-ai-unsupported-text");
+  const warnActs = $("retake-ai-unsupported-acts");
+  const installBtn = $("btn-retake-install-encoder");
+  const encodeBtn = $("btn-retake-encode-song");
+  const uploadMetaBox = $("retake-upload-meta");
   const runBtn = $("btn-ai-retake-run");
   const scoreBtn = $("btn-retake-open-score");
   if (!warn || !runBtn) return;
   const check = canAiRetakeSong();
   warn.hidden = check.ok;
-  warn.textContent = check.reason;
+  if (warnText) warnText.textContent = check.reason;
+  else warn.textContent = check.reason;
+  if (warnActs) warnActs.hidden = check.ok || !check.action;
+  if (installBtn) {
+    installBtn.hidden = check.action !== "install_encoder";
+    installBtn.disabled = rs.busy;
+  }
+  if (encodeBtn) {
+    encodeBtn.hidden = check.action !== "encode";
+    encodeBtn.disabled = rs.busy;
+  }
+  if (uploadMetaBox) {
+    uploadMetaBox.hidden = rs.song?.source !== "upload";
+  }
   runBtn.disabled = !check.ok || rs.busy;
   if (scoreBtn) scoreBtn.hidden = !Boolean(check.ok && rs.detail?.abc);
+}
+
+function syncUploadSectionSkeleton(detail = rs.detail, { reset = false } = {}) {
+  const btn = $("btn-retake-section-skeleton");
+  const panel = $("retake-section-skeleton-panel");
+  if (!btn || !panel) return;
+  const sections = Array.isArray(detail?.studio_style_cache?.sections)
+    ? detail.studio_style_cache.sections
+    : [];
+  if (!sections.length) {
+    btn.hidden = true;
+    btn.classList.remove("active");
+    panel.hidden = true;
+    panel.innerHTML = "";
+    return;
+  }
+  btn.hidden = false;
+  btn.textContent = `段落骨架 (${sections.length})`;
+  btn.title = "查看参考曲段落骨架并与当前歌词对比";
+  if (reset) {
+    btn.classList.remove("active");
+    panel.hidden = true;
+    panel.innerHTML = "";
+    return;
+  }
+  if (!panel.hidden) {
+    renderSectionSkeletonCompare(panel, sections, $("ai-upload-lyrics")?.value || "");
+  }
+}
+
+function syncUploadMetaFields(detail) {
+  const capEl = $("ai-upload-caption");
+  const lyrEl = $("ai-upload-lyrics");
+  const stEl = $("ai-upload-meta-status");
+  if (capEl) capEl.value = String(detail?.options?.caption || rs.song?.caption || "");
+  if (lyrEl) lyrEl.value = String(detail?.options?.lyrics || "");
+  if (stEl) stEl.textContent = "";
+  syncUploadSectionSkeleton(detail, { reset: true });
+}
+
+async function saveUploadMetaIfDirty(explicit = false) {
+  if (!rs.song || rs.song.source !== "upload") return false;
+  const cap = ($("ai-upload-caption")?.value ?? "").trim();
+  const lyr = ($("ai-upload-lyrics")?.value ?? "").trim();
+  const prevCap = String(rs.detail?.options?.caption || rs.song?.caption || "").trim();
+  const prevLyr = String(rs.detail?.options?.lyrics || "").trim();
+  if (!explicit && cap === prevCap && lyr === prevLyr) return false;
+  await api(`/api/sessions/${rs.song.id}/song`, { caption: cap, lyrics: lyr });
+  if (rs.detail) {
+    rs.detail.options = { ...(rs.detail.options || {}), caption: cap, lyrics: lyr };
+  }
+  rs.song.caption = cap;
+  if ($("ai-upload-meta-status")) $("ai-upload-meta-status").textContent = t("retake.uploadMetaSaved");
+  if (explicit) {
+    toast(t("retake.uploadMetaSaved"));
+    loadLibrary();
+  }
+  return true;
 }
 
 const rollRetakeSeed = () => Math.floor(Math.random() * 2147483647);
@@ -883,8 +972,10 @@ function syncSubmodeUI() {
   if ($("retake-mark-single")) $("retake-mark-single").hidden = rs.submode === "clone";
 
   const scope = document.querySelector('input[name="ai_retake_scope"]:checked')?.value || "continue";
+  const rangeTrack = document.querySelector('input[name="ai_range_track"]:checked')?.value || "native";
   if ($("ai-retake-end-field")) $("ai-retake-end-field").hidden = scope !== "range";
   if ($("ai-retake-range-opts")) $("ai-retake-range-opts").hidden = scope !== "range";
+  if ($("ai-retake-fade-wrap")) $("ai-retake-fade-wrap").hidden = scope !== "range" || rangeTrack === "native";
   if ($("ai-retake-seed-field")) $("ai-retake-seed-field").classList.toggle("span-full", scope === "range");
 
   renderLyricsLocator();
@@ -919,6 +1010,7 @@ export async function loadRetakeSong(song, opts = {}) {
   rs.lyrics = [];
   rs.duration = Number(song.seconds) || 0;
   if ($("retake-result")) $("retake-result").hidden = true;
+  syncUploadSectionSkeleton(null, { reset: true });
 
   // Update launcher card in left panel
   if ($("retake-empty")) $("retake-empty").hidden = true;
@@ -987,7 +1079,19 @@ export async function loadRetakeSong(song, opts = {}) {
   syncLockUI();
   syncTrackPills();
   syncSubmodeUI();
+  syncUploadMetaFields(null);
   syncRetakeAiCompatibility();
+
+  if (song.source === "upload" && state.audioEncoderInstalled === undefined) {
+    api("/api/studio/addons/status")
+      .then((st) => {
+        if (st && typeof st.audio_encoder === "boolean") {
+          state.audioEncoderInstalled = st.audio_encoder;
+          syncRetakeAiCompatibility();
+        }
+      })
+      .catch(() => {});
+  }
 
   if (opts.openModal !== false) {
     openModal("modal-retake");
@@ -1006,6 +1110,7 @@ export async function loadRetakeSong(song, opts = {}) {
       if ($("retake-modal-sub")) $("retake-modal-sub").textContent = subText;
       rs.lyrics = parseAlignedLyrics(detail);
       renderLyricsLocator();
+      if (song.source === "upload") syncUploadMetaFields(detail);
       syncRetakeAiCompatibility();
     })
     .catch(() => {});
@@ -1047,6 +1152,7 @@ export function clearRetakeSong() {
   if ($("retake-song-card")) $("retake-song-card").hidden = true;
   if ($("retake-launcher-card")) $("retake-launcher-card").hidden = true;
   if ($("retake-result")) $("retake-result").hidden = true;
+  syncUploadSectionSkeleton(null, { reset: true });
   saveRetakeStateNow();
 }
 
@@ -1644,6 +1750,8 @@ function bindRetakeStudioEvents() {
   $("clone-gain")?.addEventListener("input", (e) => { $("clone-gain-val").textContent = `${Number(e.target.value).toFixed(1)}dB`; });
   $("ai-retake-fade")?.addEventListener("input", (e) => { $("ai-retake-fade-val").textContent = `${e.target.value}ms`; });
   document.querySelectorAll('input[name="ai_retake_scope"]').forEach((r) => r.addEventListener("change", syncSubmodeUI));
+  document.querySelectorAll('input[name="ai_range_track"]').forEach((r) => r.addEventListener("change", syncSubmodeUI));
+  window.addEventListener("studio-launch-updated", () => syncRetakeAiCompatibility());
 
   // Mode A: Clone repair actions
   if ($("btn-clone-audition-dst")) {
@@ -1698,6 +1806,107 @@ function bindRetakeStudioEvents() {
   }
 
   // Mode B: AI Retake actions
+  if ($("btn-retake-install-encoder")) {
+    $("btn-retake-install-encoder").onclick = async () => {
+      if (rs.busy) return;
+      const btn = $("btn-retake-install-encoder");
+      const origText = btn.textContent;
+      rs.busy = true;
+      btn.disabled = true;
+      try {
+        await optimizeHighQualityAndRestart({
+          installAudioEncoder: true,
+          onStatus: (label) => { btn.textContent = label; },
+        });
+      } finally {
+        rs.busy = false;
+        btn.textContent = origText;
+        syncRetakeAiCompatibility();
+      }
+    };
+  }
+  if ($("btn-retake-encode-song")) {
+    $("btn-retake-encode-song").onclick = async () => {
+      if (!rs.song || rs.busy) return;
+      const sid = rs.song.id;
+      const btn = $("btn-retake-encode-song");
+      const progBox = $("retake-encode-progress");
+      const statusEl = $("retake-encode-status");
+      const elapsedEl = $("retake-encode-elapsed");
+      const origText = btn.textContent;
+      const startedAt = Date.now();
+      let tickTimer = null;
+      rs.busy = true;
+      btn.disabled = true;
+      btn.textContent = t("retake.encodingSong");
+      try {
+        await saveUploadMetaIfDirty(false).catch(() => {});
+        setRunningUI(true);
+        const wasSleeping = isEngineSleeping();
+        if (wasSleeping) startEngineBootPoll();
+        const updateEncodeHint = () => {
+          const sec = Math.max(0, Math.floor((Date.now() - startedAt) / 1000));
+          const sleepingNow = wasSleeping && isEngineSleeping();
+          const msg = sleepingNow ? t("boot.loading") : t("retake.encodingProgress");
+          if (statusEl) statusEl.textContent = msg;
+          if (elapsedEl) elapsedEl.textContent = fmtTime(sec);
+          setProgress(msg, null, null, fmtTime(sec), { indeterminate: true });
+        };
+        if (progBox) progBox.hidden = false;
+        updateEncodeHint();
+        tickTimer = setInterval(updateEncodeHint, 1000);
+        await api(`/api/sessions/${sid}/encode`, {});
+        if (wasSleeping) refreshStatus();
+        const detail = await api(`/api/sessions/${sid}`).catch(() => null);
+        if (rs.song?.id === sid) {
+          if (detail) rs.detail = detail;
+          rs.song.encoded = true;
+          if (rs.detail?.song) rs.detail.song.encoded = true;
+        }
+        loadLibrary();
+        const elapsedSec = Math.max(1, Math.round((Date.now() - startedAt) / 1000));
+        toast(`${t("retake.encodeDone")} (${elapsedSec}s)`);
+      } catch (err) {
+        toast(err.message, "err");
+      } finally {
+        if (tickTimer) clearInterval(tickTimer);
+        if (progBox) progBox.hidden = true;
+        setRunningUI(false);
+        rs.busy = false;
+        btn.textContent = origText;
+        syncRetakeAiCompatibility();
+      }
+    };
+  }
+  if ($("btn-retake-section-skeleton")) {
+    $("btn-retake-section-skeleton").onclick = () => {
+      const btn = $("btn-retake-section-skeleton");
+      const panel = $("retake-section-skeleton-panel");
+      const sections = rs.detail?.studio_style_cache?.sections;
+      if (!btn || !panel || !Array.isArray(sections) || !sections.length) return;
+      const open = panel.hidden;
+      panel.hidden = !open;
+      btn.classList.toggle("active", open);
+      if (open) renderSectionSkeletonCompare(panel, sections, $("ai-upload-lyrics")?.value || "");
+    };
+  }
+  if ($("ai-upload-lyrics")) {
+    $("ai-upload-lyrics").addEventListener("input", () => syncUploadSectionSkeleton());
+  }
+  if ($("btn-ai-upload-meta-save")) {
+    $("btn-ai-upload-meta-save").onclick = async () => {
+      if (!rs.song || rs.busy) return;
+      const btn = $("btn-ai-upload-meta-save");
+      btn.disabled = true;
+      try {
+        await saveUploadMetaIfDirty(true);
+      } catch (err) {
+        toast(err.message, "err");
+      } finally {
+        btn.disabled = false;
+      }
+    };
+  }
   if ($("btn-retake-open-score")) {
     $("btn-retake-open-score").onclick = async () => {
       if (!rs.song) return;
@@ -1712,12 +1921,30 @@ function bindRetakeStudioEvents() {
       const check = canAiRetakeSong();
       if (!check.ok) return toast(check.reason, "err");
       const scope = document.querySelector('input[name="ai_retake_scope"]:checked')?.value || "continue";
+      const rangeTrack = document.querySelector('input[name="ai_range_track"]:checked')?.value || "native";
       const startSec = alignFrame(rs.aiStart);
-      const endSec = rs.aiEnd;
-      if (scope === "range" && endSec - startSec < 0.2) {
-        return toast("区间重绘的结束秒数必须大于起始秒数至少 0.2 秒", "err");
+      const endSec = alignFrame(rs.aiEnd);
+      const lenRaw = ($("ai-retake-length")?.value ?? "").trim();
+      const hasCustomLen = lenRaw !== "";
+      const customLen = hasCustomLen ? Number(lenRaw) : NaN;
+      if (scope === "range") {
+        if (hasCustomLen && (!Number.isFinite(customLen) || customLen < 0)) {
+          return toast(t("retake.invalidLength"), "err");
+        }
+        const isInsert = hasCustomLen && customLen > 0 && Math.abs(endSec - startSec) < 0.01;
+        if (!isInsert && endSec - startSec < 0.2) {
+          return toast("区间重绘的结束秒数必须大于起始秒数至少 0.2 秒", "err");
+        }
       }
       const payload = { seconds: startSec };
+      if (scope === "range") {
+        payload.until = endSec;
+        if (hasCustomLen) payload.length = customLen;
+        const rangeLyrics = ($("ai-retake-range-lyrics")?.value ?? "").trim();
+        const rangeCaption = ($("ai-retake-range-caption")?.value ?? "").trim();
+        if (rangeLyrics) payload.lyrics = rangeLyrics;
+        if (rangeCaption) payload.caption = rangeCaption;
+      }
       const seedEl = $("ai-retake-seed");
       if (rs.aiSeedMode === "random") {
         const s = rollRetakeSeed();
@@ -1740,13 +1967,14 @@ function bindRetakeStudioEvents() {
       const btn = $("btn-ai-retake-run");
       btn.disabled = true;
       try {
+        await saveUploadMetaIfDirty(false);
         setRunningUI(true);
         const wasSleeping = isEngineSleeping();
         if (wasSleeping) startEngineBootPoll();
         setProgress(wasSleeping
           ? t("boot.loading")
           : (scope === "range"
-            ? `正在 AI 重绘 ${fmtPrecise(startSec)} - ${fmtPrecise(endSec)}...`
+            ? `正在 AI 区间重绘 ${fmtPrecise(startSec)} - ${fmtPrecise(endSec)}...`
             : `正在从 ${fmtPrecise(startSec)} 续写重绘...`), null, null, "");
         const version = await api(`/api/sessions/${rs.song.id}/retake`, payload);
         if (rs.aiSeedMode === "inc" && payload.seed != null && seedEl) {
@@ -1759,10 +1987,9 @@ function bindRetakeStudioEvents() {
         loadLibrary();
         pollEvents(version.id, state.pollToken);
 
-        if (scope === "range") {
+        if (scope === "range" && rangeTrack !== "native") {
           btn.textContent = "等待重绘完成并拼回...";
           await pollUntilDone(version.id);
-          const rangeTrack = document.querySelector('input[name="ai_range_track"]:checked')?.value || "full";
           const fadeMs = Number($("ai-retake-fade")?.value || 80);
           const patched = await api("/api/studio/audio/patch", {
             dst_id: rs.song.id,
@@ -1771,7 +1998,7 @@ function bindRetakeStudioEvents() {
             dst_start: startSec,
             dst_end: endSec,
             src_start: startSec,
-            src_end: endSec,
+            src_end: hasCustomLen ? startSec + customLen : endSec,
             crossfade_ms: fadeMs,
             auto_stems: true,
           });
@@ -1783,7 +2010,11 @@ function bindRetakeStudioEvents() {
             label: `AI 区间重绘拼回 · ${fmtPrecise(startSec)} - ${fmtPrecise(endSec)}`,
           });
           toast("区间重绘并拼回原曲完成，可 A/B 对比");
+        } else if (scope === "range") {
+          closeAllModals();
+          toast(t("retake.nativeRangeStarted"));
         } else {
+          closeAllModals();
           toast("已启动 AI 续写重绘，请在右侧作品库查看新版本");
         }
       } catch (err) {

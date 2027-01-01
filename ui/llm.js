@@ -5,6 +5,7 @@ import { openSettingsModal } from "/settings.js";
 
 const LLM_DEFAULTS = {
   ollama: { baseUrl: "http://127.0.0.1:11434/v1", model: "qwen2.5:7b", keyLabel: "API Key（本地 Ollama 可留空）" },
+  lmstudio: { baseUrl: "http://127.0.0.1:1234/v1", model: "", keyLabel: "API Key（LM Studio 可留空）" },
   openai: { baseUrl: "https://api.openai.com/v1", model: "gpt-4o-mini", keyLabel: "API Key" },
   anthropic: { baseUrl: "https://api.anthropic.com", model: "claude-sonnet-4-20250514", keyLabel: "API Key" },
   gemini: { baseUrl: "https://generativelanguage.googleapis.com/v1beta", model: "gemini-2.5-flash", keyLabel: "API Key" },
@@ -222,7 +223,7 @@ function scheduleAutoFetchModels(delayMs = 450) {
     const provider = $("llm-provider")?.value || "openai";
     const key = resolveLlmSubmitKey($("llm-api-key")?.value || "");
     if (!/^https?:\/\/.+/i.test(baseUrl)) return;
-    if (provider !== "ollama" && !key && !llmUi.editingId) return;
+    if (provider !== "ollama" && provider !== "lmstudio" && !key && !llmUi.editingId) return;
     fetchLlmModels({ silent: true });
   }, delayMs);
 }
@@ -508,6 +509,26 @@ export async function runInspireLlmWrite() {
     }
     syncLlmSummaryUI();
   }
+}
+
+export async function expandStylePrompt({ caption = "", lyrics = "", targetModel = activeModel() } = {}) {
+  if (!state.llmConfig?.activeProfileId) {
+    openSettingsModal(true);
+    return null;
+  }
+  const cap = String(caption || "").trim();
+  const lyr = String(lyrics || "").trim();
+  // Reuse /api/studio/llm/rewrite-style so LoRA triggers, English style rules, and Stage 3B Ollama unload all apply.
+  const customNote = cap
+    ? "Expand this brief style description into a rich, cohesive English ACE Music style caption (genre, mood, vocal style if implied, key instruments, groove/tempo feel, clean close-mic mix). Keep original intent and any LoRA trigger words. Do not add choir unless requested."
+    : `Create a rich, cohesive English ACE Music style caption matching these lyrics: ${lyr.replace(/\s+/g, " ").slice(0, 220)}`;
+  return api("/api/studio/llm/rewrite-style", {
+    caption: cap,
+    lyrics: "",
+    options: { custom_note: customNote },
+    syncLyrics: false,
+    targetModel,
+  });
 }
 
 async function runInlineLyricsAi(customPrompt) {

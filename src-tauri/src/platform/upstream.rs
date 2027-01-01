@@ -3,10 +3,14 @@ use sha2::{Digest, Sha256};
 use super::{TargetArch, TargetOs};
 
 pub const UPSTREAM_REPO: &str = "ACE-Music/ACE-Music-V1-Flash";
-pub const SUPPORTED_ENGINE_VERSION: &str = "v0.4.2";
+pub const SUPPORTED_ENGINE_VERSION: &str = "v0.4.4";
+
+pub fn engine_release_base_for(version: &str) -> String {
+    format!("https://github.com/{UPSTREAM_REPO}/releases/download/{version}")
+}
 
 pub fn engine_release_base() -> String {
-    format!("https://github.com/{UPSTREAM_REPO}/releases/download/{SUPPORTED_ENGINE_VERSION}")
+    engine_release_base_for(SUPPORTED_ENGINE_VERSION)
 }
 
 pub fn normalize_engine_version(raw: &str) -> String {
@@ -46,7 +50,7 @@ pub struct EngineAsset {
     pub binary_name: &'static str,
 }
 
-/// Maps current process OS/arch to official ACE-Music release assets (verified against v0.4.2).
+/// Maps current process OS/arch to official ACE-Music release assets (verified against v0.4.4).
 pub fn resolve_engine_asset(os: TargetOs, arch: TargetArch) -> Result<EngineAsset, String> {
     match (os, arch) {
         (TargetOs::Windows, TargetArch::X86_64) => Ok(EngineAsset {
@@ -134,12 +138,18 @@ mod tests {
 
     #[test]
     fn pins_release_base_and_compares_versions() {
+        assert_eq!(SUPPORTED_ENGINE_VERSION, "v0.4.4");
         assert_eq!(
             engine_release_base(),
             format!("https://github.com/ACE-Music/ACE-Music-V1-Flash/releases/download/{SUPPORTED_ENGINE_VERSION}")
         );
+        assert_eq!(
+            engine_release_base_for("v0.4.2"),
+            "https://github.com/ACE-Music/ACE-Music-V1-Flash/releases/download/v0.4.2"
+        );
         assert_eq!(normalize_engine_version("acemusic 0.3.2 (ACE Music V1 Flash)"), "0.3.2");
         assert_eq!(normalize_engine_version("v0.3.5"), "0.3.5");
+        assert_eq!(compare_engine_versions("0.4.2", "v0.4.4"), Some(std::cmp::Ordering::Less));
         assert_eq!(compare_engine_versions("0.3.2", "v0.3.5"), Some(std::cmp::Ordering::Less));
         assert_eq!(compare_engine_versions("0.3.2", "0.3.10"), Some(std::cmp::Ordering::Less));
         assert_eq!(compare_engine_versions("v0.3.2", "0.3.2"), Some(std::cmp::Ordering::Equal));

@@ -1,5 +1,5 @@
 // P2-2 Creative Loop helpers: 3-tier duration mode, Plan/Music Codes save & Re-render, Blind A/B compare.
-import { $, api, toast, state, openModal, closeAllModals, onModalClose, showError, fmtTime } from "/core.js";
+import { $, api, toast, state, openModal, closeAllModals, onModalClose, showDialog, showError, fmtTime } from "/core.js";
 import { t } from "/i18n.js";
 import { loadLibrary } from "/library.js";
 import { resolveAutoDurationFloor } from "/duration-estimator.js";
@@ -78,7 +78,7 @@ export function updateDurationEstimateUI() {
   if (currentDurMode === "auto" && est.shouldAutoApply) {
     textEl.textContent = t("dur.estAutoFloor", { lines: est.vocalLines, bpm: bpmLabel, time, sec: est.recommendedSec });
     textEl.style.color = "var(--warn)";
-  } else if (currentDurMode === "auto" && !est.bpmKnown && est.vocalLines >= 44) {
+  } else if (currentDurMode === "auto" && !est.bpmKnown && est.minSafeSec >= 235) {
     textEl.textContent = t("dur.estWarnNoBpm", { lines: est.vocalLines, bpm: bpmLabel, time });
     textEl.style.color = "var(--warn)";
   } else if (est.bpmKnown) {
@@ -95,7 +95,7 @@ export function updateDurationEstimateUI() {
   }
 }
 
-export function applyDurationModeToPayload(payload, ctx = {}) {
+export function applyDurationModeToPayload(payload) {
   delete payload.duration;
   delete payload.max_duration;
   if (currentDurMode === "about") {
@@ -104,20 +104,49 @@ export function applyDurationModeToPayload(payload, ctx = {}) {
   } else if (currentDurMode === "at_most") {
     const v = Number($("max_duration")?.value);
     if (Number.isFinite(v) && v > 0) payload.max_duration = v;
-  } else if (currentDurMode === "auto" && !ctx.useRef) {
-    const est = resolveAutoDurationFloor({
-      lyrics: ctx.lyrics,
-      caption: ctx.caption,
-      bpm: ctx.bpm,
-      timesignature: ctx.timesignature,
-      maxCap: ctx.maxCap,
-    });
-    if (est?.shouldAutoApply) {
-      payload.duration = est.recommendedSec;
-      toast(t("dur.autoApplied", { sec: est.recommendedSec, time: fmtTime(est.recommendedSec) }));
-    }
   }
   return payload;
+}
+
+export async function confirmDurationBeforeGenerate(payload, ctx = {}) {
+  if (currentDurMode !== "auto" || ctx.useRef || payload.duration || payload.max_duration) return true;
+  const cap = Number.isFinite(Number(ctx.maxCap)) && Number(ctx.maxCap) > 0 ? Number(ctx.maxCap) : 600;
+  const est = resolveAutoDurationFloor({
+    lyrics: ctx.lyrics,
+    caption: ctx.caption,
+    bpm: ctx.bpm,
+    timesignature: ctx.timesignature,
+    maxCap: cap,
+  });
+  const suggestedSec = est ? est.recommendedSec : Math.min(cap, 180);
+  const message = est
+    ? t(est.bpmKnown ? "dur.promptMsg" : "dur.promptMsgApprox", {
+      lines: est.vocalLines,
+      bpm: Math.round(est.bpm),
+      time: fmtTime(suggestedSec),
+      sec: suggestedSec,
+      cap,
+    })
+    : t("dur.promptMsgFallback", {
+      time: fmtTime(suggestedSec),
+      sec: suggestedSec,
+      cap,
+    });
+  const res = await showDialog({
+    title: t("dur.promptTitle"),
+    message,
+    inputDefault: suggestedSec,
+    okLabel: t("dur.promptOk"),
+  });
+  if (res === null || res === false) return false;
+  const val = Number(res);
+  if (!Number.isFinite(val) || val < 15 || val > cap) {
+    toast(t("dur.promptInvalid", { cap }), "err");
+    return false;
+  }
+  // Apply only to this request; keep UI duration mode on "auto".
+  payload.duration = Math.round(val * 100) / 100;
+  return true;
 }
 
 function initDurationModeUI() {

@@ -260,24 +260,42 @@ pub const STUDIO_MODELS: &[StudioModelSpec] = &[
     },
 ];
 
+/// Maps OS/arch to the official v0.4.4 CPU (Win/Linux) or Metal (macOS) audio.cpp `.gz` asset.
 pub fn resolve_audiocpp_asset(os: TargetOs, arch: TargetArch) -> Result<AudioCppAsset, String> {
     match (os, arch) {
         (TargetOs::Windows, TargetArch::X86_64) => Ok(AudioCppAsset {
-            archive_name: "audio-cpu-windows-x64-9733db0995125ab95289f6f926f696c76f247d9205fda1b529e0bd2e6d622056.gz",
-            gz_sha256: "f474150a8ce08ee5763ecd1a8aa3a8b2f071876dacec61867f8ee1059bad7332",
+            archive_name: "audio-cpu-windows-x64-8e88c5c08397ea0d75213d5fb64473a4101abc7d89206d308080cacaba7f2207.gz",
+            gz_sha256: "ce38b03f06b367a0c291fd1ebbc1bf42b530590ace19b3db4d4b6d05f9f9a7c4",
             exe_name: "audiocpp_server.exe",
         }),
         (TargetOs::Macos, TargetArch::Aarch64) => Ok(AudioCppAsset {
-            archive_name: "audio-metal-arm64-f328b70492ecfc544424fc262411bb9b21fcef2c7ada7a3803da5cdfd8bfec62.gz",
-            gz_sha256: "973336f558162589c75d0ec777f0e2dafdcacdfc9f206f545a1784b60f50c744",
+            archive_name: "audio-metal-arm64-13f2902b6f63d721ffd2319fd3a2a849da913107224c59200b61cd02a844a175.gz",
+            gz_sha256: "af48b9ae5af74f2e334f6bb1a68e45fbe38d4d5c44b1051cadd03e430dae207c",
             exe_name: "audiocpp_server",
         }),
         (TargetOs::Linux, TargetArch::X86_64) => Ok(AudioCppAsset {
-            archive_name: "audio-cpu-linux-x64-e1cd1bd1498d71a7360db7a51f318b403b10be748cabb36f7de4c45c220e9359.gz",
-            gz_sha256: "4a8608ea99da21498b46e3842b06afb4ad569a88ce5e16112cbef20714ce5cbc",
+            archive_name: "audio-cpu-linux-x64-976d17880b0b844de71433be496576a1ad05fbdfd18ab6733f7a4b4cff9117a6.gz",
+            gz_sha256: "860eae10c9255228bd9eb187af3a5bdc290fa018d3cd400286c5d7d5515f253a",
             exe_name: "audiocpp_server",
         }),
         _ => Err(format!("暂不支持 {os:?}/{arch:?} 的预编译 audio.cpp 运行时")),
+    }
+}
+
+/// Maps OS/arch to the official v0.4.4 Vulkan audio.cpp `.gz` asset (Windows/Linux only; macOS uses Metal).
+pub fn resolve_audiocpp_vulkan_asset(os: TargetOs, arch: TargetArch) -> Option<AudioCppAsset> {
+    match (os, arch) {
+        (TargetOs::Windows, TargetArch::X86_64) => Some(AudioCppAsset {
+            archive_name: "audio-vulkan-windows-x64-da8b9e0b11a15a5fef804fb4a51f18dd9f9e0ae4f72e9b2e3db8c1ffeed3a32f.gz",
+            gz_sha256: "29acee8c346382335fa2ee6fb0837b1bc8cc13ec3021eb66998b9ac9cd41a997",
+            exe_name: "audiocpp_server.exe",
+        }),
+        (TargetOs::Linux, TargetArch::X86_64) => Some(AudioCppAsset {
+            archive_name: "audio-vulkan-linux-x64-cd65223a16f31518477e4eb0eb4d5d9f030c8417cf24ce3b5266e3409d48646a.gz",
+            gz_sha256: "27fa4f65f10523ecc25955776fc55a6b4f86126b5553fc75bd7dc567dbc0d6f0",
+            exe_name: "audiocpp_server",
+        }),
+        _ => None,
     }
 }
 
@@ -298,6 +316,10 @@ pub fn server_dir(cfg: &StudioConfig) -> Option<PathBuf> {
         .map(|d| d.join("bin").join("audiocpp").join(AUDIOCPP_PIN))
 }
 
+pub fn vulkan_server_dir(cfg: &StudioConfig) -> Option<PathBuf> {
+    server_dir(cfg).map(|d| d.join("vulkan"))
+}
+
 pub fn audiocpp_models_dir(cfg: &StudioConfig) -> Option<PathBuf> {
     cfg.resolved_models_dir().map(|m| m.join("audio.cpp"))
 }
@@ -315,6 +337,38 @@ pub fn resolve_server_path(cfg: &StudioConfig) -> Option<PathBuf> {
     } else {
         None
     }
+}
+
+pub fn resolve_vulkan_server_path_for(
+    cfg: &StudioConfig,
+    os: TargetOs,
+    arch: TargetArch,
+) -> Option<PathBuf> {
+    if cfg.audiocpp_server_path.is_some() {
+        return None;
+    }
+    let asset = resolve_audiocpp_vulkan_asset(os, arch)?;
+    let path = vulkan_server_dir(cfg)?.join(asset.exe_name);
+    path.is_file().then_some(path)
+}
+
+pub fn resolve_vulkan_server_path(cfg: &StudioConfig) -> Option<PathBuf> {
+    resolve_vulkan_server_path_for(cfg, platform::current_os(), platform::current_arch())
+}
+
+pub fn resolve_graphics_server_for_env_for(
+    cfg: &StudioConfig,
+    os: TargetOs,
+    arch: TargetArch,
+) -> Option<PathBuf> {
+    if cfg.audiocpp_gpu_mode != "auto" {
+        return None;
+    }
+    resolve_vulkan_server_path_for(cfg, os, arch)
+}
+
+pub fn resolve_graphics_server_for_env(cfg: &StudioConfig) -> Option<PathBuf> {
+    resolve_graphics_server_for_env_for(cfg, platform::current_os(), platform::current_arch())
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -345,6 +399,10 @@ pub struct AudioCppStatus {
     pub pin: &'static str,
     pub server_installed: bool,
     pub server_path: Option<String>,
+    pub vulkan_supported: bool,
+    pub vulkan_installed: bool,
+    pub vulkan_server_path: Option<String>,
+    pub gpu_mode: String,
     pub models_dir: Option<String>,
     pub models: Vec<StudioModelStatus>,
     pub job: AudioCppJobState,
@@ -359,6 +417,10 @@ pub struct AudioCppManager {
 impl AudioCppManager {
     pub fn status(&self, cfg: &StudioConfig) -> AudioCppStatus {
         let server_path = resolve_server_path(cfg);
+        let os = platform::current_os();
+        let arch = platform::current_arch();
+        let vulkan_supported = resolve_audiocpp_vulkan_asset(os, arch).is_some();
+        let vulkan_server_path = resolve_vulkan_server_path_for(cfg, os, arch);
         let models_dir = audiocpp_models_dir(cfg);
         if let Some(ref dir) = models_dir {
             repair_legacy_recipes(dir);
@@ -385,6 +447,10 @@ impl AudioCppManager {
             pin: AUDIOCPP_PIN,
             server_installed: server_path.is_some(),
             server_path: server_path.map(|p| p.display().to_string()),
+            vulkan_supported,
+            vulkan_installed: vulkan_server_path.is_some(),
+            vulkan_server_path: vulkan_server_path.map(|p| p.display().to_string()),
+            gpu_mode: cfg.audiocpp_gpu_mode.clone(),
             models_dir: models_dir.map(|p| p.display().to_string()),
             models,
             job: self.job.lock().unwrap().clone(),
@@ -702,6 +768,10 @@ pub(crate) fn write_recipe_atomic(models_dir: &Path, spec: &StudioModelSpec, mod
         "backend": default_backend(platform::current_os(), platform::current_arch()),
         "mode": "offline",
     });
+    // Upstream v0.4.4 keeps speech recipes on CPU except minimax_h3.
+    if spec.kind == "tts" && spec.family != "minimax_h3" {
+        recipe["graphics"] = json!(false);
+    }
     if spec.id == "dettato" {
         recipe["sample_rate"] = json!(44100);
     }
@@ -772,19 +842,62 @@ fn repair_legacy_recipes(models_dir: &Path) {
     }
 }
 
-fn install_server(
+fn extract_verified_gz_server(
+    gz_path: &Path,
+    expected_sha256: &str,
+    out_dir: &Path,
+    exe_name: &str,
+    meta: serde_json::Value,
+) -> Result<PathBuf, String> {
+    let actual = installer::sha256_file_hex(gz_path)?;
+    if !actual.eq_ignore_ascii_case(expected_sha256) {
+        return Err(format!(
+            "{exe_name} 压缩包 SHA-256 校验失败（期望 {expected_sha256}，实际 {actual}）"
+        ));
+    }
+    fs::create_dir_all(out_dir).map_err(|e| format!("创建 audiocpp 目录失败：{e}"))?;
+    let gz_file = File::open(gz_path).map_err(|e| format!("打开压缩包失败：{e}"))?;
+    let mut decoder = GzDecoder::new(gz_file);
+    let exe_path = out_dir.join(exe_name);
+    let exe_tmp = out_dir.join(format!("{exe_name}.tmp"));
+    let mut out = File::create(&exe_tmp).map_err(|e| format!("创建可执行文件失败：{e}"))?;
+    std::io::copy(&mut decoder, &mut out).map_err(|e| format!("解压 {exe_name} 失败：{e}"))?;
+    out.sync_all().map_err(|e| format!("落盘 {exe_name} 失败：{e}"))?;
+    drop(out);
+
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        if let Ok(m) = fs::metadata(&exe_tmp) {
+            let mut perms = m.permissions();
+            perms.set_mode(0o755);
+            let _ = fs::set_permissions(&exe_tmp, perms);
+        }
+    }
+
+    if exe_path.exists() {
+        let _ = fs::remove_file(&exe_path);
+    }
+    fs::rename(&exe_tmp, &exe_path).map_err(|e| format!("发布 {exe_name} 失败：{e}"))?;
+    let _ = fs::write(
+        out_dir.join("build.json"),
+        serde_json::to_vec_pretty(&meta).unwrap_or_default(),
+    );
+    Ok(exe_path)
+}
+
+fn install_server_asset(
     client: &Client,
     cfg: &StudioConfig,
+    asset: AudioCppAsset,
+    out_dir: &Path,
+    label: &str,
+    backend: &str,
     has_proxy: bool,
     cancel: &AtomicBool,
     job: &Mutex<AudioCppJobState>,
 ) -> Result<(), String> {
-    if resolve_server_path(cfg).is_some() {
-        return Ok(());
-    }
     let data_dir = cfg.data_dir.as_ref().ok_or_else(|| "请先选择数据目录".to_string())?;
-    let asset = resolve_audiocpp_asset(platform::current_os(), platform::current_arch())?;
-    let out_dir = server_dir(cfg).ok_or_else(|| "无法定位 audio.cpp 安装目录".to_string())?;
     let tmp_gz = data_dir.join("tmp").join(asset.archive_name);
     let official_url = format!("{}/{}", upstream::engine_release_base(), asset.archive_name);
 
@@ -794,48 +907,75 @@ fn install_server(
         asset.gz_sha256,
         &tmp_gz,
         "audiocpp_server",
-        "audiocpp_server",
+        label,
         has_proxy,
         cfg.hf_mirror,
         cancel,
         job,
     )?;
 
-    update_job(job, "extracting", Some(100.0), 0, None, "正在解压 audiocpp_server…".to_string());
-    fs::create_dir_all(&out_dir).map_err(|e| format!("创建 audiocpp 目录失败：{e}"))?;
-    let gz_file = File::open(&tmp_gz).map_err(|e| format!("打开压缩包失败：{e}"))?;
-    let mut decoder = GzDecoder::new(gz_file);
-    let exe_path = out_dir.join(asset.exe_name);
-    let exe_tmp = out_dir.join(format!("{}.tmp", asset.exe_name));
-    let mut out = File::create(&exe_tmp).map_err(|e| format!("创建可执行文件失败：{e}"))?;
-    std::io::copy(&mut decoder, &mut out).map_err(|e| format!("解压 audiocpp_server 失败：{e}"))?;
-    out.sync_all().map_err(|e| format!("落盘 audiocpp_server 失败：{e}"))?;
-    drop(out);
-
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        if let Ok(meta) = fs::metadata(&exe_tmp) {
-            let mut perms = meta.permissions();
-            perms.set_mode(0o755);
-            let _ = fs::set_permissions(&exe_tmp, perms);
-        }
-    }
-
-    if exe_path.exists() {
-        let _ = fs::remove_file(&exe_path);
-    }
-    fs::rename(&exe_tmp, &exe_path).map_err(|e| format!("发布 audiocpp_server 失败：{e}"))?;
+    update_job(job, "extracting", Some(100.0), 0, None, format!("正在解压 {label}…"));
     let build_meta = json!({
         "pin": AUDIOCPP_PIN,
+        "backend": backend,
         "asset": asset.archive_name,
         "gz_sha256": asset.gz_sha256,
     });
-    let _ = fs::write(
-        out_dir.join("build.json"),
-        serde_json::to_vec_pretty(&build_meta).unwrap_or_default(),
-    );
+    extract_verified_gz_server(&tmp_gz, asset.gz_sha256, out_dir, asset.exe_name, build_meta)?;
     let _ = fs::remove_file(&tmp_gz);
+    Ok(())
+}
+
+fn install_server(
+    client: &Client,
+    cfg: &StudioConfig,
+    has_proxy: bool,
+    cancel: &AtomicBool,
+    job: &Mutex<AudioCppJobState>,
+) -> Result<(), String> {
+    let os = platform::current_os();
+    let arch = platform::current_arch();
+    if resolve_server_path(cfg).is_none() {
+        let asset = resolve_audiocpp_asset(os, arch)?;
+        let out_dir = server_dir(cfg).ok_or_else(|| "无法定位 audio.cpp 安装目录".to_string())?;
+        install_server_asset(
+            client,
+            cfg,
+            asset,
+            &out_dir,
+            "audiocpp_server",
+            default_backend(os, arch),
+            has_proxy,
+            cancel,
+            job,
+        )?;
+    }
+    // Optional Vulkan side-by-side binary for Win/Linux auto mode; CPU stays usable if download fails.
+    if cfg.audiocpp_gpu_mode == "auto"
+        && cfg.audiocpp_server_path.is_none()
+        && resolve_vulkan_server_path_for(cfg, os, arch).is_none()
+    {
+        if let Some(vk_asset) = resolve_audiocpp_vulkan_asset(os, arch) {
+            if let Some(vk_dir) = vulkan_server_dir(cfg) {
+                if let Err(err) = install_server_asset(
+                    client,
+                    cfg,
+                    vk_asset,
+                    &vk_dir,
+                    "audiocpp_server (Vulkan)",
+                    "vulkan",
+                    has_proxy,
+                    cancel,
+                    job,
+                ) {
+                    if err == "下载已取消" {
+                        return Err(err);
+                    }
+                    eprintln!("audio.cpp Vulkan runtime install skipped (CPU remains active): {err}");
+                }
+            }
+        }
+    }
     Ok(())
 }
 
@@ -935,14 +1075,89 @@ mod tests {
         let win = resolve_audiocpp_asset(TargetOs::Windows, TargetArch::X86_64).unwrap();
         assert_eq!(win.exe_name, "audiocpp_server.exe");
         assert!(win.archive_name.starts_with("audio-cpu-windows-x64-"));
+        let win_vk = resolve_audiocpp_vulkan_asset(TargetOs::Windows, TargetArch::X86_64).unwrap();
+        assert_eq!(win_vk.exe_name, "audiocpp_server.exe");
+        assert!(win_vk.archive_name.starts_with("audio-vulkan-windows-x64-"));
 
         let mac = resolve_audiocpp_asset(TargetOs::Macos, TargetArch::Aarch64).unwrap();
         assert_eq!(mac.exe_name, "audiocpp_server");
         assert!(mac.archive_name.starts_with("audio-metal-arm64-"));
+        assert!(resolve_audiocpp_vulkan_asset(TargetOs::Macos, TargetArch::Aarch64).is_none());
 
         let linux = resolve_audiocpp_asset(TargetOs::Linux, TargetArch::X86_64).unwrap();
         assert_eq!(linux.exe_name, "audiocpp_server");
         assert!(linux.archive_name.starts_with("audio-cpu-linux-x64-"));
+        let linux_vk = resolve_audiocpp_vulkan_asset(TargetOs::Linux, TargetArch::X86_64).unwrap();
+        assert_eq!(linux_vk.exe_name, "audiocpp_server");
+        assert!(linux_vk.archive_name.starts_with("audio-vulkan-linux-x64-"));
+
+        let all = [win, win_vk, mac, linux, linux_vk];
+        let mut hashes = std::collections::HashSet::new();
+        for asset in all {
+            assert_eq!(asset.gz_sha256.len(), 64);
+            assert!(asset.gz_sha256.bytes().all(|b| b.is_ascii_hexdigit()));
+            assert!(asset.archive_name.ends_with(".gz"));
+            assert!(hashes.insert(asset.gz_sha256), "duplicate gz_sha256");
+        }
+        assert!(upstream::engine_release_base().ends_with("/v0.4.4"));
+    }
+
+    #[test]
+    fn vulkan_resolution_respects_gpu_mode_and_custom_server() {
+        let dir = std::env::temp_dir().join(format!("ace-audiocpp-vk-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        let mut cfg = StudioConfig::default();
+        cfg.data_dir = Some(dir.clone());
+        let vk_dir = vulkan_server_dir(&cfg).unwrap();
+        fs::create_dir_all(&vk_dir).unwrap();
+        let win_vk = vk_dir.join("audiocpp_server.exe");
+        fs::write(&win_vk, b"vk").unwrap();
+
+        assert_eq!(
+            resolve_graphics_server_for_env_for(&cfg, TargetOs::Windows, TargetArch::X86_64),
+            Some(win_vk.clone())
+        );
+        assert_eq!(
+            resolve_graphics_server_for_env_for(&cfg, TargetOs::Macos, TargetArch::Aarch64),
+            None
+        );
+
+        cfg.audiocpp_gpu_mode = "cpu".to_string();
+        assert_eq!(
+            resolve_graphics_server_for_env_for(&cfg, TargetOs::Windows, TargetArch::X86_64),
+            None
+        );
+
+        cfg.audiocpp_gpu_mode = "auto".to_string();
+        cfg.audiocpp_server_path = Some(dir.join("custom.exe"));
+        assert_eq!(
+            resolve_graphics_server_for_env_for(&cfg, TargetOs::Windows, TargetArch::X86_64),
+            None
+        );
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn extract_verified_gz_server_enforces_sha256() {
+        use flate2::{write::GzEncoder, Compression};
+        let dir = std::env::temp_dir().join(format!("ace-audiocpp-gz-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let gz_path = dir.join("server.gz");
+        let mut enc = GzEncoder::new(File::create(&gz_path).unwrap(), Compression::fast());
+        enc.write_all(b"fake-bin").unwrap();
+        enc.finish().unwrap();
+        let good_sha = installer::sha256_file_hex(&gz_path).unwrap();
+        let out_dir = dir.join("out");
+
+        let bad_err = extract_verified_gz_server(&gz_path, &"0".repeat(64), &out_dir, "srv", json!({})).unwrap_err();
+        assert!(bad_err.contains("SHA-256"));
+        assert!(!out_dir.join("srv").exists());
+
+        let exe = extract_verified_gz_server(&gz_path, &good_sha, &out_dir, "srv", json!({"backend": "vulkan"})).unwrap();
+        assert_eq!(fs::read(&exe).unwrap(), b"fake-bin");
+        assert!(out_dir.join("build.json").is_file());
+        let _ = fs::remove_dir_all(&dir);
     }
 
     #[test]

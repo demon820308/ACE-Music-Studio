@@ -199,6 +199,10 @@ button:disabled {
   opacity: 0.48;
   cursor: not-allowed;
 }
+.engine-ver {
+  color: var(--ok);
+  font-weight: 600;
+}
 .check-grid {
   display: grid;
   grid-template-columns: repeat(2, minmax(0, 1fr));

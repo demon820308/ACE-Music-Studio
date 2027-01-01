@@ -1,6 +1,6 @@
-import { $, activeModel, state, isWholeSongModel, WHOLE_SONG_MODELS, supportsStreaming, supportsReference, isEngineSleeping, api, MODEL_LABELS, showError, toast, openModal, audio, showDialog } from "/core.js";
+import { $, activeModel, state, WHOLE_SONG_MODELS, getModelCapabilities, supportsReference, isEngineSleeping, api, MODEL_LABELS, showError, toast, openModal, audio, showDialog } from "/core.js";
 import { t } from "/i18n.js";
-import { clearReference, setMode, resolveEngineLoadView } from "/composer.js";
+import { clearReference, setMode, resolveEngineLoadView, syncRefControlsUI } from "/composer.js";
 import { loadLlmConfig } from "/llm.js";
 import { initGuide } from "/guide.js";
 
@@ -9,7 +9,7 @@ export function syncYue2CoverState() {
   const direct = $("yue2-direct");
   const flashLm = $("yue2-flash-lm");
   if (!group || !direct) return;
-  const cover = activeModel() === "yue2" && state.mode !== "inspire" && Boolean(state.reference);
+  const cover = getModelCapabilities().yue2Cot && state.mode !== "inspire" && Boolean(state.reference);
   const checked = document.querySelector('input[name="yue2_cot"]:checked');
   if (cover && !direct.disabled) {
     group.dataset.original = checked?.value || "flash_lm";
@@ -28,18 +28,20 @@ export function syncYue2CoverState() {
 export function syncRetakeVisibility() {
   const recordedModel = state.activeDetail?.options?.model;
   const planOnly = state.activeDetail?.options?.music === false;
-  const hide = isWholeSongModel() || WHOLE_SONG_MODELS.has(recordedModel) || planOnly;
+  const hide = !getModelCapabilities().retake || WHOLE_SONG_MODELS.has(recordedModel) || planOnly;
   if ($("btn-score-retake")) $("btn-score-retake").hidden = hide;
   import("/retake-studio.js").then((m) => m.syncRetakeAiCompatibility?.()).catch(() => {});
 }
 
 function syncModelFormUI(info) {
+  const caps = getModelCapabilities(info);
   const model = activeModel(info);
-  const whole = isWholeSongModel(model);
-  const isYue2 = model === "yue2";
-  const isStep10 = model === "ace-step-1.0";
-  const canStream = supportsStreaming(info);
-  const canRef = supportsReference(model);
+  const whole = !caps.planFields;
+  const canStream = caps.streaming;
+  const canRef = caps.reference;
+  const canScoreOut = caps.scoreOutput;
+  const hasYue2Cot = caps.yue2Cot;
+  const hasHissy = caps.hissyfilter;
 
   if (whole) {
     const audioRadio = document.querySelector('input[name="output_mode"][value="audio"]');
@@ -50,10 +52,10 @@ function syncModelFormUI(info) {
   }
   $("streaming").dataset.model = whole ? model : "";
 
-  if ($("yue2-plan")) $("yue2-plan").hidden = !isYue2;
-  if ($("output-choice-group")) $("output-choice-group").hidden = whole;
+  if ($("yue2-plan")) $("yue2-plan").hidden = !hasYue2Cot;
+  if ($("output-choice-group")) $("output-choice-group").hidden = !canScoreOut;
   if ($("streaming-choice")) $("streaming-choice").hidden = !canStream;
-  if ($("output-mode-row")) $("output-mode-row").hidden = !canStream && !isYue2 && whole;
+  if ($("output-mode-row")) $("output-mode-row").hidden = !canStream && !hasYue2Cot && !canScoreOut;
 
   const coverTab = document.querySelector('.seg-tab[data-mode="cover"]');
   if (coverTab) coverTab.hidden = !canRef;
@@ -62,23 +64,23 @@ function syncModelFormUI(info) {
     clearReference();
     if (state.mode === "cover") setMode("create");
   }
-  if (whole && state.mode === "retake") {
+  if (!caps.retake && state.mode === "retake") {
     setMode("create");
   }
 
-  if ($("plan-flash-fields")) $("plan-flash-fields").hidden = whole;
+  if ($("plan-flash-fields")) $("plan-flash-fields").hidden = !caps.planFields;
   if ($("plan-title")) $("plan-title").textContent = whole ? "时长与语言" : "音乐规划";
-  const hideTheory = isYue2 || isStep10 || model === "audiocpp";
+  const hideTheory = !caps.theoryFields;
   if ($("plan-subtitle")) $("plan-subtitle").textContent = "";
   for (const [fieldId, inputId] of [["field-bpm", "bpm"], ["field-keyscale", "keyscale"], ["field-timesignature", "timesignature"]]) {
     if ($(fieldId)) $(fieldId).hidden = hideTheory;
     if ($(inputId)) $(inputId).disabled = hideTheory;
   }
 
+  const minV = caps.durationMin;
+  const maxV = caps.durationMax;
   for (const input of [$("duration"), $("max_duration")]) {
     if (!input) continue;
-    const minV = isYue2 ? 1 : (whole ? 10 : 0.08);
-    const maxV = isStep10 ? 240 : (isYue2 ? 360 : 600);
     input.min = String(minV);
     input.max = String(maxV);
     input.step = whole ? "1" : "0.01";
@@ -95,15 +97,14 @@ function syncModelFormUI(info) {
     $("duration").placeholder = whole ? "-1 · 自动" : "自动";
   }
 
-  document.querySelectorAll(".flash-only-field").forEach((el) => { el.hidden = whole; });
-  if (whole && $("sampling-preset-hint")) $("sampling-preset-hint").hidden = true;
+  document.querySelectorAll(".flash-only-field").forEach((el) => { el.hidden = !caps.planFields; });
+  if (!caps.planFields && $("sampling-preset-hint")) $("sampling-preset-hint").hidden = true;
   const hissyRow = $("hissyfilter-row");
   if (hissyRow) {
-    const isFlash = model === "flash";
     const hissyReady = Boolean(info?.hissyfilter) || (info?.readiness === "cold" && state.audioEncoderInstalled === true);
-    const canHissy = isFlash && hissyReady;
+    const canHissy = hasHissy && hissyReady;
     const addonUnknownCold = info?.readiness === "cold" && state.audioEncoderInstalled === undefined;
-    hissyRow.hidden = !isFlash;
+    hissyRow.hidden = !hasHissy;
     if ($("hissyfilter")) {
       $("hissyfilter").disabled = !canHissy;
       if (!canHissy && $("hissyfilter").value !== "0") {
@@ -113,12 +114,13 @@ function syncModelFormUI(info) {
     }
     if ($("hissyfilter-hint")) $("hissyfilter-hint").hidden = canHissy || state.audioEncoderInstalled === true || addonUnknownCold;
   }
-  if ($("sampling-table")) $("sampling-table").hidden = whole;
+  if ($("sampling-table")) $("sampling-table").hidden = !caps.planFields;
   if ($("sampling-title")) $("sampling-title").textContent = whole ? t("ui.j044") : t("ui.h409");
   $("field-seed")?.classList.toggle("span-full", whole);
   if ($("sampling-subtitle")) $("sampling-subtitle").textContent = "";
 
   syncYue2CoverState();
+  syncRefControlsUI();
   syncRetakeVisibility();
 }
 

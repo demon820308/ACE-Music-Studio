@@ -101,4 +101,42 @@ assert.ok(estClamped);
 assert.equal(estClamped.minSafeSec, 360);
 assert.equal(estClamped.recommendedSec, 360);
 
+// Slow ballad (41 lines at 74 BPM from caption) triggers warning with ~311s estimate
+const slowBallad = [
+  "[Intro]",
+  "[Verse 1]",
+  makeLines("主歌一", 6),
+  "[Pre-Chorus 1]",
+  makeLines("预副歌一", 2),
+  "[Chorus]",
+  makeLines("副歌", 6),
+  "[Interlude]",
+  "[Verse 2]",
+  makeLines("主歌二", 6),
+  "[Pre-Chorus 2]",
+  makeLines("预副歌二", 2),
+  "[Chorus]",
+  makeLines("副歌", 6),
+  "[Bridge]",
+  makeLines("桥段", 4),
+  "(Mmm)",
+  "[Chorus]",
+  makeLines("副歌", 6),
+  "[Outro]",
+  makeLines("尾奏", 2),
+].join("\n");
+const estBallad = resolveAutoDurationFloor({
+  lyrics: slowBallad,
+  caption: "Warm Chinese indie folk-pop ballad at 74 BPM.",
+});
+assert.ok(estBallad);
+assert.equal(estBallad.vocalLines, 41);
+assert.equal(estBallad.bpmKnown, true);
+assert.equal(estBallad.shouldAutoApply, true);
+assert.ok(estBallad.minSafeSec >= 235, `expected ballad minSafeSec >= 235, got ${estBallad.minSafeSec}`);
+assert.ok(
+  estBallad.recommendedSec >= 300 && estBallad.recommendedSec <= 325,
+  `expected ballad recommendedSec in [300, 325], got ${estBallad.recommendedSec}`
+);
+
 console.log("duration-estimator tests PASSED");

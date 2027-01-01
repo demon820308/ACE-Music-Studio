@@ -2,10 +2,12 @@ import { state, api, $, activeModel, fmtShortDate, fmtTime, audio, toast, showEr
 import { t } from "/i18n.js";
 import { renderLibrary, loadLibrary, filteredSessions, openSongContextMenu, getSongAlbumIds, toggleSongInAlbum, createAlbumWithSong, buildLineageIndex, setFamilyFilter } from "/library.js";
 import { syncRetakeVisibility, switchModelTo } from "/settings.js";
-import { setReference, setMode, setSeedMode, syncStyleChips, setRunningUI, pollEvents, runStudioTask } from "/composer.js";
+import { setReference, setMode, setSeedMode, syncStyleChips, setRunningUI, pollEvents, runStudioTask, startRemixReference, setSingerRef, setStyleRef } from "/composer.js";
+import { getReferenceCapabilities } from "/ref-controls.js";
 import { openStemsModal, openEvidenceModal } from "/audio-tools.js";
 import { openRetakeWorkspace } from "/retake-studio.js";
 import { refreshDetailPlanCodes, inferDurationMode, setDurationMode } from "/studio-creative.js";
+import { formatLyricsForExport } from "/lyrics-format.js";
 
 async function copyWithFeedback(btn, text) {
   let ok = false;
@@ -265,6 +267,27 @@ export async function openDetail(id, autoplay = false) {
       }
     };
     $("detail-cover-btn").onclick = () => setReference({ id, title: song.title, seconds: song.seconds }, "cover");
+    const refCaps = getReferenceCapabilities(state.modelInfo);
+    if ($("detail-remix-btn")) {
+      $("detail-remix-btn").onclick = () => {
+        $("detail-create-menu")?.classList.remove("open");
+        startRemixReference({ id, title: song.title, seconds: song.seconds });
+      };
+    }
+    if ($("detail-same-singer-btn")) {
+      $("detail-same-singer-btn").hidden = !refCaps.voiceStyleRefs;
+      $("detail-same-singer-btn").onclick = () => {
+        $("detail-create-menu")?.classList.remove("open");
+        setSingerRef({ id, title: song.title, seconds: song.seconds });
+      };
+    }
+    if ($("detail-same-style-btn")) {
+      $("detail-same-style-btn").hidden = !refCaps.voiceStyleRefs;
+      $("detail-same-style-btn").onclick = () => {
+        $("detail-create-menu")?.classList.remove("open");
+        setStyleRef({ id, title: song.title, seconds: song.seconds });
+      };
+    }
     if ($("detail-custom-cover-btn")) {
       $("detail-custom-cover-btn").onclick = () => setReference({ id, title: song.title, seconds: song.seconds }, "create");
     }
@@ -591,6 +614,14 @@ if ($("detail-hero-pills")) {
   handle.addEventListener("pointercancel", endDrag);
 })();
 
+export function autoAlignDetailLyrics(id) {
+  const dl = state.detailLyrics;
+  if (dl.sessionId !== id || !dl.lines.length || dl.lines[0]?.hasLrc || dl.lines.every((l) => l.isTag)) return;
+  const alignBtn = $("btn-lyric-align");
+  if (!alignBtn || alignBtn.disabled) return;
+  alignBtn.click();
+}
+
 function renderDetailLyrics(id, rawLyrics, durationSec, title, sub) {
   const card = $("detail-lyrics-card");
   const box = $("detail-lyrics-scroll");
@@ -642,6 +673,7 @@ function renderDetailLyrics(id, rawLyrics, durationSec, title, sub) {
   if (alignBtn) alignBtn.onclick = async () => {
     if (alignBtn.disabled) return;
     const prevText = alignBtn.textContent;
+    const isCurrent = () => state.detailLyrics.sessionId === id;
     let ok = false;
     alignBtn.disabled = true;
     alignBtn.classList.add("ai-btn-loading");
@@ -650,6 +682,7 @@ function renderDetailLyrics(id, rawLyrics, durationSec, title, sub) {
       const res = await runStudioTask("/api/studio/align-lyrics", { id, lyrics: rawLyrics }, {
         fallbackLabel: "正在准备歌词对齐...",
         onUpdate: (tk) => {
+          if (!isCurrent()) return;
           const pct = tk.total > 0 && tk.current != null ? ` ${Math.min(100, Math.floor((100 * tk.current) / tk.total))}%` : "";
           alignBtn.textContent = `对齐中${pct}...`;
         },
@@ -657,9 +690,11 @@ function renderDetailLyrics(id, rawLyrics, durationSec, title, sub) {
       if (res?.lrc) {
         ok = true;
         const cleanLrc = stripSectionTagsFromLrc(res.lrc);
-        if (state.activeDetail) state.activeDetail.studio_lrc = cleanLrc;
         saveLyricCal(id, { offset: 0, anchors: [] });
-        renderDetailLyrics(id, cleanLrc, durationSec, title, sub);
+        if (isCurrent()) {
+          if (state.activeDetail?.id === id) state.activeDetail.studio_lrc = cleanLrc;
+          renderDetailLyrics(id, cleanLrc, durationSec, title, sub);
+        }
         window.dispatchEvent(new CustomEvent("studio-lyrics-changed", { detail: { id, lyrics: cleanLrc, clearFia: true } }));
         toast("歌词自动对齐完成", "ok");
       }
@@ -668,7 +703,7 @@ function renderDetailLyrics(id, rawLyrics, durationSec, title, sub) {
     } finally {
       alignBtn.classList.remove("ai-btn-loading");
       alignBtn.disabled = false;
-      if (!ok) alignBtn.textContent = prevText;
+      if (!ok && isCurrent()) alignBtn.textContent = prevText;
     }
   };
 
@@ -1002,6 +1037,15 @@ function renderDetailAlbums(songId) {
     btn.className = `mini-tag${songAlbums.has(pl.id) ? " active" : ""}`;
     btn.textContent = pl.name || pl.id;
     btn.onclick = async () => {
+      if (getSongAlbumIds(songId).has(pl.id)) {
+        const ok = await showDialog({
+          title: t("album.removeConfirmTitle"),
+          message: t("album.removeConfirmMsg", { name: pl.name || pl.id }),
+          okLabel: t("album.removeConfirmOk"),
+          danger: true,
+        });
+        if (!ok) return;
+      }
       try {
         await toggleSongInAlbum(pl.id, songId);
       } catch (err) {
@@ -1104,11 +1148,45 @@ $("btn-rel-copy-lyrics")?.addEventListener("click", async () => {
   await navigator.clipboard?.writeText($("rel-lyrics").value || "");
   toast(t("release.copied"), "ok");
 });
+function exportLyricsText(rawText, format = "lrc", meta = {}) {
+  const result = formatLyricsForExport(rawText, format, meta);
+  if (!result.content.trim()) {
+    toast(t("lyrics.exportEmpty"), "err");
+    return;
+  }
+  const safeTitle = (String(meta.title || "").trim() || "lyrics").replace(/[\\/:*?"<>|]/g, "_");
+  const blob = new Blob([result.content], { type: result.mime });
+  triggerDownload(blob, `${safeTitle}.${result.ext}`);
+}
+
+$("btn-detail-export-lyrics")?.addEventListener("click", () => {
+  if (!state.activeId || !state.activeDetail) return;
+  const id = state.activeId;
+  const detail = state.activeDetail;
+  const isSame = state.detailLyrics.sessionId === id;
+  const raw = isSame ? (state.detailLyrics.raw || "") : _latestCleanLyricsForRelease(detail);
+  const albumIds = getSongAlbumIds(id);
+  const albumNames = (state.collections.playlists || [])
+    .filter((p) => albumIds.has(p.id))
+    .map((p) => p.name || p.id);
+  exportLyricsText(raw, $("detail-lyrics-export-fmt")?.value || "lrc", {
+    title: detail.song?.title || "",
+    artist: detail.studio_release?.artist || "",
+    album: albumNames.join(" / "),
+    durationSec: detail.song?.seconds || state.detailLyrics.duration || 0,
+    timeline: isSame ? state.detailLyrics.lines : null,
+  });
+});
+
 $("btn-rel-download-lrc")?.addEventListener("click", () => {
   const text = $("rel-lyrics").value || "";
-  const title = ($("rel-title").value.trim() || "lyrics").replace(/[\\/:*?"<>|]/g, "_");
-  const blob = new Blob([text], { type: "text/plain;charset=utf-8" });
-  triggerDownload(blob, `${title}.lrc`);
+  const albumVal = $("rel-album").value.trim();
+  exportLyricsText(text, $("rel-lyrics-export-fmt")?.value || "lrc", {
+    title: $("rel-title").value.trim(),
+    artist: $("rel-artist").value.trim(),
+    album: albumVal === t("release.noAlbum") ? "" : albumVal,
+    durationSec: state.activeDetail?.song?.seconds || state.detailLyrics.duration || 0,
+  });
 });
 $("btn-rel-copy-all")?.addEventListener("click", async () => {
   const lines = [

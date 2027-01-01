@@ -32,6 +32,7 @@ pub struct StudioConfig {
     pub gpu_memory_utilization: Option<String>,
     pub kv_cache_memory_mib: Option<u64>,
     pub audiocpp_server_path: Option<PathBuf>,
+    pub audiocpp_gpu_mode: String,
     pub last_startup_secs: Option<u64>,
     /// Isolated per-model launch settings so switching models never leaks flags/LoRA across models.
     pub per_model_launch: BTreeMap<String, serde_json::Value>,
@@ -61,6 +62,7 @@ impl Default for StudioConfig {
             gpu_memory_utilization: None,
             kv_cache_memory_mib: None,
             audiocpp_server_path: None,
+            audiocpp_gpu_mode: "auto".to_string(),
             last_startup_secs: None,
             per_model_launch: BTreeMap::new(),
         }
@@ -231,5 +233,6 @@ ACEMUSIC_AUDIO_VRAM_GIB=4.5
         assert!(!cfg.decoder_half);
         assert_eq!(cfg.gpu_memory_utilization, None);
         assert_eq!(cfg.kv_cache_memory_mib, None);
+        assert_eq!(cfg.audiocpp_gpu_mode, "auto");
     }
 }

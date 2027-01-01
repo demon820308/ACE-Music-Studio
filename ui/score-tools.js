@@ -430,27 +430,19 @@ if ($("btn-sheet-download-abc")) {
   };
 }
 
-let refMelodyEditor = null;
 let scoreMelodyEditor = null;
+let scoreModalMode = "detail"; // "detail" | "ref"
 
-function getRefMelodyEditor() {
-  if (!refMelodyEditor) {
-    refMelodyEditor = new MelodyEditor($("ref-melody-host"), {
-      onClose: () => closeAllModals(),
-      onToggleFullscreen: () => $("melody-modal-card")?.classList.toggle("fullscreen"),
-      onDone: (newAbc, model) => {
-        if (state.reference) {
-          state.reference.abc = newAbc;
-          state.reference.melodyEdited = true;
-          const sec = Math.round(state.reference.seconds || 0);
-          $("ref-status").textContent = `已编辑旋律 (${model.bpm} BPM · ${model.meter})${sec ? ` · ${sec}s` : ""}`;
-          renderRefCardVisuals(state.reference);
-        }
-        closeAllModals();
-      },
-    });
-  }
-  return refMelodyEditor;
+function commitRefScoreEdit(newAbc, model) {
+  if (!state.reference) return;
+  state.reference.abc = newAbc;
+  state.reference.melodyEdited = true;
+  const bpm = model?.bpm || (newAbc.match(/^Q:\s*(?:\d+\/\d+=)?(\d+)/m)?.[1] ?? "");
+  const meter = model?.meter || (newAbc.match(/^M:\s*(\d+\/\d+)/m)?.[1] ?? "");
+  const sec = Math.round(state.reference.seconds || 0);
+  const meta = [bpm ? `${bpm} BPM` : "", meter].filter(Boolean).join(" · ");
+  $("ref-status").textContent = `已编辑旋律${meta ? ` (${meta})` : ""}${sec ? ` · ${sec}s` : ""}`;
+  renderRefCardVisuals(state.reference);
 }
 
 function getScoreMelodyEditor() {
@@ -461,10 +453,15 @@ function getScoreMelodyEditor() {
         $("abc-source").value = newAbc;
         syncScoreMeterBanner(newAbc);
       },
-      onDone: (newAbc) => {
+      onDone: (newAbc, model) => {
         $("abc-source").value = newAbc;
         syncScoreMeterBanner(newAbc);
         getScoreEngine().update(newAbc, true, true);
+        if (scoreModalMode === "ref") {
+          commitRefScoreEdit(newAbc, model);
+          closeAllModals();
+          return;
+        }
         if (scoreView === "sheet") drawSheetView();
       },
     });
@@ -472,13 +469,22 @@ function getScoreMelodyEditor() {
   return scoreMelodyEditor;
 }
 
+function openRefScoreModal(abc, title) {
+  scoreModalMode = "ref";
+  openModal("modal-score");
+  if ($("score-modal-title")) $("score-modal-title").textContent = title || "编辑旋律";
+  $("abc-source").value = abc || "";
+  const eng = getScoreEngine();
+  if (abc) eng.update(abc, true);
+  else eng.reset();
+  syncScoreMeterBanner($("abc-source").value);
+  setScoreView("roll");
+}
+
 $("btn-ref-edit-melody").onclick = () => {
   const ref = state.reference;
   if (!ref || ref.direct || !ref.abc) return;
-  openModal("modal-melody");
-  const ed = getRefMelodyEditor();
-  ed.loadAbc(ref.abc, ref.title || "编辑旋律");
-  requestAnimationFrame(() => ed.resize());
+  openRefScoreModal(ref.abc, ref.title || "编辑旋律");
 };
 
 function setScoreView(v) {
@@ -491,7 +497,8 @@ function setScoreView(v) {
   if ($("score-export-menu")) $("score-export-menu").hidden = true;
   if (v === "roll") {
     const ed = getScoreMelodyEditor();
-    ed.loadAbc($("abc-source").value || "", $("sheet-paper-title")?.textContent || "查看乐谱");
+    const title = $("score-modal-title")?.textContent || $("sheet-paper-title")?.textContent || "查看乐谱";
+    ed.loadAbc($("abc-source").value || "", title);
     requestAnimationFrame(() => ed.resize());
   } else if (scoreMelodyEditor) {
     scoreMelodyEditor.stop();
@@ -527,6 +534,7 @@ if ($("seek-score")) $("seek-score").oninput = (e) => {
 
 $("btn-score-open").onclick = async () => {
   if (!state.activeId) return;
+  scoreModalMode = "detail";
   openModal("modal-score");
   if ($("score-modal-title")) $("score-modal-title").textContent = state.activeDetail?.title || t("ui.h300");
   setScoreView("roll");
@@ -556,7 +564,12 @@ if ($("btn-apply-abc")) $("btn-apply-abc").onclick = () => {
   const abc = $("abc-source").value;
   syncScoreMeterBanner(abc);
   getScoreEngine().update(abc, true, true);
-  if (scoreView === "roll") getScoreMelodyEditor().loadAbc(abc, $("sheet-paper-title")?.textContent || "");
+  if (scoreModalMode === "ref") {
+    commitRefScoreEdit(abc);
+    closeAllModals();
+    return;
+  }
+  if (scoreView === "roll") getScoreMelodyEditor().loadAbc(abc, $("score-modal-title")?.textContent || "");
   if (scoreView === "sheet") drawSheetView();
   if (scoreView === "jianpu") drawJianpuView(_lastJianpuVoice);
 };
@@ -1349,10 +1362,7 @@ function applySwChordsToRef(openEditor = false) {
   renderMashupChips();
   renderRefCardVisuals(state.reference);
   if (openEditor) {
-    openModal("modal-melody");
-    const ed = getRefMelodyEditor();
-    ed.loadAbc(abc, state.reference.title);
-    requestAnimationFrame(() => ed.resize());
+    openRefScoreModal(abc, state.reference.title);
   }
 }
 if ($("btn-sw-melody")) $("btn-sw-melody").onclick = () => applySwChordsToRef(true);
@@ -1458,4 +1468,4 @@ if ($("btn-score-retake")) $("btn-score-retake").onclick = async () => {
 
 // --- Stem Extraction Modal (matches online UI) ---
 
-onModalClose(() => { refMelodyEditor?.stop(); scoreMelodyEditor?.stop(); });
+onModalClose(() => { scoreMelodyEditor?.stop(); });

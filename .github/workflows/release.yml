@@ -62,7 +62,10 @@ jobs:
             librsvg2-dev \
             libgtk-3-dev \
             patchelf \
-            fuse
+            fuse \
+            gstreamer1.0-plugins-base \
+            gstreamer1.0-plugins-good \
+            gstreamer1.0-libav
 
       - uses: dtolnay/rust-toolchain@stable
         with:

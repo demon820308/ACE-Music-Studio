@@ -1,6 +1,6 @@
 import { $, state, api, showError } from "/core.js";
 import { initI18n, setLocale, getLocale, t } from "/i18n.js";
-import { setMode, setSeedMode, syncInspireHint, syncInspireInstUI } from "/composer.js";
+import { setMode, setSeedMode, syncInspireHint, syncInspireInstUI, restoreComposerDraft } from "/composer.js";
 import { loadLlmConfig } from "/llm.js";
 import { refreshStatus, reportLaunchIssues } from "/settings.js";
 import { syncFilterUI, loadLibrary } from "/library.js";
@@ -15,6 +15,9 @@ import { initCreativeTools } from "/studio-creative.js";
 
 $("nav-models")?.addEventListener("click", () => openModelHub("generation"));
 $("nav-create")?.addEventListener("click", () => closeModelHub());
+$("btn-env-open")?.addEventListener("click", () => {
+  api("/api/studio/navigate/launcher", undefined, "POST").catch((err) => showError(err?.message || String(err)));
+});
 
 
 // --- Left Rail Collapse Toggle (like acemusic.ai/create/) ---
@@ -89,6 +92,8 @@ document.querySelectorAll(".box-resize-handle").forEach((handle) => {
     .then((cfg) => {
       state.updateBridge = Boolean(cfg?.update_bridge);
       if (state.updateBridge) {
+        const envBtn = $("btn-env-open");
+        if (envBtn) envBtn.hidden = false;
         refreshStatus();
         initEngineBootBar();
       }
@@ -152,6 +157,7 @@ document.querySelectorAll(".box-resize-handle").forEach((handle) => {
     .catch(() => {});
   const savedMode = (() => { try { return localStorage.getItem("acemusic_mode"); } catch { return null; } })();
   setMode(["inspire", "create", "cover", "retake"].includes(savedMode) ? savedMode : "inspire");
+  restoreComposerDraft();
   syncInspireHint();
   syncInspireInstUI();
   loadLlmConfig();

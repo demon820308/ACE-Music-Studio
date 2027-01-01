@@ -229,3 +229,222 @@ export function convertLyricsToModelFormat(rawText, { targetModel = "flash" } = 
     strippedBilingual,
   };
 }
+
+export const LYRICS_EXPORT_FORMATS = ["lrc", "srt", "vtt", "ass", "txt", "json"];
+
+const EXPORT_MIME = {
+  lrc: "text/plain;charset=utf-8",
+  srt: "application/x-subrip;charset=utf-8",
+  vtt: "text/vtt;charset=utf-8",
+  ass: "text/plain;charset=utf-8",
+  txt: "text/plain;charset=utf-8",
+  json: "application/json;charset=utf-8",
+};
+
+function _fmtLrcTime(sec) {
+  const totalCs = Math.round(Math.max(0, sec) * 100);
+  const cs = totalCs % 100;
+  const totalSec = Math.floor(totalCs / 100);
+  const s = totalSec % 60;
+  const m = Math.floor(totalSec / 60);
+  return `[${String(m).padStart(2, "0")}:${String(s).padStart(2, "0")}.${String(cs).padStart(2, "0")}]`;
+}
+
+function _fmtSubTime(sec, sep) {
+  const totalMs = Math.round(Math.max(0, sec) * 1000);
+  const ms = totalMs % 1000;
+  const totalSec = Math.floor(totalMs / 1000);
+  const s = totalSec % 60;
+  const m = Math.floor(totalSec / 60) % 60;
+  const h = Math.floor(totalSec / 3600);
+  return `${String(h).padStart(2, "0")}:${String(m).padStart(2, "0")}:${String(s).padStart(2, "0")}${sep}${String(ms).padStart(3, "0")}`;
+}
+
+function _fmtAssTime(sec) {
+  const totalCs = Math.round(Math.max(0, sec) * 100);
+  const cs = totalCs % 100;
+  const totalSec = Math.floor(totalCs / 100);
+  const s = totalSec % 60;
+  const m = Math.floor(totalSec / 60) % 60;
+  const h = Math.floor(totalSec / 3600);
+  return `${h}:${String(m).padStart(2, "0")}:${String(s).padStart(2, "0")}.${String(cs).padStart(2, "0")}`;
+}
+
+function _sanitizeLrcMeta(val) {
+  return String(val || "").replace(/[\r\n]+/g, " ").replace(/\]/g, ")").trim();
+}
+
+function _extractPlainLyrics(rawText) {
+  const normalized = String(rawText || "").replace(/^\uFEFF/, "").replace(/\r\n?|\u2028|\u2029/g, "\n");
+  const tagOnlyRe = /^\[[^\]]+\]$/;
+  const rawLines = [];
+  for (const rawLine of normalized.split("\n")) {
+    const t = rawLine.trim();
+    if (!t) {
+      rawLines.push("");
+      continue;
+    }
+    if (LRC_META_RE.test(t)) continue;
+    const cleaned = t.replace(LRC_TIME_RE, "").replace(LRC_WORD_TIME_RE, "").trim();
+    if (!cleaned) continue;
+    rawLines.push(cleaned);
+  }
+  const hasNonTag = rawLines.some((l) => l && !tagOnlyRe.test(l));
+  const out = [];
+  for (const l of rawLines) {
+    if (!l || (hasNonTag && tagOnlyRe.test(l))) {
+      if (out.length && out[out.length - 1] !== "") out.push("");
+      continue;
+    }
+    out.push(l);
+  }
+  while (out.length && out[out.length - 1] === "") out.pop();
+  return out.join("\n").trim();
+}
+
+function _buildTimedCues(rawText, { durationSec = 0, timeline = null } = {}) {
+  let items = [];
+  if (Array.isArray(timeline) && timeline.length) {
+    items = timeline
+      .map((it) => ({
+        time: Math.max(0, Number(it?.time) || 0),
+        text: String(it?.text || "").trim(),
+        isTag: Boolean(it?.isTag) || /^\[[^\]]+\]$/.test(String(it?.text || "").trim()),
+      }))
+      .filter((it) => it.text);
+  } else {
+    const normalized = String(rawText || "").replace(/^\uFEFF/, "").replace(/\r\n?|\u2028|\u2029/g, "\n");
+    if (/\[\d{1,2}:\d{2}(?:[.:]\d{1,3})?\]/.test(normalized)) {
+      const timed = [];
+      let seq = 0;
+      for (const line of normalized.split("\n")) {
+        const t = line.trim();
+        if (!t || LRC_META_RE.test(t)) continue;
+        LRC_TIME_RE.lastIndex = 0;
+        const stamps = [];
+        let m;
+        while ((m = LRC_TIME_RE.exec(t)) !== null) {
+          stamps.push(parseLrcTimeSec(m[1], m[2], m[3]));
+        }
+        if (!stamps.length) continue;
+        const content = t.replace(LRC_TIME_RE, "").replace(LRC_WORD_TIME_RE, "").trim();
+        if (!content) continue;
+        const isTag = /^\[[^\]]+\]$/.test(content);
+        for (const timeSec of stamps) {
+          timed.push({ time: Math.max(0, timeSec), seq: seq++, text: content, isTag });
+        }
+      }
+      timed.sort((a, b) => a.time - b.time || a.seq - b.seq);
+      items = timed;
+    } else {
+      const lines = normalized
+        .split("\n")
+        .map((l) => l.trim())
+        .filter((l) => l && !LRC_META_RE.test(l));
+      if (!lines.length) return [];
+      const dur = durationSec > 0 ? durationSec : Math.max(30, lines.length * 4);
+      const intro = Math.min(2, dur * 0.03);
+      const outro = Math.min(2, dur * 0.03);
+      const span = Math.max(1, dur - intro - outro);
+      items = lines.map((text, idx) => ({
+        time: intro + (idx / lines.length) * span,
+        text,
+        isTag: /^\[[^\]]+\]$/.test(text),
+      }));
+    }
+  }
+
+  if (!items.length) return [];
+  const hasNonTag = items.some((it) => !it.isTag);
+  const filtered = hasNonTag ? items.filter((it) => !it.isTag) : items;
+
+  return filtered.map((it, i) => {
+    const start = Math.max(0, Number(it.time) || 0);
+    let end;
+    if (i < filtered.length - 1) {
+      const nextStart = Math.max(0, Number(filtered[i + 1].time) || 0);
+      end = nextStart > start ? (nextStart - start > 10 ? start + 6 : nextStart) : start + 0.5;
+    } else {
+      end = durationSec > start + 0.5 ? Math.min(durationSec, start + 8) : start + 4;
+    }
+    return { start, end, text: it.text };
+  });
+}
+
+export function formatLyricsForExport(rawText, format = "lrc", options = {}) {
+  const rawFmt = String(format || "lrc").trim().toLowerCase();
+  const ext = LYRICS_EXPORT_FORMATS.includes(rawFmt) ? rawFmt : "lrc";
+  const mime = EXPORT_MIME[ext];
+  const { title = "", artist = "", album = "", durationSec = 0, timeline = null } = options || {};
+
+  if (ext === "txt") {
+    return { content: _extractPlainLyrics(rawText), ext, mime };
+  }
+
+  const cues = _buildTimedCues(rawText, { durationSec, timeline });
+  if (!cues.length) {
+    return { content: "", ext, mime };
+  }
+
+  if (ext === "lrc") {
+    const headers = [];
+    const ti = _sanitizeLrcMeta(title);
+    const ar = _sanitizeLrcMeta(artist);
+    const al = _sanitizeLrcMeta(album);
+    if (ti) headers.push(`[ti:${ti}]`);
+    if (ar) headers.push(`[ar:${ar}]`);
+    if (al) headers.push(`[al:${al}]`);
+    const body = cues.map((c) => `${_fmtLrcTime(c.start)} ${c.text}`);
+    return { content: [...headers, ...body].join("\n"), ext, mime };
+  }
+
+  if (ext === "srt") {
+    const content = cues
+      .map((c, i) => `${i + 1}\n${_fmtSubTime(c.start, ",")} --> ${_fmtSubTime(c.end, ",")}\n${c.text}`)
+      .join("\n\n");
+    return { content, ext, mime };
+  }
+
+  if (ext === "vtt") {
+    const body = cues
+      .map((c) => `${_fmtSubTime(c.start, ".")} --> ${_fmtSubTime(c.end, ".")}\n${c.text}`)
+      .join("\n\n");
+    return { content: `WEBVTT\n\n${body}`, ext, mime };
+  }
+
+  if (ext === "ass") {
+    const safeTitle = String(title || "Lyrics").replace(/[\r\n]+/g, " ").trim();
+    const header = [
+      "[Script Info]",
+      `Title: ${safeTitle}`,
+      "ScriptType: v4.00+",
+      "PlayResX: 1920",
+      "PlayResY: 1080",
+      "",
+      "[V4+ Styles]",
+      "Format: Name, Fontname, Fontsize, PrimaryColour, SecondaryColour, OutlineColour, BackColour, Bold, Italic, Underline, StrikeOut, ScaleX, ScaleY, Spacing, Angle, BorderStyle, Outline, Shadow, Alignment, MarginL, MarginR, MarginV, Encoding",
+      "Style: Default,Arial,54,&H00FFFFFF,&H000000FF,&H00000000,&H64000000,0,0,0,0,100,100,0,0,1,2,1,2,40,40,48,1",
+      "",
+      "[Events]",
+      "Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text",
+    ];
+    const lines = cues.map((c) => {
+      const text = c.text.replace(/\r?\n/g, "\\N");
+      return `Dialogue: 0,${_fmtAssTime(c.start)},${_fmtAssTime(c.end)},Default,,0,0,0,,${text}`;
+    });
+    return { content: [...header, ...lines].join("\n"), ext, mime };
+  }
+
+  const payload = {
+    title: String(title || ""),
+    artist: String(artist || ""),
+    album: String(album || ""),
+    format: "acemusic-lyrics",
+    lines: cues.map((c) => ({
+      start: Number(c.start.toFixed(3)),
+      end: Number(c.end.toFixed(3)),
+      text: c.text,
+    })),
+  };
+  return { content: JSON.stringify(payload, null, 2), ext, mime };
+}

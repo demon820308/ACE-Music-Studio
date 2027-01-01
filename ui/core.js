@@ -6,6 +6,9 @@ export const state = {
   seedMode: "random",
   inspireInst: false,
   llmConfig: { activeProfileId: "", profiles: [] },
+  usedLocalOllama: false,
+  singerRef: null,
+  styleRef: null,
   search: "",
   workspace: "default",
   playlist: "",
@@ -115,6 +118,16 @@ export function toast(msg, kind = "ok") {
 }
 
 export async function api(url, body, method, signal) {
+  if (url === "/api/studio/llm/unload") {
+    state.usedLocalOllama = false;
+  } else if (url.startsWith("/api/studio/llm/") && !/\/(config|models|test)(\/|$|\?)/.test(url)) {
+    const cfg = state.llmConfig || {};
+    const targetId = url.startsWith("/api/studio/llm/analyze-audio")
+      ? (cfg.audioProfileId || cfg.activeProfileId)
+      : cfg.activeProfileId;
+    const prof = (cfg.profiles || []).find((p) => p.id === targetId);
+    if (prof?.provider === "ollama") state.usedLocalOllama = true;
+  }
   const opts = { method: method || (body !== undefined ? "POST" : "GET"), headers: {} };
   if (body !== undefined) {
     opts.headers["Content-Type"] = "application/json";
@@ -137,11 +150,32 @@ export const MODEL_LABELS = {
 export const WHOLE_SONG_MODELS = new Set(["ace-step-1.5", "yue2", "ace-step-1.0", "audiocpp"]);
 export const activeModel = (info = state.modelInfo) => info?.model || "flash";
 export const isWholeSongModel = (model = activeModel()) => WHOLE_SONG_MODELS.has(model);
-export function supportsStreaming(info = state.modelInfo) {
-  if (!info?.model || info.model === "flash") return true;
-  return ["audiocpp", "ace-step-1.5"].includes(info.model) && info.streaming === true;
+export function getModelCapabilities(info = state.modelInfo) {
+  const model = info?.model || "flash";
+  const isFlash = model === "flash";
+  const explicit = info?.capabilities && typeof info.capabilities === "object" ? info.capabilities : {};
+  const pick = (key, fallback) => (typeof explicit[key] === "boolean" ? explicit[key] : fallback);
+  const pickNum = (key, fallback) => (typeof explicit[key] === "number" && Number.isFinite(explicit[key]) ? explicit[key] : fallback);
+  return {
+    planFields: pick("plan_fields", isFlash),
+    theoryFields: pick("theory_fields", isFlash || model === "ace-step-1.5"),
+    streaming: pick("streaming", isFlash || (["audiocpp", "ace-step-1.5"].includes(model) && info?.streaming === true)),
+    reference: pick("reference", !["ace-step-1.0", "audiocpp"].includes(model)),
+    scoreOutput: pick("score_output", isFlash),
+    hissyfilter: pick("hissyfilter", isFlash),
+    retake: pick("retake", isFlash),
+    yue2Cot: pick("yue2_cot", model === "yue2"),
+    durationMin: pickNum("duration_min", model === "yue2" ? 1 : (isFlash ? 0.08 : 10)),
+    durationMax: pickNum("duration_max", model === "ace-step-1.0" ? 240 : (model === "yue2" ? 360 : 600)),
+  };
 }
-export const supportsReference = (model = activeModel()) => !["ace-step-1.0", "audiocpp"].includes(model);
+export function supportsStreaming(info = state.modelInfo) {
+  return getModelCapabilities(info).streaming;
+}
+export function supportsReference(target = state.modelInfo) {
+  const info = typeof target === "string" ? { model: target } : target;
+  return getModelCapabilities(info).reference;
+}
 export const isEngineSleeping = (info = state.modelInfo) => ["sleeping", "cold"].includes(info?.readiness);
 export function startEngineBootPoll() { window.dispatchEvent(new Event("studio-engine-boot")); }
 

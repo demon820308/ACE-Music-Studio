@@ -680,6 +680,7 @@ pub(crate) struct EngineStage {
     pub detail: &'static str,
     pub eta_secs: Option<u64>,
     pub is_first_compile: bool,
+    pub is_retry: bool,
 }
 
 pub(crate) struct LogTailer {
@@ -775,6 +776,7 @@ pub(crate) fn parse_engine_log_stage(chunk: &str, last_startup_secs: Option<u64>
             detail: "正在完成最后检查...",
             eta_secs: None,
             is_first_compile: false,
+            is_retry: false,
         });
     }
     if chunk.contains("lm worker ready") || chunk.contains("audio worker ready") {
@@ -784,6 +786,7 @@ pub(crate) fn parse_engine_log_stage(chunk: &str, last_startup_secs: Option<u64>
             detail: "正在预热推理管线，即将完成...",
             eta_secs: Some(15),
             is_first_compile: false,
+            is_retry: false,
         });
     }
     if chunk.contains("compiles the language model") {
@@ -793,6 +796,44 @@ pub(crate) fn parse_engine_log_stage(chunk: &str, last_startup_secs: Option<u64>
             detail: "仅更新或首次启动触发，完成后将自动缓存（请勿关闭）",
             eta_secs: Some(900),
             is_first_compile: true,
+            is_retry: false,
+        });
+    }
+    let lower = chunk.to_ascii_lowercase();
+    if lower.contains("failed to find c compiler") {
+        return Some(EngineStage {
+            percent: 48,
+            title: "缺少 C 编译器",
+            detail: "语言模型编译需要 C 编译器（Ubuntu/Debian 可运行 sudo apt install gcc 后重试）",
+            eta_secs: None,
+            is_first_compile: false,
+            is_retry: true,
+        });
+    }
+    if lower.contains("did not finish within 30 minutes") {
+        return Some(EngineStage {
+            percent: 48,
+            title: "模型推理超时已中止（30 分钟）",
+            detail: "模型在 30 分钟内未完成，已自动中止；请换用更小模型或缩短时长",
+            eta_secs: None,
+            is_first_compile: false,
+            is_retry: true,
+        });
+    }
+    if chunk.contains("Trying a configuration that needs less")
+        || chunk.contains("Starting them with settings that need less memory")
+        || chunk.contains("The recommended configuration did not start here")
+        || chunk.contains("The recommended settings did not start here")
+        || chunk.contains("Starting it again without the matrix extensions")
+        || chunk.contains("Starting it again on the processor")
+    {
+        return Some(EngineStage {
+            percent: 48,
+            title: "显存或驱动异常，正在自动降配重试",
+            detail: "当前配置启动失败，正在改用更省资源的设置重启...",
+            eta_secs: Some(normal_eta_secs(last_startup_secs)),
+            is_first_compile: false,
+            is_retry: true,
         });
     }
     if chunk.contains("starting the lm worker")
@@ -805,6 +846,7 @@ pub(crate) fn parse_engine_log_stage(chunk: &str, last_startup_secs: Option<u64>
             detail: "可先进入工作台浏览曲库与编辑提示词...",
             eta_secs: Some(normal_eta_secs(last_startup_secs)),
             is_first_compile: false,
+            is_retry: false,
         });
     }
     if chunk.contains("Python environment verified") || chunk.contains("Environment ready") {
@@ -814,6 +856,7 @@ pub(crate) fn parse_engine_log_stage(chunk: &str, last_startup_secs: Option<u64>
             detail: "正在启动推理进程并加载模型...",
             eta_secs: Some(normal_eta_secs(last_startup_secs)),
             is_first_compile: false,
+            is_retry: false,
         });
     }
     if chunk.contains("Building acemusic") || chunk.contains("Installed ") {
@@ -823,6 +866,7 @@ pub(crate) fn parse_engine_log_stage(chunk: &str, last_startup_secs: Option<u64>
             detail: "正在安装与校验推理所需依赖包...",
             eta_secs: Some(45),
             is_first_compile: false,
+            is_retry: false,
         });
     }
     if chunk.contains("Preparing the flash environment") || chunk.contains("Creating virtual environment") {
@@ -832,6 +876,7 @@ pub(crate) fn parse_engine_log_stage(chunk: &str, last_startup_secs: Option<u64>
             detail: "引擎更新后首次启动，正在创建 Python 虚拟环境...",
             eta_secs: Some(45),
             is_first_compile: false,
+            is_retry: false,
         });
     }
     None
@@ -948,7 +993,7 @@ fn start_engine_daemon(
                 if stage.is_first_compile {
                     is_first_compile = true;
                 }
-                if stage.percent > max_percent || stage.is_first_compile {
+                if stage.percent > max_percent || stage.is_first_compile || stage.is_retry {
                     max_percent = max_percent.max(stage.percent);
                     on_progress(max_percent, stage.title, stage.detail, stage.eta_secs);
                 }
@@ -1011,7 +1056,7 @@ pub(crate) fn wake_cold_engine_in_place(
                 if stage.is_first_compile {
                     is_first_compile = true;
                 }
-                if stage.percent > max_percent || stage.is_first_compile {
+                if stage.percent > max_percent || stage.is_first_compile || stage.is_retry {
                     max_percent = max_percent.max(stage.percent);
                     on_progress(max_percent, stage.title, stage.detail, stage.eta_secs);
                 }
@@ -1029,10 +1074,10 @@ pub(crate) fn wake_cold_engine_in_place(
         match info.get("readiness").and_then(|v| v.as_str()) {
             Some("ready") => return Ok(is_first_compile),
             Some("failed") => {
-                return Err(match last_log_error(engine_log_path, log_offset) {
-                    Some(detail) => format!("模型唤醒失败：{detail}"),
-                    None => "模型唤醒失败，请查看引擎日志".into(),
-                });
+                return Err(format_warmup_failure(
+                    &info,
+                    last_log_error(engine_log_path, log_offset),
+                ));
             }
             _ => {}
         }
@@ -1138,8 +1183,26 @@ pub(crate) fn apply_portable_env(cmd: &mut Command, data_dir: &Path, out_dir: &P
             cmd.env("ACEMUSIC_AUDIO_VRAM_GIB", vram);
         }
     }
+    apply_audiocpp_env(cmd, cfg, platform::current_os(), platform::current_arch());
+}
+
+pub(crate) fn apply_audiocpp_env(
+    cmd: &mut Command,
+    cfg: &StudioConfig,
+    os: platform::TargetOs,
+    arch: platform::TargetArch,
+) {
     if let Some(server) = crate::audiocpp::resolve_server_path(cfg) {
         cmd.env("ACEMUSIC_AUDIOCPP_SERVER", server);
+    }
+    // Pass Vulkan beside CPU in auto mode so upstream Python `acemusic/backend/audiocpp.py`
+    // owns the COOPMAT2-off -> COOPMAT-off -> CPU fallback chain (no duplicate retry loop).
+    // shortcut: upstream v0.4.4 daemon/audiocpp.rs ignores ACEMUSIC_AUDIOCPP_GRAPHICS for
+    // one-shot Studio tools when ACEMUSIC_AUDIOCPP_SERVER is set; revisit when upstream honors it.
+    if let Some(graphics) = crate::audiocpp::resolve_graphics_server_for_env_for(cfg, os, arch) {
+        cmd.env("ACEMUSIC_AUDIOCPP_GRAPHICS", graphics);
+    } else {
+        cmd.env_remove("ACEMUSIC_AUDIOCPP_GRAPHICS");
     }
 }
 
@@ -1196,6 +1259,35 @@ fn attach_log(cmd: &mut Command, log_path: &Path) {
     }
 }
 
+pub(crate) fn format_warmup_failure(
+    info: &serde_json::Value,
+    log_fallback: Option<String>,
+) -> String {
+    let failure = info.get("failure");
+    let cause = failure
+        .and_then(|f| f.get("cause"))
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    let kind = failure
+        .and_then(|f| f.get("kind"))
+        .and_then(|v| v.as_str());
+    let detail = cause.map(str::to_string).or(log_fallback);
+    let prefix = match kind {
+        Some("graphics") => Some("显存不足"),
+        Some("memory") => Some("系统内存不足"),
+        Some("crash") => Some("显卡驱动或推理内核异常"),
+        Some("compiler") => Some("缺少 C 编译器（Ubuntu/Debian 可运行 sudo apt install gcc 后重试）"),
+        _ => None,
+    };
+    match (prefix, detail) {
+        (Some(p), Some(d)) => format!("模型唤醒失败（{p}）：{d}"),
+        (Some(p), None) => format!("模型唤醒失败：{p}"),
+        (None, Some(d)) => format!("模型唤醒失败：{d}"),
+        (None, None) => "模型唤醒失败，请查看引擎日志".into(),
+    }
+}
+
 pub(crate) fn last_log_error(log_path: &Path, start_offset: u64) -> Option<String> {
     use std::io::{Read, Seek, SeekFrom};
 
@@ -1215,7 +1307,15 @@ pub(crate) fn last_log_error(log_path: &Path, start_offset: u64) -> Option<Strin
         .iter()
         .rev()
         .copied()
-        .find(|l| l.starts_with("Error:") || l.starts_with("error:"))
+        .find(|l| {
+            let lower = l.to_ascii_lowercase();
+            l.starts_with("Error:")
+                || l.starts_with("error:")
+                || l.starts_with("Model warmup failed:")
+                || l.starts_with("The service could not load its models:")
+                || lower.contains("failed to find c compiler")
+                || lower.contains("did not finish within 30 minutes")
+        })
         .or_else(|| lines.last().copied())?;
     const MAX_CHARS: usize = 300;
     if picked.chars().count() > MAX_CHARS {
@@ -1278,6 +1378,46 @@ mod tests {
         let s6 = parse_engine_log_stage("models ready: vllm language model on pytorch audio", None).unwrap();
         assert_eq!(s6.percent, 90);
         assert_eq!(s6.eta_secs, None);
+
+        let retry = parse_engine_log_stage("Trying a configuration that needs less: {\"no_drafter\":true}", Some(60)).unwrap();
+        assert!(retry.is_retry);
+        assert!(!retry.is_first_compile);
+        assert_eq!(retry.title, "显存或驱动异常，正在自动降配重试");
+
+        let compiler = parse_engine_log_stage("RuntimeError: Failed to find C compiler. Please specify via CC", None).unwrap();
+        assert!(compiler.is_retry);
+        assert_eq!(compiler.title, "缺少 C 编译器");
+        assert_eq!(compiler.eta_secs, None);
+
+        let timeout = parse_engine_log_stage("The model did not finish within 30 minutes. Choose a smaller model or a shorter length", None).unwrap();
+        assert!(timeout.is_retry);
+        assert_eq!(timeout.title, "模型推理超时已中止（30 分钟）");
+        assert_eq!(timeout.eta_secs, None);
+    }
+
+    #[test]
+    fn format_warmup_failure_prefers_v044_info_failure_fields() {
+        let info = serde_json::json!({
+            "readiness": "failed",
+            "failure": { "kind": "compiler", "cause": "RuntimeError: Failed to find C compiler." }
+        });
+        let msg = super::format_warmup_failure(&info, Some("stale".into()));
+        assert!(msg.contains("缺少 C 编译器") && msg.contains("Failed to find C compiler."));
+
+        let oom = serde_json::json!({
+            "readiness": "failed",
+            "failure": { "kind": "graphics", "cause": "CUDA out of memory" }
+        });
+        assert_eq!(
+            super::format_warmup_failure(&oom, None),
+            "模型唤醒失败（显存不足）：CUDA out of memory"
+        );
+
+        let fallback = serde_json::json!({ "readiness": "failed" });
+        assert_eq!(
+            super::format_warmup_failure(&fallback, Some("Error: boom".into())),
+            "模型唤醒失败：Error: boom"
+        );
     }
 
     #[test]
@@ -1302,6 +1442,21 @@ mod tests {
         assert_eq!(
             last_log_error(&path, offset).as_deref(),
             Some("Error: port busy")
+        );
+
+        // Picks v0.4.4 warmup / compiler / timeout root-cause lines ahead of trailing details.
+        let warmup = format!("{prev}Model warmup failed: CUDA out of memory\nDetails: /tmp/service.log\n");
+        fs::write(&path, &warmup).unwrap();
+        assert_eq!(
+            last_log_error(&path, offset).as_deref(),
+            Some("Model warmup failed: CUDA out of memory")
+        );
+
+        let slow = format!("{prev}The model did not finish within 30 minutes. Choose a smaller model or a shorter length\ntrailing\n");
+        fs::write(&path, &slow).unwrap();
+        assert_eq!(
+            last_log_error(&path, offset).as_deref(),
+            Some("The model did not finish within 30 minutes. Choose a smaller model or a shorter length")
         );
 
         // Falls back to last non-empty line when no Error: prefix exists.
@@ -1401,5 +1556,37 @@ mod tests {
             super::apply_engine_launch_options(&mut cmd, &cfg, model);
             assert_eq!(cmd.get_args().count(), 0, "unexpected Flash flags for {model}");
         }
+    }
+
+    #[test]
+    fn apply_audiocpp_env_sets_or_removes_vulkan_by_mode_and_platform() {
+        use crate::config::StudioConfig;
+        use crate::platform::{TargetArch, TargetOs};
+        use std::process::Command;
+
+        let dir = std::env::temp_dir().join(format!("ace-sup-audiocpp-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        let mut cfg = StudioConfig::default();
+        cfg.data_dir = Some(dir.clone());
+        let vk_dir = crate::audiocpp::vulkan_server_dir(&cfg).unwrap();
+        fs::create_dir_all(&vk_dir).unwrap();
+        let vk_exe = vk_dir.join("audiocpp_server.exe");
+        fs::write(&vk_exe, b"vk").unwrap();
+
+        let mut cmd_auto = Command::new("noop");
+        super::apply_audiocpp_env(&mut cmd_auto, &cfg, TargetOs::Windows, TargetArch::X86_64);
+        assert!(cmd_auto.get_envs().any(|(k, v)| {
+            k == "ACEMUSIC_AUDIOCPP_GRAPHICS" && v == Some(vk_exe.as_os_str())
+        }));
+
+        let mut cmd_mac = Command::new("noop");
+        super::apply_audiocpp_env(&mut cmd_mac, &cfg, TargetOs::Macos, TargetArch::Aarch64);
+        assert!(cmd_mac.get_envs().any(|(k, v)| k == "ACEMUSIC_AUDIOCPP_GRAPHICS" && v.is_none()));
+
+        cfg.audiocpp_gpu_mode = "cpu".to_string();
+        let mut cmd_cpu = Command::new("noop");
+        super::apply_audiocpp_env(&mut cmd_cpu, &cfg, TargetOs::Windows, TargetArch::X86_64);
+        assert!(cmd_cpu.get_envs().any(|(k, v)| k == "ACEMUSIC_AUDIOCPP_GRAPHICS" && v.is_none()));
+        let _ = fs::remove_dir_all(&dir);
     }
 }

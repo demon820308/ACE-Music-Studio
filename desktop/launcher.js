@@ -76,6 +76,8 @@
     kvCacheMibInput: $("kvCacheMibInput"),
     backendPortInput: $("backendPortInput"),
     uiPortInput: $("uiPortInput"),
+    audiocppGpuModeField: $("audiocppGpuModeField"),
+    audiocppGpuModeSelect: $("audiocppGpuModeSelect"),
     closeToTrayInput: $("closeToTrayInput"),
     saveSettingsBtn: $("saveSettingsBtn"),
     appUpdateDesc: $("appUpdateDesc"),
@@ -109,6 +111,7 @@
   let currentState = null;
   let pendingAppUpdate = null;
   let deferredSeq = 0;
+  let isBusy = false;
   let lastNetProbe = null;
   let autoProbedOnce = false;
   let launchLogOpen = true;
@@ -363,6 +366,7 @@
   }
 
   function setBusy(flag) {
+    isBusy = Boolean(flag);
     [
       ui.launchBtn,
       ui.activeModelSelect,
@@ -391,8 +395,36 @@
       ui.cleanCacheBtn,
       ui.exportDiagBtn,
     ].forEach((b) => {
-      if (b) b.disabled = flag;
+      if (b) b.disabled = isBusy;
     });
+    if (!isBusy && currentState) syncOptionalInstallButtons(currentState);
+  }
+
+  function syncOptionalInstallButtons(st) {
+    const chk = st?.check || {};
+    const engineUpToDate = Boolean(chk.engine_exists && st?.engine_version && !st?.engine_outdated);
+    const yue2Installed = Boolean(chk.installed_models?.yue2);
+
+    if (ui.installEngineBtn) {
+      const targetVer = (st?.target_engine_version || "").replace(/^v/i, "");
+      if (targetVer) {
+        const verSpan = document.createElement("span");
+        verSpan.className = "engine-ver";
+        verSpan.textContent = targetVer;
+        ui.installEngineBtn.replaceChildren(
+          document.createTextNode(t(engineUpToDate ? "btn.engineUpToDate" : "btn.installEngineVersion")),
+          verSpan
+        );
+      } else {
+        ui.installEngineBtn.textContent = t(engineUpToDate ? "btn.engineUpToDate" : "btn.installEngine").trim();
+      }
+      ui.installEngineBtn.disabled = isBusy || engineUpToDate;
+    }
+
+    if (ui.installYue2Btn) {
+      ui.installYue2Btn.textContent = t(yue2Installed ? "btn.yue2Installed" : "btn.installYue2");
+      ui.installYue2Btn.disabled = isBusy || yue2Installed;
+    }
   }
 
   function appendLog(line) {
@@ -415,6 +447,8 @@
           })
         : (st.engine_version || t("components.engine.installed"))
       : t("components.engine.missing");
+
+    syncOptionalInstallButtons(st);
 
     if (st.cache_stats == null) {
       ui.cacheDesc.textContent = t("tools.cache.loading");
@@ -545,6 +579,11 @@
     syncLaunchManualUI();
     ui.backendPortInput.value = st.config?.backend_port ?? 23765;
     ui.uiPortInput.value = st.config?.ui_port ?? 23766;
+    const showVulkanOpt = st.os === "windows" || st.os === "linux";
+    if (ui.audiocppGpuModeField) ui.audiocppGpuModeField.classList.toggle("hidden", !showVulkanOpt);
+    if (ui.audiocppGpuModeSelect) {
+      ui.audiocppGpuModeSelect.value = st.config?.audiocpp_gpu_mode === "cpu" ? "cpu" : "auto";
+    }
     ui.closeToTrayInput.checked = Boolean(st.config?.close_to_tray);
 
     renderEngineAndCache(st);
@@ -1362,6 +1401,9 @@
           backend_port: Number(ui.backendPortInput.value),
           ui_port: Number(ui.uiPortInput.value),
           close_to_tray: ui.closeToTrayInput.checked,
+          ...(ui.audiocppGpuModeField && !ui.audiocppGpuModeField.classList.contains("hidden")
+            ? { audiocpp_gpu_mode: ui.audiocppGpuModeSelect.value }
+            : {}),
         },
       });
       const sameDir =

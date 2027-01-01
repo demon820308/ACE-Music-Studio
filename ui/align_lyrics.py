@@ -240,6 +240,13 @@ def align_lyrics_for_session(version_dir: Path, raw_lyrics: str | None = None, o
 if __name__ == "__main__":
     import sys
 
+    for _stream in (sys.stdin, sys.stdout, sys.stderr):
+        if hasattr(_stream, "reconfigure"):
+            try:
+                _stream.reconfigure(encoding="utf-8", errors="replace")
+            except Exception:
+                pass
+
     if len(sys.argv) < 2:
         print("Usage: python align_lyrics.py <version_dir> [--json] [--progress]", file=sys.stderr)
         sys.exit(1)
@@ -248,12 +255,12 @@ if __name__ == "__main__":
 
     def _stderr_progress(stage: str, label: str, current, total):
         if emit_progress:
-            print("@@PROGRESS@@" + json.dumps({"stage": stage, "label": label, "current": current, "total": total}, ensure_ascii=False), file=sys.stderr, flush=True)
+            print("@@PROGRESS@@" + json.dumps({"stage": stage, "label": label, "current": current, "total": total}), file=sys.stderr, flush=True)
 
     if "--json" in sys.argv[2:]:
         payload = json.loads(sys.stdin.read() or "{}")
         lrc = align_lyrics_for_session(vdir, raw_lyrics=payload.get("raw_lyrics") or None, on_progress=_stderr_progress if emit_progress else None)
-        print(json.dumps({"lrc": lrc}, ensure_ascii=False))
+        print(json.dumps({"lrc": lrc}))
     else:
         lrc = align_lyrics_for_session(vdir, on_progress=_stderr_progress if emit_progress else None)
         out_path = vdir / "lyrics.lrc"

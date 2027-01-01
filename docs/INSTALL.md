@@ -55,7 +55,7 @@
 
 ## 4. 从源码构建（开发者）
 
-前置工具：Rust 稳定版工具链（`rustup`）、Tauri CLI v2（`cargo install tauri-cli --version "^2" --locked`）。Linux 额外需要 `libwebkit2gtk-4.1-dev libayatana-appindicator3-dev librsvg2-dev libgtk-3-dev patchelf`。
+前置工具：Rust 稳定版工具链（`rustup`）、Tauri CLI v2（`cargo install tauri-cli --version "^2" --locked`）。Linux 额外需要 `libwebkit2gtk-4.1-dev libayatana-appindicator3-dev librsvg2-dev libgtk-3-dev patchelf gstreamer1.0-plugins-base gstreamer1.0-plugins-good gstreamer1.0-libav`（GStreamer 插件用于 WebKitGTK 音频播放）。
 
 ```bash
 # 1. 校验版本号一致性

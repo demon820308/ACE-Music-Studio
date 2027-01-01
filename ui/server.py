@@ -50,8 +50,77 @@ _GPU_WAKE_RE = re.compile(r"^/api/sessions(?:/[A-Za-z0-9_-]{4,64}/(?:retake|resu
 _engine_wake_lock = threading.Lock()
 
 _last_model_meta: dict = {}
+_backend_identity_cache: tuple[float, str] = (0.0, "")
 _switch_log_offset: int = 0
 _LAST_META_KEYS = ("model", "flash_precision", "audio_device", "loop_depth", "lora", "lm_backend", "audio_backend")
+
+_LLM_WRITE_ENDPOINTS = frozenset({
+    "/api/studio/llm/inspire",
+    "/api/studio/llm/rewrite",
+    "/api/studio/llm/format-lyrics",
+    "/api/studio/llm/optimize-prompts",
+    "/api/studio/llm/rewrite-style",
+    "/api/studio/llm/pronunciation-rules",
+    "/api/studio/llm/analyze-audio",
+    "/api/studio/llm/analyze-media",
+})
+
+
+def _parse_engine_version(version: str) -> tuple[int, int, int] | None:
+    m = re.search(r"(\d+)\.(\d+)(?:\.(\d+))?", str(version or ""))
+    if not m:
+        return None
+    return (int(m.group(1)), int(m.group(2)), int(m.group(3) or 0))
+
+
+def _derive_info_capabilities(info: dict, engine_version: str = "") -> dict:
+    """Attach engine_version and capability flags as the single source of truth for UI gating."""
+    ver = str(info.get("engine_version") or engine_version or "").strip()
+    if ver:
+        info.setdefault("engine_version", ver)
+    model = str(info.get("model") or "flash").strip().lower()
+    is_flash = model == "flash"
+    parsed = _parse_engine_version(ver)
+    v044 = bool(is_flash and parsed and parsed >= (0, 4, 4))
+    defaults = {
+        "cover_speed": v044,
+        "score_instrumental": v044,
+        "voice_style_refs": v044,
+        "streaming": is_flash or (model in ("audiocpp", "ace-step-1.5") and info.get("streaming") is True),
+        "reference": model not in ("ace-step-1.0", "audiocpp"),
+        "score_output": is_flash,
+        "plan_fields": is_flash,
+        "theory_fields": model in ("flash", "ace-step-1.5"),
+        "hissyfilter": is_flash,
+        "retake": is_flash,
+        "yue2_cot": model == "yue2",
+        "duration_min": 1 if model == "yue2" else (0.08 if is_flash else 10),
+        "duration_max": 240 if model == "ace-step-1.0" else (360 if model == "yue2" else 600),
+    }
+    caps = info.get("capabilities")
+    if isinstance(caps, dict):
+        for k, v in defaults.items():
+            caps.setdefault(k, v)
+    else:
+        info["capabilities"] = defaults
+    return info
+
+
+def _get_backend_version() -> str:
+    global _backend_identity_cache
+    now = time.monotonic()
+    cached_ts, cached_ver = _backend_identity_cache
+    if cached_ver and (now - cached_ts) < 10.0:
+        return cached_ver
+    ver = ""
+    try:
+        ident = _no_proxy_json(f"{BACKEND_URL}/api/identity", timeout=1.0)
+        if isinstance(ident, dict) and ident.get("version"):
+            ver = str(ident["version"]).strip()
+    except Exception:
+        ver = ""
+    _backend_identity_cache = (now, ver)
+    return ver
 
 _STUDIO_TASKS: dict[str, dict] = {}
 _STUDIO_TASKS_LOCK = threading.Lock()
@@ -735,6 +804,9 @@ def _run_yue2_flash_compose(body: dict, on_progress, cancel_event: threading.Eve
 def _run_align_lyrics(vdir: Path, raw_lyrics: str | None, on_progress=None) -> str:
     py = _find_align_python()
     if py and py != sys.executable:
+        env = os.environ.copy()
+        env["PYTHONUTF8"] = "1"
+        env["PYTHONIOENCODING"] = "utf-8"
         proc = subprocess.Popen(
             [py, str(UI_DIR / "align_lyrics.py"), str(vdir), "--json", "--progress"],
             stdin=subprocess.PIPE,
@@ -742,10 +814,12 @@ def _run_align_lyrics(vdir: Path, raw_lyrics: str | None, on_progress=None) -> s
             stderr=subprocess.PIPE,
             text=True,
             encoding="utf-8",
+            errors="replace",
+            env=env,
         )
         assert proc.stdin and proc.stdout and proc.stderr
         try:
-            proc.stdin.write(json.dumps({"raw_lyrics": raw_lyrics}, ensure_ascii=False))
+            proc.stdin.write(json.dumps({"raw_lyrics": raw_lyrics}))
             proc.stdin.close()
         except Exception:
             pass
@@ -1038,6 +1112,7 @@ def _read_local_session_summary(vdir: Path) -> dict | None:
         "seconds": seconds,
         "caption": str(opts.get("caption") or ""),
         "samples": samples,
+        "encoded": bool(song_in.get("encoded") or sess.get("encoded") or (vdir / "tokens.bin").is_file() or (vdir / "latents.bin").is_file()),
     }
 
 
@@ -1860,106 +1935,130 @@ class StudioHandler(SimpleHTTPRequestHandler):
                 return self._send_json(HTTPStatus.OK, {"ok": True, "models": models})
             if path_only == "/api/studio/llm/test":
                 return self._send_json(HTTPStatus.OK, llm_assistant.test_profile(OUT_DIR, req))
-            if path_only == "/api/studio/llm/inspire":
-                dur_raw = req.get("durationSec")
-                bpm_raw = req.get("bpmHint")
-                res = llm_assistant.expand_inspiration(
-                    OUT_DIR,
-                    str(req.get("prompt") or ""),
-                    bool(req.get("instrumental")),
-                    str(req.get("language") or ""),
-                    str(req.get("styleHint") or ""),
-                    str(req.get("existingLyrics") or ""),
-                    duration_sec=float(dur_raw) if isinstance(dur_raw, (int, float)) else None,
-                    bpm_hint=float(bpm_raw) if isinstance(bpm_raw, (int, float)) else None,
-                    target_model=str(req.get("targetModel") or "flash"),
+            if path_only == "/api/studio/llm/unload":
+                pid = str(req.get("id") or "").strip()
+                if pid:
+                    raw_cfg = llm_assistant.load_raw_config(OUT_DIR)
+                    prof = next((p for p in raw_cfg["profiles"] if p.get("id") == pid), None)
+                else:
+                    prof = llm_assistant.get_active_profile(OUT_DIR)
+                return self._send_json(HTTPStatus.OK, llm_assistant.unload_ollama_model(prof, timeout=3.0))
+            unload_prof = None
+            if path_only in _LLM_WRITE_ENDPOINTS:
+                unload_prof = (
+                    llm_assistant.get_audio_profile(OUT_DIR)
+                    if path_only == "/api/studio/llm/analyze-audio"
+                    else llm_assistant.get_active_profile(OUT_DIR)
                 )
-                return self._send_json(HTTPStatus.OK, res)
-            if path_only == "/api/studio/llm/rewrite":
-                bpm_raw = req.get("bpmHint")
-                dur_raw = req.get("durationSec")
-                sec_idx_raw = req.get("selectedSectionIndex")
-                res = llm_assistant.rewrite_lyrics(
-                    OUT_DIR,
-                    str(req.get("lyrics") or ""),
-                    mode=str(req.get("mode") or "polish"),
-                    instruction=str(req.get("instruction") or ""),
-                    target_language=str(req.get("targetLanguage") or ""),
-                    style_hint=str(req.get("styleHint") or ""),
-                    keep_structure=bool(req.get("keepStructure", True)),
-                    match_syllables=bool(req.get("matchSyllables", True)),
-                    selected_section=str(req.get("selectedSection") or ""),
-                    selected_section_index=int(sec_idx_raw) if isinstance(sec_idx_raw, int) and not isinstance(sec_idx_raw, bool) else -1,
-                    selected_section_text=str(req.get("selectedSectionText") or ""),
-                    bpm_hint=float(bpm_raw) if isinstance(bpm_raw, (int, float)) else None,
-                    duration_sec=float(dur_raw) if isinstance(dur_raw, (int, float)) else None,
-                    ui_language=str(req.get("uiLanguage") or "zh"),
-                    target_model=str(req.get("targetModel") or "flash"),
-                )
-                return self._send_json(HTTPStatus.OK, res)
-            if path_only == "/api/studio/llm/analyze-audio":
-                sid = str(req.get("id") or "").strip()
-                if not re.fullmatch(r"[A-Za-z0-9_-]{4,64}", sid):
-                    return self._send_json(HTTPStatus.BAD_REQUEST, {"error": "无效的会话 ID"})
-                vdir = OUT_DIR / "versions" / sid
-                if not vdir.is_dir():
-                    return self._send_json(HTTPStatus.NOT_FOUND, {"error": "未找到音频目录"})
-                audio_path, _ = self._ensure_upstream_audio(vdir, sid, "wav")
-                if not audio_path:
-                    return
-                if not audio_path.is_file():
-                    return self._send_json(HTTPStatus.NOT_FOUND, {"error": "无法获取参考音频文件"})
-                res = llm_assistant.analyze_audio_style(
-                    OUT_DIR,
-                    sid,
-                    audio_path,
-                    abc=str(req.get("abc") or ""),
-                    mode=str(req.get("mode") or "auto"),
-                    extract_lyrics=bool(req.get("extractLyrics")),
-                )
-                return self._send_json(HTTPStatus.OK, res)
-            if path_only == "/api/studio/llm/analyze-media":
-                res = llm_assistant.analyze_media_for_song(
-                    OUT_DIR,
-                    req.get("images") or [],
-                    str(req.get("hint") or ""),
-                    target_model=str(req.get("targetModel") or "flash"),
-                )
-                return self._send_json(HTTPStatus.OK, res)
-            if path_only == "/api/studio/llm/format-lyrics":
-                res = llm_assistant.format_lyrics_for_model(
-                    OUT_DIR,
-                    str(req.get("lyrics") or ""),
-                    target_model=str(req.get("targetModel") or "flash"),
-                )
-                return self._send_json(HTTPStatus.OK, res)
-            if path_only == "/api/studio/llm/optimize-prompts":
-                res = llm_assistant.optimize_prompts(
-                    OUT_DIR,
-                    caption=str(req.get("caption") or ""),
-                    lyrics=str(req.get("lyrics") or ""),
-                    target=str(req.get("target") or "caption"),
-                    target_model=str(req.get("targetModel") or "flash"),
-                )
-                return self._send_json(HTTPStatus.OK, res)
-            if path_only == "/api/studio/llm/rewrite-style":
-                res = llm_assistant.rewrite_style_prompt(
-                    OUT_DIR,
-                    caption=str(req.get("caption") or ""),
-                    lyrics=str(req.get("lyrics") or ""),
-                    options=req.get("options") if isinstance(req.get("options"), dict) else {},
-                    sync_lyrics=bool(req.get("syncLyrics")),
-                    target_model=str(req.get("targetModel") or "flash"),
-                )
-                return self._send_json(HTTPStatus.OK, res)
-            if path_only == "/api/studio/llm/pronunciation-rules":
-                existing = req.get("existingKeys")
-                res = llm_assistant.suggest_pronunciation_rules(
-                    OUT_DIR,
-                    lyrics=str(req.get("lyrics") or ""),
-                    existing_keys=existing if isinstance(existing, list) else [],
-                )
-                return self._send_json(HTTPStatus.OK, res)
+            try:
+                if path_only == "/api/studio/llm/inspire":
+                    dur_raw = req.get("durationSec")
+                    bpm_raw = req.get("bpmHint")
+                    res = llm_assistant.expand_inspiration(
+                        OUT_DIR,
+                        str(req.get("prompt") or ""),
+                        bool(req.get("instrumental")),
+                        str(req.get("language") or ""),
+                        str(req.get("styleHint") or ""),
+                        str(req.get("existingLyrics") or ""),
+                        duration_sec=float(dur_raw) if isinstance(dur_raw, (int, float)) else None,
+                        bpm_hint=float(bpm_raw) if isinstance(bpm_raw, (int, float)) else None,
+                        target_model=str(req.get("targetModel") or "flash"),
+                    )
+                    return self._send_json(HTTPStatus.OK, res)
+                if path_only == "/api/studio/llm/rewrite":
+                    bpm_raw = req.get("bpmHint")
+                    dur_raw = req.get("durationSec")
+                    sec_idx_raw = req.get("selectedSectionIndex")
+                    res = llm_assistant.rewrite_lyrics(
+                        OUT_DIR,
+                        str(req.get("lyrics") or ""),
+                        mode=str(req.get("mode") or "polish"),
+                        instruction=str(req.get("instruction") or ""),
+                        target_language=str(req.get("targetLanguage") or ""),
+                        style_hint=str(req.get("styleHint") or ""),
+                        keep_structure=bool(req.get("keepStructure", True)),
+                        match_syllables=bool(req.get("matchSyllables", True)),
+                        selected_section=str(req.get("selectedSection") or ""),
+                        selected_section_index=int(sec_idx_raw) if isinstance(sec_idx_raw, int) and not isinstance(sec_idx_raw, bool) else -1,
+                        selected_section_text=str(req.get("selectedSectionText") or ""),
+                        bpm_hint=float(bpm_raw) if isinstance(bpm_raw, (int, float)) else None,
+                        duration_sec=float(dur_raw) if isinstance(dur_raw, (int, float)) else None,
+                        ui_language=str(req.get("uiLanguage") or "zh"),
+                        target_model=str(req.get("targetModel") or "flash"),
+                    )
+                    return self._send_json(HTTPStatus.OK, res)
+                if path_only == "/api/studio/llm/analyze-audio":
+                    sid = str(req.get("id") or "").strip()
+                    if not re.fullmatch(r"[A-Za-z0-9_-]{4,64}", sid):
+                        return self._send_json(HTTPStatus.BAD_REQUEST, {"error": "无效的会话 ID"})
+                    vdir = OUT_DIR / "versions" / sid
+                    if not vdir.is_dir():
+                        return self._send_json(HTTPStatus.NOT_FOUND, {"error": "未找到音频目录"})
+                    audio_path, _ = self._ensure_upstream_audio(vdir, sid, "wav")
+                    if not audio_path:
+                        return
+                    if not audio_path.is_file():
+                        return self._send_json(HTTPStatus.NOT_FOUND, {"error": "无法获取参考音频文件"})
+                    res = llm_assistant.analyze_audio_style(
+                        OUT_DIR,
+                        sid,
+                        audio_path,
+                        abc=str(req.get("abc") or ""),
+                        mode=str(req.get("mode") or "auto"),
+                        extract_lyrics=bool(req.get("extractLyrics")),
+                    )
+                    return self._send_json(HTTPStatus.OK, res)
+                if path_only == "/api/studio/llm/analyze-media":
+                    res = llm_assistant.analyze_media_for_song(
+                        OUT_DIR,
+                        req.get("images") or [],
+                        str(req.get("hint") or ""),
+                        target_model=str(req.get("targetModel") or "flash"),
+                    )
+                    return self._send_json(HTTPStatus.OK, res)
+                if path_only == "/api/studio/llm/format-lyrics":
+                    res = llm_assistant.format_lyrics_for_model(
+                        OUT_DIR,
+                        str(req.get("lyrics") or ""),
+                        target_model=str(req.get("targetModel") or "flash"),
+                    )
+                    return self._send_json(HTTPStatus.OK, res)
+                if path_only == "/api/studio/llm/optimize-prompts":
+                    res = llm_assistant.optimize_prompts(
+                        OUT_DIR,
+                        caption=str(req.get("caption") or ""),
+                        lyrics=str(req.get("lyrics") or ""),
+                        target=str(req.get("target") or "caption"),
+                        target_model=str(req.get("targetModel") or "flash"),
+                    )
+                    return self._send_json(HTTPStatus.OK, res)
+                if path_only == "/api/studio/llm/rewrite-style":
+                    res = llm_assistant.rewrite_style_prompt(
+                        OUT_DIR,
+                        caption=str(req.get("caption") or ""),
+                        lyrics=str(req.get("lyrics") or ""),
+                        options=req.get("options") if isinstance(req.get("options"), dict) else {},
+                        sync_lyrics=bool(req.get("syncLyrics")),
+                        target_model=str(req.get("targetModel") or "flash"),
+                    )
+                    return self._send_json(HTTPStatus.OK, res)
+                if path_only == "/api/studio/llm/pronunciation-rules":
+                    existing = req.get("existingKeys")
+                    res = llm_assistant.suggest_pronunciation_rules(
+                        OUT_DIR,
+                        lyrics=str(req.get("lyrics") or ""),
+                        existing_keys=existing if isinstance(existing, list) else [],
+                    )
+                    return self._send_json(HTTPStatus.OK, res)
+            finally:
+                if isinstance(unload_prof, dict) and str(unload_prof.get("provider") or "").lower() == "ollama":
+                    threading.Thread(
+                        target=llm_assistant.unload_ollama_model,
+                        args=(unload_prof,),
+                        kwargs={"timeout": 3.0},
+                        daemon=True,
+                    ).start()
             return self._send_json(HTTPStatus.NOT_FOUND, {"error": "Unknown LLM endpoint"})
         except ValueError as e:
             logger.warning("LLM %s bad request: %s", path_only, e)
@@ -3280,6 +3379,8 @@ class StudioHandler(SimpleHTTPRequestHandler):
             item["keyscale"] = opts.get("keyscale") or item.get("keyscale")
             item["timesignature"] = opts.get("timesignature") or item.get("timesignature")
             item["has_lyrics"] = bool((opts.get("lyrics") or "").strip())
+            if not item.get("encoded") and (song.get("encoded") or sess.get("encoded")):
+                item["encoded"] = True
             if song.get("comment") and not item.get("comment"):
                 item["comment"] = song["comment"]
             sc = {}
@@ -3297,6 +3398,11 @@ class StudioHandler(SimpleHTTPRequestHandler):
                 item["reference_id"] = ref_id
             if ref_title:
                 item["reference_title"] = ref_title
+            model_id = str(opts.get("model") or ((sess.get("parameter_contract") or {}).get("model_revision") or {}).get("model") or "").strip()
+            if not model_id and item.get("source") != "upload":
+                model_id = "flash"
+            if model_id:
+                item["model"] = model_id
             item["locked"] = _is_song_locked(sid)
         return json.dumps(data, ensure_ascii=False).encode("utf-8")
 
@@ -3324,6 +3430,7 @@ class StudioHandler(SimpleHTTPRequestHandler):
                         for k, v in _last_model_meta.items():
                             if info.get(k) is None:
                                 info[k] = v
+                    _derive_info_capabilities(info, _get_backend_version())
                     raw = json.dumps(info, ensure_ascii=False).encode("utf-8")
             except Exception:
                 pass

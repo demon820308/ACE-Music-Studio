@@ -1,14 +1,16 @@
-import { state, $, activeModel, MODEL_LABELS, supportsReference, isEngineSleeping, startEngineBootPoll, showError, fmtTime, SOURCE_LABEL, closeAllModals, closeModal, onModalClose, openModal, api, SONG_DRAG_TYPE, isWholeSongModel, supportsStreaming, showDialog, toast } from "/core.js";
+import { state, $, activeModel, MODEL_LABELS, getModelCapabilities, supportsReference, isEngineSleeping, startEngineBootPoll, showError, fmtTime, SOURCE_LABEL, closeAllModals, closeModal, onModalClose, openModal, api, SONG_DRAG_TYPE, isWholeSongModel, showDialog, toast } from "/core.js";
 import { t } from "/i18n.js";
 import { syncYue2CoverState, openSettingsModal, refreshStatus, optimizeHighQualityAndRestart } from "/settings.js";
 import { applyMashupSelection, openScoreUploadModal, renderMashupChips, openMediaSongModal, handleScoreUploadFile, analyzeAbcMeters, normalizeAbcMeters, checkAbcScore, fixAbcScore, formatScoreProblemText, openMatchSectionsModal } from "/score-tools.js";
 import { openRecordModal, makeWaveBars, openKeyboardModal } from "/audio-tools.js";
 import { loadLibrary } from "/library.js";
-import { openDetail } from "/player-detail.js";
-import { runInspireLlmWrite, applyLlmExpansion, buildInspireContext, pushLyricsUndo } from "/llm.js";
+import { openDetail, autoAlignDetailLyrics } from "/player-detail.js";
+import { runInspireLlmWrite, applyLlmExpansion, buildInspireContext, pushLyricsUndo, expandStylePrompt } from "/llm.js";
 import { decodeLyricsBuffer, convertLyricsToModelFormat } from "/lyrics-format.js";
-import { applyDurationModeToPayload, setDurationMode } from "/studio-creative.js";
+import { applyDurationModeToPayload, confirmDurationBeforeGenerate, setDurationMode } from "/studio-creative.js";
 import { YUE2_PRON_STORAGE_KEY, YUE2_BUILTIN_PRON_MAP, parseYue2PronRules, applyYue2PronunciationMap, scanPolyphoneContexts, appendYue2PronRules } from "/yue2-pron.js";
+import { CLIP_DURATION_SEC, getReferenceCapabilities, clampClipStart, getClipBounds, computeEffectiveCoverBpm, isSingerBlockedByCover, buildReferencePayload } from "/ref-controls.js";
+import { readComposerDraft, writeComposerDraft } from "/composer-draft.js";
 
 // --- Mode & Composer ---
 function syncCoverStyleUI() {
@@ -48,6 +50,7 @@ function syncCoverStyleUI() {
     }
   }
   renderRefAnalysisSummary(ref);
+  syncRefControlsUI();
 }
 
 function renderRefAnalysisSummary(ref) {
@@ -83,17 +86,22 @@ function renderRefAnalysisSummary(ref) {
     el.appendChild(span);
   }
   if (hasSections) {
-    const btn = document.createElement("button");
-    btn.type = "button";
-    btn.className = "mini-tag";
-    btn.textContent = `应用段落骨架 (${ref.styleSections.length})`;
-    btn.onclick = () => {
-      const ta = $("lyrics");
-      if (!ta) return;
-      ta.value = `${ref.styleSections.join("\n\n")}\n`;
-      ta.focus();
+    const toggleBtn = document.createElement("button");
+    toggleBtn.type = "button";
+    toggleBtn.id = "btn-toggle-section-skeleton";
+    toggleBtn.className = `mini-tag${ref._sectionsOpen ? " active" : ""}`;
+    toggleBtn.textContent = `段落骨架 (${ref.styleSections.length})`;
+    toggleBtn.title = "查看参考曲段落骨架并与当前歌词对比";
+    toggleBtn.onclick = () => {
+      ref._sectionsOpen = !ref._sectionsOpen;
+      toggleBtn.classList.toggle("active", ref._sectionsOpen);
+      const panel = $("ref-section-skeleton-panel");
+      if (panel) {
+        panel.hidden = !ref._sectionsOpen;
+        if (ref._sectionsOpen) renderSectionSkeletonPanel(panel, ref);
+      }
     };
-    el.appendChild(btn);
+    el.appendChild(toggleBtn);
   }
   if (ref.styleNote) {
     const note = document.createElement("div");
@@ -101,8 +109,149 @@ function renderRefAnalysisSummary(ref) {
     note.textContent = ref.styleNote;
     el.appendChild(note);
   }
+  if (hasSections) {
+    const panel = document.createElement("div");
+    panel.id = "ref-section-skeleton-panel";
+    panel.className = "ref-skel-panel";
+    panel.hidden = !ref._sectionsOpen;
+    el.appendChild(panel);
+    if (ref._sectionsOpen) renderSectionSkeletonPanel(panel, ref);
+  }
   el.hidden = false;
 }
+
+function extractLyricsSections(text) {
+  return String(text || "")
+    .split(/\r?\n/)
+    .map((l) => l.trim())
+    .filter((l) => /^\[[^\]]+\]$/.test(l));
+}
+
+function normalizeSectionKey(tag) {
+  const inner = String(tag || "").trim().replace(/^\[|\]$/g, "");
+  return inner.split(/\s*[-—:：]\s*/)[0].trim().toLowerCase();
+}
+
+export function renderSectionSkeletonCompare(panel, sections, lyricsText, opts = {}) {
+  const refSecs = Array.isArray(sections) ? sections : [];
+  const lyricsVal = String(lyricsText || "");
+  const hasLyrics = Boolean(lyricsVal.trim());
+  const curSecs = extractLyricsSections(lyricsVal);
+
+  let matched = 0;
+  const maxLen = Math.max(refSecs.length, curSecs.length);
+  const rows = [];
+  for (let i = 0; i < maxLen; i++) {
+    const r = refSecs[i] || "";
+    const c = curSecs[i] || "";
+    let status = "empty";
+    if (curSecs.length > 0) {
+      if (r && c) {
+        status = normalizeSectionKey(r) === normalizeSectionKey(c) ? "match" : "diff";
+        if (status === "match") matched++;
+      } else if (r) {
+        status = "missing";
+      } else {
+        status = "extra";
+      }
+    }
+    rows.push({ idx: i + 1, ref: r, cur: c, status });
+  }
+
+  panel.innerHTML = "";
+  const head = document.createElement("div");
+  head.className = "ref-skel-head";
+  const stat = document.createElement("span");
+  stat.className = "ref-skel-stat";
+  if (curSecs.length === 0) {
+    stat.textContent = `参考 ${refSecs.length} 段 · 当前无段落标签`;
+  } else if (matched === refSecs.length && curSecs.length === refSecs.length) {
+    stat.textContent = `参考 ${refSecs.length} 段 · 全部匹配`;
+    stat.classList.add("is-ok");
+  } else {
+    stat.textContent = `参考 ${refSecs.length} 段 · 当前 ${curSecs.length} 段 · 匹配 ${matched}`;
+  }
+  head.appendChild(stat);
+
+  if (typeof opts.onApply === "function") {
+    const applyBtn = document.createElement("button");
+    applyBtn.type = "button";
+    applyBtn.id = "btn-apply-section-skeleton";
+    applyBtn.className = "mini-tag";
+    applyBtn.textContent = "应用段落";
+    applyBtn.disabled = hasLyrics;
+    applyBtn.title = hasLyrics ? "歌词框已有内容，清空后可应用段落骨架" : "将参考曲的段落结构骨架填入歌词框";
+    applyBtn.onclick = () => {
+      if (!hasLyrics) opts.onApply(refSecs);
+    };
+    head.appendChild(applyBtn);
+  }
+  panel.appendChild(head);
+
+  const list = document.createElement("div");
+  list.className = "ref-skel-list";
+  const badgeText = { match: "✓", diff: "≠", missing: "缺", extra: "+" };
+  for (const row of rows) {
+    const line = document.createElement("div");
+    line.className = `ref-skel-row is-${row.status}`;
+    const num = document.createElement("span");
+    num.className = "ref-skel-idx";
+    num.textContent = String(row.idx);
+    const refEl = document.createElement("span");
+    refEl.className = "ref-skel-cell";
+    refEl.textContent = row.ref || "—";
+    if (row.ref) refEl.title = row.ref;
+    line.append(num, refEl);
+
+    if (curSecs.length > 0) {
+      const badge = document.createElement("span");
+      badge.className = `ref-skel-badge is-${row.status}`;
+      badge.textContent = badgeText[row.status] || "";
+      const curEl = document.createElement("span");
+      curEl.className = "ref-skel-cell";
+      curEl.textContent = row.cur || "—";
+      if (row.cur) curEl.title = row.cur;
+      line.append(badge, curEl);
+    }
+    list.appendChild(line);
+  }
+  panel.appendChild(list);
+}
+
+function renderSectionSkeletonPanel(panel, ref) {
+  renderSectionSkeletonCompare(panel, ref?.styleSections, $("lyrics")?.value || "", {
+    onApply: (refSecs) => {
+      const ta = $("lyrics");
+      if (!ta || ta.value.trim()) return;
+      ta.value = `${refSecs.join("\n\n")}\n`;
+      ta.focus();
+    },
+  });
+}
+
+function syncSectionSkeletonUI() {
+  const panel = $("ref-section-skeleton-panel");
+  if (!panel || panel.hidden || !state.reference) return;
+  renderSectionSkeletonPanel(panel, state.reference);
+}
+
+(() => {
+  const lyricsEl = $("lyrics");
+  if (!lyricsEl) return;
+  lyricsEl.addEventListener("input", syncSectionSkeletonUI);
+  // Sync on programmatic lyrics.value writes across all modules without scattering callers
+  const desc = Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, "value");
+  if (desc?.get && desc?.set) {
+    Object.defineProperty(lyricsEl, "value", {
+      configurable: true,
+      get() { return desc.get.call(this); },
+      set(v) {
+        desc.set.call(this, v);
+        syncSectionSkeletonUI();
+      },
+    });
+  }
+})();
 
 function applyRefAnalysisResult(ref, res, overwrite = false) {
   if (!res || state.reference !== ref) return;
@@ -172,13 +321,16 @@ export function setMode(mode) {
   if ($("cover-section")) $("cover-section").hidden = !(isCover || (isCreate && Boolean(state.reference)));
   if ($("plan-editor")) $("plan-editor").hidden = isInspire || isRetake;
   if ($("sampling-box")) $("sampling-box").hidden = isInspire || isRetake;
+  if ($("btn-new-creation")) $("btn-new-creation").hidden = isRetake;
   if ($("btn-prompt-save")) $("btn-prompt-save").hidden = isRetake;
   const genRow = document.querySelector(".gen-row");
   if (genRow) genRow.hidden = isRetake;
-  if ($("output-mode-row")) $("output-mode-row").hidden = isRetake;
+  const caps = getModelCapabilities();
+  if ($("output-mode-row")) $("output-mode-row").hidden = isRetake || (!caps.streaming && !caps.yue2Cot && !caps.scoreOutput);
   syncCoverStyleUI();
   syncYue2CoverState();
   syncInspireLangUI();
+  syncRefControlsUI();
   syncIdleProgress();
   try { localStorage.setItem("acemusic_mode", mode); } catch {}
 }
@@ -196,6 +348,7 @@ const pickModalState = {
   selectedIds: [],
   maxSelect: 2,
   onSelect: null,
+  onUpload: null,
   previewAudio: new Audio(),
   previewId: null,
 };
@@ -335,15 +488,20 @@ function renderPickSongList(filterText = $("pick-song-search")?.value || "") {
   updatePickConfirmBtn();
 }
 
-export function openPickSongModal(mode = "cover", initialIds = [], onSelect = null) {
-  pickModalState.mode = mode === "mashup" ? "mashup" : (mode === "retake" ? "retake" : "cover");
+export function openPickSongModal(mode = "cover", initialIds = [], onSelect = null, onUpload = null) {
+  pickModalState.mode = ["mashup", "retake", "singer", "style"].includes(mode) ? mode : "cover";
   pickModalState.filter = "all";
   pickModalState.selectedIds = [...initialIds];
   pickModalState.onSelect = typeof onSelect === "function" ? onSelect : null;
+  pickModalState.onUpload = typeof onUpload === "function" ? onUpload : null;
   if ($("pick-song-title")) {
     $("pick-song-title").textContent = pickModalState.mode === "mashup"
       ? "选择要混搭的歌曲"
-      : (pickModalState.mode === "retake" ? "选择要重绘 / 修复的作品" : "选择要翻唱的歌曲");
+      : (pickModalState.mode === "retake"
+        ? "选择要重绘 / 修复的作品"
+        : (pickModalState.mode === "singer"
+          ? t("ref.pickSingerTitle")
+          : (pickModalState.mode === "style" ? t("ref.pickStyleTitle") : "选择要翻唱的歌曲")));
   }
   document.querySelectorAll("#pick-song-filters [data-pick-filter]").forEach((b) => {
     b.classList.toggle("active", b.dataset.pickFilter === "all");
@@ -369,8 +527,11 @@ if ($("pick-song-filters")) {
 }
 if ($("pick-song-upload-btn")) {
   $("pick-song-upload-btn").onclick = () => {
+    const cb = pickModalState.onUpload;
+    pickModalState.onUpload = null;
     closeAllModals();
-    $("cover-file-input")?.click();
+    if (cb) cb();
+    else $("cover-file-input")?.click();
   };
 }
 if ($("btn-pick-confirm")) {
@@ -434,6 +595,43 @@ $("btn-restore-ref-lyrics").onclick = () => {
     $("lyrics").focus();
   }
 };
+
+if ($("btn-expand-style")) {
+  $("btn-expand-style").onclick = async () => {
+    const ta = $("caption");
+    const btn = $("btn-expand-style");
+    const skel = $("style-ai-skeleton");
+    if (!ta || !btn || btn.disabled) return;
+    const raw = ta.value.trim();
+    const rawLyrics = ($("lyrics")?.value || "").trim();
+    if (!raw && !rawLyrics) {
+      toast(t("comp.styleNeedInput"));
+      ta.focus();
+      return;
+    }
+    const prevText = btn.textContent;
+    btn.disabled = true;
+    btn.classList.add("ai-btn-loading");
+    btn.textContent = t("comp.expandStyleLoading");
+    if (skel) skel.hidden = false;
+    showError("");
+    try {
+      const res = await expandStylePrompt({ caption: raw, lyrics: rawLyrics, targetModel: activeModel() });
+      if (res?.caption && String(res.caption).trim()) {
+        ta.value = String(res.caption).trim();
+        syncStyleChips();
+        toast(res.summary ? `${t("comp.styleExpanded")}：${res.summary}` : t("comp.styleExpanded"));
+      }
+    } catch (err) {
+      showError(err.message);
+    } finally {
+      if (skel) skel.hidden = true;
+      btn.classList.remove("ai-btn-loading");
+      btn.disabled = false;
+      btn.textContent = prevText;
+    }
+  };
+}
 
 if ($("btn-optimize-style")) {
   $("btn-optimize-style").onclick = async () => {
@@ -1159,22 +1357,53 @@ if ($("btn-lyrics-format")) {
   };
 }
 
-$("btn-reset-form").onclick = () => {
-  $("caption").value = "";
-  $("lyrics").value = "";
-  $("duration").value = "";
-  $("max_duration").value = "";
+function resetComposerToInitial() {
+  if ($("inspire-prompt")) $("inspire-prompt").value = "";
+  state.inspireInst = false;
+  state.inspireExpanded = null;
+  if ($("caption")) $("caption").value = "";
+  if ($("lyrics")) $("lyrics").value = "";
+  if ($("plan_caption")) $("plan_caption").value = "";
+  if ($("plan_caption_prompt")) $("plan_caption_prompt").checked = false;
+  if ($("language")) $("language").value = "";
+  if ($("timesignature")) $("timesignature").value = "";
+  if ($("duration")) $("duration").value = "";
+  if ($("max_duration")) $("max_duration").value = "";
   setDurationMode("auto");
-  $("bpm").value = "";
-  $("keyscale").value = "";
-  $("seed").value = "";
+  if ($("bpm")) $("bpm").value = "";
+  if ($("keyscale")) $("keyscale").value = "";
+  if ($("seed")) $("seed").value = "";
   setSeedMode("random");
-  $("plan_caption").value = "";
-  $("batch").value = "1";
-  $("streaming").checked = true;
+  if ($("batch")) $("batch").value = "1";
+  if ($("streaming")) $("streaming").checked = true;
+  const outBoth = document.querySelector('input[name="output_mode"][value="both"]');
+  if (outBoth) outBoth.checked = true;
+  const cotDefault = document.querySelector('input[name="yue2_cot"][value="flash_lm"]');
+  if (cotDefault) cotDefault.checked = true;
+  stopRefClipPreview();
+  state.singerRef = null;
+  state.styleRef = null;
+  if ($("singer-clip-lyrics")) $("singer-clip-lyrics").value = "";
+  if ($("style-slot-check")) $("style-slot-check").checked = true;
+  if ($("style-turn-check")) $("style-turn-check").checked = false;
   clearReference();
+  syncInspireHint();
+  syncInspireLangUI();
   syncStyleChips();
   showError("");
+  saveComposerDraft();
+  toast(t("comp.newResetDone"));
+}
+
+if ($("btn-new-creation")) {
+  $("btn-new-creation").onclick = resetComposerToInitial;
+}
+
+$("btn-reset-form").onclick = () => {
+  $("caption").value = "";
+  syncStyleChips();
+  showError("");
+  saveComposerDraft();
 };
 
 // --- Reference / Cover ---
@@ -1192,8 +1421,26 @@ export function renderRefCardVisuals(ref) {
     coverEl.src = src;
   }
   if (waveEl) {
-    const bars = makeWaveBars(ref.id || ref.title || "ref", 78);
-    waveEl.innerHTML = bars.map((v) => `<span class="ref-wave-bar" style="height:${Math.round(v * 100)}%"></span>`).join("");
+    const drawBars = (vals) => {
+      waveEl.innerHTML = vals.map((v) => `<span class="ref-wave-bar" style="height:${Math.max(8, Math.round(v * 100))}%"></span>`).join("");
+    };
+    drawBars(makeWaveBars(ref.id || ref.title || "ref", 78));
+    if (ref.id && ref._peaksLoadedId !== ref.id) {
+      const targetId = ref.id;
+      ref._peaksLoadedId = targetId;
+      api(`/api/studio/audio/peaks?id=${encodeURIComponent(targetId)}&bins=78`).then((res) => {
+        if (state.reference !== ref || ref.id !== targetId) return;
+        const peaks = Array.isArray(res?.peaks) ? res.peaks : [];
+        if (peaks.length) {
+          const maxP = Math.max(...peaks.map((n) => Number(n) || 0), 0.01);
+          drawBars(peaks.map((n) => Math.max(0.08, Math.min(1, (Number(n) || 0) / maxP))));
+        }
+        if (Number(res?.duration) > 0 && !ref.seconds) {
+          ref.seconds = Number(res.duration);
+          syncRefControlsUI();
+        }
+      }).catch(() => {});
+    }
   }
   if (editBtn) {
     const canEdit = Boolean(!ref.direct && ref.abc);
@@ -1326,6 +1573,10 @@ export function clearReference() {
   $("cover-dropzone").hidden = false;
   $("ref-shift").value = "0";
   renderRefCardVisuals(null);
+  stopRefClipPreview();
+  if ($("ref-score-instrumental")) $("ref-score-instrumental").checked = false;
+  if ($("ref-score-speed")) $("ref-score-speed").value = "100";
+  if ($("ref-score-chords")) $("ref-score-chords").checked = true;
   if ($("ref-analysis-summary")) {
     $("ref-analysis-summary").hidden = true;
     $("ref-analysis-summary").innerHTML = "";
@@ -1333,14 +1584,23 @@ export function clearReference() {
   if (state.mode === "create") $("cover-section").hidden = true;
   syncCoverStyleUI();
   syncYue2CoverState();
+  syncRefControlsUI();
   syncIdleProgress();
 }
 $("ref-clear").onclick = clearReference;
 
-async function hydrateReferenceMetadata(ref) {
+async function hydrateReferenceMetadata(ref, { preserveForm = false } = {}) {
   if (!ref?.id) return;
   const detail = await api(`/api/sessions/${ref.id}`).catch(() => null);
-  if (state.reference !== ref || !detail) return;
+  if (state.reference !== ref) return;
+  if (!detail) {
+    // Reconcile stale draft reference if the backing session was deleted.
+    if (preserveForm) {
+      clearReference();
+      saveComposerDraft();
+    }
+    return;
+  }
   const opts = detail.options || {};
   const cache = detail.studio_style_cache || {};
   ref.origLyrics = (opts.lyrics || cache.lyrics || "").trim();
@@ -1366,7 +1626,7 @@ async function hydrateReferenceMetadata(ref) {
   } else {
     ref.styleSource = "external";
   }
-  if (ref.origCaption) {
+  if (ref.origCaption && (!preserveForm || !$("caption").value.trim())) {
     $("caption").value = ref.origCaption;
     syncStyleChips();
   }
@@ -1474,11 +1734,12 @@ function resetReferenceTheoryFields() {
   }
 }
 
-export async function setReference(song, targetMode = "cover") {
+export async function setReference(song, targetMode = "cover", opts = {}) {
   if (!supportsReference()) {
     showError(t("comp.coverUnsupported", { model: MODEL_LABELS[activeModel()] || activeModel() }));
     return;
   }
+  const preserveForm = Boolean(opts.preserveForm);
   const direct = activeModel() === "ace-step-1.5";
   const ref = {
     id: song.id,
@@ -1486,6 +1747,7 @@ export async function setReference(song, targetMode = "cover") {
     abc: null,
     direct,
     seconds: song.seconds || 0,
+    clipStart: opts.clipStart ?? null,
     status: direct ? "ready" : "scoring",
     scorePromise: null,
     origCaption: "",
@@ -1499,7 +1761,18 @@ export async function setReference(song, targetMode = "cover") {
     styleSummary: "",
   };
   state.reference = ref;
-  resetReferenceTheoryFields();
+  if (!direct && state.singerRef && !preserveForm) {
+    if (_refPreview.key === "singer") stopRefClipPreview();
+    state.singerRef = null;
+    toast(t("ref.voiceClearedByCover"));
+  }
+  if (!preserveForm) resetReferenceTheoryFields();
+  if (opts.refOpts) {
+    if ($("ref-shift") && opts.refOpts.shift) $("ref-shift").value = opts.refOpts.shift;
+    if ($("ref-score-instrumental")) $("ref-score-instrumental").checked = Boolean(opts.refOpts.instrumental);
+    if ($("ref-score-chords")) $("ref-score-chords").checked = opts.refOpts.chords !== false;
+    if ($("ref-score-speed") && opts.refOpts.speed) $("ref-score-speed").value = opts.refOpts.speed;
+  }
   setMode(targetMode);
   $("cover-section").hidden = false;
   $("cover-dropzone").hidden = true;
@@ -1509,8 +1782,10 @@ export async function setReference(song, targetMode = "cover") {
   renderRefCardVisuals(ref);
   showError("");
   syncCoverStyleUI();
+  syncRefControlsUI();
+  if (!preserveForm) scheduleSaveDraft();
 
-  hydrateReferenceMetadata(ref);
+  hydrateReferenceMetadata(ref, { preserveForm });
 
   if (direct) {
     const sec = ref.seconds ? ` · ${Math.round(ref.seconds)}s` : "";
@@ -1523,7 +1798,7 @@ export async function setReference(song, targetMode = "cover") {
   try {
     await scoreReference(ref);
   } catch (err) {
-    if (state.reference === ref && !state.isRunning) showError(err.message);
+    if (state.reference === ref && !state.isRunning && !preserveForm) showError(err.message);
   }
 }
 
@@ -1698,34 +1973,74 @@ $("cover-file-input").onchange = (e) => {
   if (f) uploadAudioFile(f, true).catch((err) => showError(err.message));
 };
 
-function handleCoverDragOver(e) {
-  e.preventDefault();
-  if (e.dataTransfer) e.dataTransfer.dropEffect = "copy";
+function resolveRefDropTarget(el) {
+  if (!el || typeof el.closest !== "function") return "cover";
+  if (el.closest("#btn-dock-voice, #singer-ref-card")) return "voice";
+  if (el.closest("#btn-dock-style, #style-ref-card")) return "style";
+  return "cover";
+}
+function clearRefDragHighlights() {
+  dropzone?.classList.remove("dragover");
+  $("retake-dropzone")?.classList.remove("drag-over");
+  $("ref-dock")?.classList.remove("dragover");
+  $("btn-dock-cover")?.classList.remove("dragover");
+  $("btn-dock-voice")?.classList.remove("dragover");
+  $("btn-dock-style")?.classList.remove("dragover");
+  $("singer-ref-card")?.classList.remove("dragover");
+  $("style-ref-card")?.classList.remove("dragover");
+  createPanel?.classList.remove("dragover");
+}
+function applyRefDragHighlight(targetEl) {
+  clearRefDragHighlights();
   if (state.mode === "retake") {
     $("retake-dropzone")?.classList.add("drag-over");
   } else {
-    dropzone.classList.add("dragover");
+    dropzone?.classList.add("dragover");
+    $("ref-dock")?.classList.add("dragover");
+    const kind = resolveRefDropTarget(targetEl);
+    if (kind === "voice") {
+      $("btn-dock-voice")?.classList.add("dragover");
+      $("singer-ref-card")?.classList.add("dragover");
+    } else if (kind === "style") {
+      $("btn-dock-style")?.classList.add("dragover");
+      $("style-ref-card")?.classList.add("dragover");
+    } else {
+      $("btn-dock-cover")?.classList.add("dragover");
+    }
   }
   createPanel?.classList.add("dragover");
 }
+function handleDroppedSongToKind(song, kind) {
+  if (!song?.id) return;
+  if (state.mode === "retake") {
+    handleDroppedSongForCurrentMode(song);
+    return;
+  }
+  if (kind === "voice") { setSingerRef(song); return; }
+  if (kind === "style") { setStyleRef(song); return; }
+  handleDroppedSongForCurrentMode(song);
+}
+
+function handleCoverDragOver(e) {
+  e.preventDefault();
+  if (e.dataTransfer) e.dataTransfer.dropEffect = "copy";
+  applyRefDragHighlight(e.target);
+}
 function handleCoverDragLeave(e) {
   if (!e.currentTarget.contains(e.relatedTarget)) {
-    dropzone.classList.remove("dragover");
-    $("retake-dropzone")?.classList.remove("drag-over");
-    createPanel?.classList.remove("dragover");
+    clearRefDragHighlights();
   }
 }
 function handleCoverDrop(e) {
   e.preventDefault();
   e.stopPropagation();
-  dropzone.classList.remove("dragover");
-  $("retake-dropzone")?.classList.remove("drag-over");
-  createPanel?.classList.remove("dragover");
+  const dropKind = resolveRefDropTarget(e.target);
+  clearRefDragHighlights();
   const songRaw = e.dataTransfer?.getData(SONG_DRAG_TYPE);
   const droppedSong = songRaw ? (() => { try { return JSON.parse(songRaw); } catch { return null; } })() : draggingSong;
   draggingSong = null;
   if (droppedSong?.id) {
-    handleDroppedSongForCurrentMode(droppedSong);
+    handleDroppedSongToKind(droppedSong, dropKind);
     return;
   }
   const f = e.dataTransfer?.files?.[0];
@@ -1738,7 +2053,13 @@ function handleCoverDrop(e) {
     return;
   }
   if (f) {
-    uploadAudioFile(f, state.mode !== "retake").catch((err) => showError(err.message));
+    if (dropKind === "voice" && state.mode !== "retake") {
+      uploadExtraRefFile("singer", f);
+    } else if (dropKind === "style" && state.mode !== "retake") {
+      uploadExtraRefFile("style", f);
+    } else {
+      uploadAudioFile(f, state.mode !== "retake").catch((err) => showError(err.message));
+    }
   }
 }
 
@@ -1757,9 +2078,7 @@ function isPointInPanel(x, y) {
 }
 function endSongPointerDrag(dropX, dropY, shouldDrop) {
   if (songDrag.ghost) { songDrag.ghost.remove(); songDrag.ghost = null; }
-  dropzone.classList.remove("dragover");
-  $("retake-dropzone")?.classList.remove("drag-over");
-  createPanel?.classList.remove("dragover");
+  clearRefDragHighlights();
   document.body.classList.remove("is-dragging-song");
   const { song, active } = songDrag;
   songDrag.song = null;
@@ -1767,7 +2086,8 @@ function endSongPointerDrag(dropX, dropY, shouldDrop) {
   if (active) {
     songDrag.suppressClickUntil = Date.now() + 250;
     if (shouldDrop && song && isPointInPanel(dropX, dropY)) {
-      handleDroppedSongForCurrentMode(song);
+      const hitEl = document.elementFromPoint(dropX, dropY);
+      handleDroppedSongToKind(song, resolveRefDropTarget(hitEl));
     }
   }
 }
@@ -1779,7 +2099,7 @@ window.addEventListener("pointermove", (e) => {
     document.body.classList.add("is-dragging-song");
     const ghost = document.createElement("div");
     ghost.className = "song-drag-ghost";
-    const actionLabel = state.mode === "retake" ? "拖入重绘" : "拖入翻唱";
+    const actionLabel = state.mode === "retake" ? "拖入重绘" : "拖入参考";
     ghost.textContent = `${actionLabel}：${songDrag.song.title || "未命名作品"}`;
     document.body.appendChild(ghost);
     songDrag.ghost = ghost;
@@ -1788,13 +2108,11 @@ window.addEventListener("pointermove", (e) => {
     songDrag.ghost.style.transform = `translate(${e.clientX + 14}px, ${e.clientY + 14}px)`;
   }
   const over = isPointInPanel(e.clientX, e.clientY);
-  if (state.mode === "retake") {
-    $("retake-dropzone")?.classList.toggle("drag-over", over);
-    dropzone.classList.remove("dragover");
+  if (over) {
+    applyRefDragHighlight(document.elementFromPoint(e.clientX, e.clientY));
   } else {
-    dropzone.classList.toggle("dragover", over);
+    clearRefDragHighlights();
   }
-  createPanel?.classList.toggle("dragover", over);
 });
 window.addEventListener("pointerup", (e) => {
   if (songDrag.song) endSongPointerDrag(e.clientX, e.clientY, true);
@@ -2560,7 +2878,10 @@ export async function pollEvents(id, token) {
       if (["complete", "stopped", "failed", "paused"].includes(data.status)) {
         setRunningUI(false, data.status);
         await loadLibrary();
-        if (data.status === "complete") openDetail(id, true);
+        if (data.status === "complete") {
+          await openDetail(id, true);
+          autoAlignDetailLyrics(id);
+        }
         return;
       }
     } catch (err) {
@@ -3077,11 +3398,10 @@ function estimateAbcDurationSeconds(abc) {
 }
 
 function buildGeneratePayload(info, mode, ref, override = null) {
+  const caps = getModelCapabilities(info);
   const model = activeModel(info);
-  const whole = isWholeSongModel(model);
-  const isYue2 = model === "yue2";
-  const isStep10 = model === "ace-step-1.0";
-  const hideTheory = isYue2 || isStep10 || model === "audiocpp";
+  const whole = !caps.planFields;
+  const hideTheory = !caps.theoryFields;
   const outMode = document.querySelector('input[name="output_mode"]:checked')?.value || "both";
   const useRef = mode !== "inspire" && Boolean(ref);
 
@@ -3101,9 +3421,9 @@ function buildGeneratePayload(info, mode, ref, override = null) {
   const payload = {
     caption: captionVal,
     lyrics: lyricsVal,
-    streaming: supportsStreaming(info) && $("streaming").checked,
-    abc: whole ? false : outMode !== "audio",
-    music: whole ? true : outMode !== "score",
+    streaming: caps.streaming && $("streaming").checked,
+    abc: !caps.scoreOutput ? false : outMode !== "audio",
+    music: !caps.scoreOutput ? true : outMode !== "score",
     workspace: state.workspace || "default",
     batch: Math.max(1, Math.min(8, Number($("batch").value) || 1)),
   };
@@ -3132,10 +3452,10 @@ function buildGeneratePayload(info, mode, ref, override = null) {
     bpm: hideTheory ? null : bpmVal,
     timesignature: tsVal,
     useRef,
-    maxCap: isYue2 ? 360 : 600,
+    maxCap: caps.durationMax,
   });
 
-  if (isYue2) {
+  if (caps.yue2Cot) {
     let cot = document.querySelector('input[name="yue2_cot"]:checked')?.value || "flash_lm";
     if (useRef && (cot === "off" || cot === "flash_lm")) cot = "full";
     payload.yue2_cot = cot;
@@ -3160,7 +3480,7 @@ function buildGeneratePayload(info, mode, ref, override = null) {
       samp[stage][key] = Number(el.value);
     });
     if (Object.keys(samp).length) payload.sampling = samp;
-    if (model === "flash" && isHissyfilterAvailable(info)) {
+    if (caps.hissyfilter && isHissyfilterAvailable(info)) {
       const hfVal = Number($("hissyfilter")?.value);
       if (Number.isFinite(hfVal) && hfVal > 0) payload.hissyfilter = hfVal;
     }
@@ -3179,7 +3499,7 @@ function buildGeneratePayload(info, mode, ref, override = null) {
       const amt = Number(shift.slice(1)) || 0;
       if (shift[0] === "o" && amt) payload.score_octaves = amt;
       if (shift[0] === "s" && amt) payload.score_semitones = amt;
-      const cap = isYue2 ? 360 : 600;
+      const cap = caps.durationMax;
       if (payload.duration) {
         // Keep manual duration as integer seconds so Flash <think> stays in-distribution and YuE2 accepts it.
         payload.duration = Math.min(cap, Math.max(1, Math.round(payload.duration)));
@@ -3191,6 +3511,25 @@ function buildGeneratePayload(info, mode, ref, override = null) {
         }
       }
     }
+  }
+  Object.assign(
+    payload,
+    buildReferencePayload({
+      info,
+      useRef,
+      ref,
+      singerRef: state.singerRef,
+      styleRef: state.styleRef,
+      coverOpts: {
+        speedPct: Number($("ref-score-speed")?.value ?? 100),
+        keepChords: $("ref-score-chords") ? $("ref-score-chords").checked : true,
+        instrumental: Boolean($("ref-score-instrumental")?.checked),
+      },
+    }),
+  );
+  if (payload.voice) {
+    payload.abc = true;
+    payload.music = true;
   }
   return payload;
 }
@@ -3307,9 +3646,32 @@ $("btn-generate").onclick = async () => {
     }
   }
   const payload = buildGeneratePayload(state.modelInfo, state.mode, needsRef ? state.reference : null, inspireOverride);
+  if (payload.voice && !String(payload.lyrics || "").trim()) {
+    setRunningUI(false);
+    showError(t("ref.singerNeedLyrics"));
+    return;
+  }
+  const okDuration = await confirmDurationBeforeGenerate(payload, {
+    lyrics: payload.lyrics || "",
+    caption: payload.caption || "",
+    bpm: payload.bpm ?? null,
+    timesignature: payload.timesignature ?? "",
+    useRef: needsRef,
+    maxCap: state.modelInfo?.capabilities?.durationMax,
+  });
+  if (!okDuration || genToken !== state.pendingGenToken) {
+    if (genToken === state.pendingGenToken) setRunningUI(false);
+    return;
+  }
+  const unloadLocalOllamaIfNeeded = async () => {
+    if (!state.usedLocalOllama) return;
+    setProgress(t("llm.unloadingVram"), null, null, "");
+    await api("/api/studio/llm/unload", {}).catch(() => null);
+  };
   const isYue2AutoFlash = model === "yue2" && !needsRef && payload.yue2_cot === "flash_lm";
   if (isYue2AutoFlash) {
     try {
+      await unloadLocalOllamaIfNeeded();
       const res = await runStudioTask("/api/studio/yue2/auto-compose", payload, {
         fallbackLabel: "第 1/2 步：正在切换到 Flash LM...",
         onTaskId: (tid) => { state.activeStudioTaskId = tid; },
@@ -3349,6 +3711,11 @@ $("btn-generate").onclick = async () => {
   const wasSleeping = isEngineSleeping();
   if (wasSleeping) startEngineBootPoll();
   try {
+    if (payload.voice && state.singerRef) await ensureExtraClipPrepared("voice", state.singerRef);
+    if (payload.style && state.styleRef) await ensureExtraClipPrepared("style", state.styleRef);
+    if (genToken !== state.pendingGenToken || !state.isRunning) return;
+    await unloadLocalOllamaIfNeeded();
+    if (genToken !== state.pendingGenToken || !state.isRunning) return;
     setProgress(wasSleeping ? t("boot.loading") : "正在提交任务...", null, null, "");
     const scoreRef = (needsRef && state.reference?.id && !payload.reference_id)
       ? { id: state.reference.id, title: state.reference.title || "" }
@@ -3690,6 +4057,571 @@ if ($("inspire-chips")) {
   };
 }
 
+// --- v0.4.4 Fine Reference Controls (20s clip, Singer/Style, Remix, Instrumental/Speed) ---
+const _refPreview = { audio: new Audio(), key: "", endSec: 0 };
+
+function stopRefClipPreview() {
+  _refPreview.audio.pause();
+  _refPreview.audio.removeAttribute("src");
+  _refPreview.key = "";
+  _refPreview.endSec = 0;
+  for (const id of ["btn-ref-clip-preview", "btn-singer-clip-preview", "btn-style-clip-preview"]) {
+    if ($(id)) $(id).textContent = t("ref.clipPreview");
+  }
+}
+
+_refPreview.audio.addEventListener("timeupdate", () => {
+  if (_refPreview.endSec > 0 && _refPreview.audio.currentTime >= _refPreview.endSec) {
+    stopRefClipPreview();
+  }
+});
+_refPreview.audio.addEventListener("ended", stopRefClipPreview);
+
+function toggleRefClipPreview(key, songId, startSec, totalSec, btnEl) {
+  if (!songId) return;
+  if (_refPreview.key === key) {
+    stopRefClipPreview();
+    return;
+  }
+  stopRefClipPreview();
+  const bounds = getClipBounds(startSec, totalSec, CLIP_DURATION_SEC);
+  _refPreview.key = key;
+  _refPreview.endSec = bounds.end;
+  _refPreview.audio.src = `/api/sessions/${encodeURIComponent(songId)}/mp3`;
+  const seekAndPlay = () => {
+    if (_refPreview.key !== key) return;
+    if (bounds.start > 0) _refPreview.audio.currentTime = bounds.start;
+    _refPreview.audio.play().catch(() => stopRefClipPreview());
+  };
+  if (_refPreview.audio.readyState >= 1) seekAndPlay();
+  else _refPreview.audio.addEventListener("loadedmetadata", seekAndPlay, { once: true });
+  if (btnEl) btnEl.textContent = t("ref.clipStop");
+}
+
+function syncClipRowUI({ refObj, rowEl, sliderEl, labelEl, autoBtn, previewBtn, winEl, previewKey }) {
+  if (!rowEl) return;
+  const total = Number(refObj?.seconds) || 0;
+  const bounds = getClipBounds(refObj?.clipStart, total, CLIP_DURATION_SEC);
+  if (sliderEl) {
+    sliderEl.max = String(bounds.maxStart);
+    sliderEl.value = String(bounds.start);
+    sliderEl.disabled = bounds.maxStart <= 0;
+  }
+  if (labelEl) {
+    labelEl.textContent = bounds.auto
+      ? t("ref.clipAuto")
+      : `${fmtTime(bounds.start)} – ${fmtTime(bounds.end)}`;
+  }
+  if (autoBtn) autoBtn.hidden = bounds.auto;
+  if (previewBtn) {
+    previewBtn.disabled = !refObj?.id;
+    previewBtn.textContent = _refPreview.key === previewKey ? t("ref.clipStop") : t("ref.clipPreview");
+  }
+  if (winEl) {
+    if (total > 0 && !bounds.auto) {
+      winEl.hidden = false;
+      winEl.style.left = `${(bounds.start / total) * 100}%`;
+      winEl.style.width = `${Math.min(100, ((bounds.end - bounds.start) / total) * 100)}%`;
+    } else {
+      winEl.hidden = true;
+    }
+  }
+}
+
+export function syncRefControlsUI() {
+  const caps = getReferenceCapabilities(state.modelInfo);
+  const ref = state.reference;
+  const useRef = state.mode !== "inspire" && Boolean(ref);
+  const showCoverOpts = Boolean(useRef && ref && !ref.direct && (caps.coverSpeed || caps.scoreInstrumental));
+  if ($("ref-cover-opts")) $("ref-cover-opts").hidden = !showCoverOpts;
+  if ($("ref-score-inst-wrap")) $("ref-score-inst-wrap").hidden = !caps.scoreInstrumental;
+  if ($("ref-score-chords-wrap")) $("ref-score-chords-wrap").hidden = !caps.coverSpeed;
+  if ($("ref-score-speed-wrap")) $("ref-score-speed-wrap").hidden = !caps.coverSpeed;
+  const speedPct = Number($("ref-score-speed")?.value ?? 100);
+  const effBpm = computeEffectiveCoverBpm(ref?.origBpm, speedPct);
+  if ($("ref-score-speed-val")) {
+    $("ref-score-speed-val").textContent = effBpm ? `${speedPct}% (${effBpm} BPM)` : `${speedPct}%`;
+  }
+  if ($("ref-bpm-link-hint")) {
+    $("ref-bpm-link-hint").hidden = !caps.coverSpeed || speedPct !== 100;
+  }
+
+  if ($("ref-clip-row")) {
+    $("ref-clip-row").hidden = !(caps.voiceStyleRefs && useRef && ref?.id && !ref.direct);
+    if (!$("ref-clip-row").hidden) {
+      syncClipRowUI({
+        refObj: ref,
+        rowEl: $("ref-clip-row"),
+        sliderEl: $("ref-clip-start"),
+        labelEl: $("ref-clip-range-label"),
+        autoBtn: $("btn-ref-clip-auto"),
+        previewBtn: $("btn-ref-clip-preview"),
+        winEl: $("ref-wave-window"),
+        previewKey: "cover",
+      });
+    }
+  }
+
+  const showDock = caps.voiceStyleRefs && (state.mode === "create" || state.mode === "cover");
+  document.body.dataset.voiceStyleRefs = caps.voiceStyleRefs ? "1" : "0";
+  if ($("ref-dock")) $("ref-dock").hidden = !showDock;
+  if ($("cover-dropzone")) {
+    $("cover-dropzone").hidden = showDock || Boolean(state.reference);
+  }
+
+  const singerBlocked = isSingerBlockedByCover(ref, useRef);
+  const hasVoice = Boolean(state.singerRef && !singerBlocked);
+  const hasStyle = Boolean(state.styleRef);
+
+  const dockCover = $("btn-dock-cover");
+  if (dockCover) {
+    dockCover.textContent = useRef ? t("ref.dockCoverDone") : t("ref.dockCoverAdd");
+    dockCover.disabled = hasVoice;
+    dockCover.classList.toggle("is-blocked", hasVoice);
+    dockCover.classList.toggle("is-selected", useRef);
+    dockCover.title = hasVoice ? t("ref.coverBlockedByVoice") : "";
+  }
+  const dockVoice = $("btn-dock-voice");
+  if (dockVoice) {
+    dockVoice.textContent = hasVoice ? t("ref.dockVoiceDone") : t("ref.dockVoiceAdd");
+    dockVoice.disabled = singerBlocked;
+    dockVoice.classList.toggle("is-blocked", singerBlocked);
+    dockVoice.classList.toggle("is-selected", hasVoice);
+    dockVoice.title = singerBlocked ? t("ref.singerBlockedByCover") : "";
+  }
+  const dockStyle = $("btn-dock-style");
+  if (dockStyle) {
+    dockStyle.textContent = hasStyle ? t("ref.dockStyleDone") : t("ref.dockStyleAdd");
+    dockStyle.classList.toggle("is-selected", hasStyle);
+  }
+
+  if ($("ref-extra-section")) $("ref-extra-section").hidden = !(showDock && (hasVoice || hasStyle));
+  if (!showDock) return;
+
+  if ($("singer-ref-card")) $("singer-ref-card").hidden = !hasVoice;
+  if ($("btn-singer-clear")) $("btn-singer-clear").hidden = !hasVoice;
+  if (hasVoice) {
+    if ($("singer-ref-title")) $("singer-ref-title").textContent = state.singerRef.title || "—";
+    if ($("singer-clip-lyrics") && $("singer-clip-lyrics").value !== (state.singerRef.lyrics || "")) {
+      $("singer-clip-lyrics").value = state.singerRef.lyrics || "";
+    }
+    syncClipRowUI({
+      refObj: state.singerRef,
+      rowEl: $("singer-clip-row"),
+      sliderEl: $("singer-clip-start"),
+      labelEl: $("singer-clip-label"),
+      autoBtn: $("btn-singer-clip-auto"),
+      previewBtn: $("btn-singer-clip-preview"),
+      winEl: null,
+      previewKey: "singer",
+    });
+  }
+
+  if ($("style-ref-card")) $("style-ref-card").hidden = !hasStyle;
+  if ($("btn-style-clear")) $("btn-style-clear").hidden = !hasStyle;
+  if (hasStyle) {
+    if ($("style-ref-title")) $("style-ref-title").textContent = state.styleRef.title || "—";
+    if ($("style-slot-check")) $("style-slot-check").checked = state.styleRef.styleSlot !== false;
+    if ($("style-turn-check")) $("style-turn-check").checked = Boolean(state.styleRef.styleTurn);
+    syncClipRowUI({
+      refObj: state.styleRef,
+      rowEl: $("style-clip-row"),
+      sliderEl: $("style-clip-start"),
+      labelEl: $("style-clip-label"),
+      autoBtn: $("btn-style-clip-auto"),
+      previewBtn: $("btn-style-clip-preview"),
+      winEl: null,
+      previewKey: "style",
+    });
+  }
+}
+
+async function ensureExtraClipPrepared(kind, refObj) {
+  if (!refObj?.id) return;
+  const start = clampClipStart(refObj.clipStart, refObj.seconds, CLIP_DURATION_SEC);
+  const key = `${kind}:${refObj.id}:${start ?? "auto"}:${kind === "voice" ? (refObj.lyrics || "").trim() : ""}`;
+  if (refObj.preparedKey === key) return;
+  const body = { kind };
+  if (start !== null) body.start = start;
+  if (kind === "voice" && (refObj.lyrics || "").trim()) body.lyrics = refObj.lyrics.trim();
+  setProgress(t("ref.preparingClip", { kind: kind === "voice" ? t("ref.singerLabel") : t("ref.styleLabel") }), null, null, "");
+  const res = await api(`/api/sessions/${encodeURIComponent(refObj.id)}/reference`, body);
+  refObj.preparedKey = key;
+  if (res && Number.isFinite(Number(res.end))) refObj.clipEnd = Number(res.end);
+}
+
+export function setSingerRef(song) {
+  if (!getReferenceCapabilities(state.modelInfo).voiceStyleRefs) {
+    showError(t("ref.featureUnsupported"));
+    return;
+  }
+  const clipStart = state.reference?.id === song?.id ? state.reference.clipStart ?? null : null;
+  if (song?.id && isSingerBlockedByCover(state.reference, state.mode !== "inspire" && Boolean(state.reference))) {
+    clearReference();
+    toast(t("ref.switchedToVoice"));
+  }
+  state.singerRef = song?.id ? {
+    id: song.id,
+    title: song.title || "未命名音频",
+    seconds: Number(song.seconds) || 0,
+    clipStart,
+    lyrics: "",
+    preparedKey: "",
+  } : null;
+  if (state.mode === "inspire" || state.mode === "retake" || state.mode === "cover") setMode("create");
+  syncRefControlsUI();
+}
+
+export function setStyleRef(song) {
+  if (!getReferenceCapabilities(state.modelInfo).voiceStyleRefs) {
+    showError(t("ref.featureUnsupported"));
+    return;
+  }
+  const clipStart = state.reference?.id === song?.id ? state.reference.clipStart ?? null : null;
+  state.styleRef = song?.id ? {
+    id: song.id,
+    title: song.title || "未命名音频",
+    seconds: Number(song.seconds) || 0,
+    clipStart,
+    styleSlot: true,
+    styleTurn: false,
+    preparedKey: "",
+  } : null;
+  if (state.mode === "inspire" || state.mode === "retake") setMode("create");
+  syncRefControlsUI();
+}
+
+export async function startRemixReference(song) {
+  await setReference({ id: song.id, title: song.title, seconds: song.seconds }, "cover");
+  if ($("ref-score-chords")) $("ref-score-chords").checked = true;
+  if ($("ref-score-speed")) $("ref-score-speed").value = "100";
+  if ($("ref-score-instrumental")) $("ref-score-instrumental").checked = false;
+  syncRefControlsUI();
+  $("caption")?.focus();
+}
+
+async function uploadExtraRefFile(kind, file) {
+  if (!file) return;
+  showError("");
+  try {
+    setProgress("正在上传参考音频...", null, null, "");
+    const data = await uploadWithProgress(file, () => {});
+    if (!data?.id) throw new Error("上传失败");
+    const song = { id: data.id, title: data.song?.title || file.name, seconds: data.song?.seconds || 0 };
+    if (kind === "singer") setSingerRef(song);
+    else setStyleRef(song);
+    loadLibrary();
+  } catch (err) {
+    showError(err.message);
+  } finally {
+    syncIdleProgress();
+  }
+}
+
+$("ref-score-speed")?.addEventListener("input", syncRefControlsUI);
+$("ref-score-chords")?.addEventListener("change", syncRefControlsUI);
+$("ref-score-instrumental")?.addEventListener("change", syncRefControlsUI);
+$("ref-clip-start")?.addEventListener("input", (e) => {
+  if (!state.reference) return;
+  state.reference.clipStart = clampClipStart(e.target.value, state.reference.seconds, CLIP_DURATION_SEC);
+  syncRefControlsUI();
+});
+$("btn-ref-clip-auto")?.addEventListener("click", () => {
+  if (!state.reference) return;
+  state.reference.clipStart = null;
+  stopRefClipPreview();
+  syncRefControlsUI();
+});
+$("btn-ref-clip-preview")?.addEventListener("click", (e) => {
+  if (!state.reference?.id) return;
+  toggleRefClipPreview("cover", state.reference.id, state.reference.clipStart, state.reference.seconds, e.currentTarget);
+});
+
+$("btn-dock-cover")?.addEventListener("click", () => openPickSongModal("cover", [], (song) => setReference(song, "cover"), () => $("cover-file-input")?.click()));
+$("btn-dock-voice")?.addEventListener("click", () => openPickSongModal("singer", [], setSingerRef, () => $("singer-file-input")?.click()));
+$("btn-dock-style")?.addEventListener("click", () => openPickSongModal("style", [], setStyleRef, () => $("style-file-input")?.click()));
+
+$("btn-singer-pick")?.addEventListener("click", () => openPickSongModal("singer", [], setSingerRef, () => $("singer-file-input")?.click()));
+$("btn-singer-upload")?.addEventListener("click", () => $("singer-file-input")?.click());
+$("singer-file-input")?.addEventListener("change", (e) => {
+  const f = e.target.files?.[0];
+  e.target.value = "";
+  if (f) uploadExtraRefFile("singer", f);
+});
+$("btn-singer-clear")?.addEventListener("click", () => {
+  if (_refPreview.key === "singer") stopRefClipPreview();
+  state.singerRef = null;
+  syncRefControlsUI();
+});
+$("singer-clip-start")?.addEventListener("input", (e) => {
+  if (!state.singerRef) return;
+  state.singerRef.clipStart = clampClipStart(e.target.value, state.singerRef.seconds, CLIP_DURATION_SEC);
+  state.singerRef.preparedKey = "";
+  syncRefControlsUI();
+});
+$("btn-singer-clip-auto")?.addEventListener("click", () => {
+  if (!state.singerRef) return;
+  state.singerRef.clipStart = null;
+  state.singerRef.preparedKey = "";
+  if (_refPreview.key === "singer") stopRefClipPreview();
+  syncRefControlsUI();
+});
+$("btn-singer-clip-preview")?.addEventListener("click", (e) => {
+  if (!state.singerRef?.id) return;
+  toggleRefClipPreview("singer", state.singerRef.id, state.singerRef.clipStart, state.singerRef.seconds, e.currentTarget);
+});
+$("singer-clip-lyrics")?.addEventListener("input", (e) => {
+  if (!state.singerRef) return;
+  state.singerRef.lyrics = e.target.value;
+  state.singerRef.preparedKey = "";
+});
+
+$("btn-style-pick")?.addEventListener("click", () => openPickSongModal("style", [], setStyleRef, () => $("style-file-input")?.click()));
+$("btn-style-upload")?.addEventListener("click", () => $("style-file-input")?.click());
+$("style-file-input")?.addEventListener("change", (e) => {
+  const f = e.target.files?.[0];
+  e.target.value = "";
+  if (f) uploadExtraRefFile("style", f);
+});
+$("btn-style-clear")?.addEventListener("click", () => {
+  if (_refPreview.key === "style") stopRefClipPreview();
+  state.styleRef = null;
+  syncRefControlsUI();
+});
+$("style-clip-start")?.addEventListener("input", (e) => {
+  if (!state.styleRef) return;
+  state.styleRef.clipStart = clampClipStart(e.target.value, state.styleRef.seconds, CLIP_DURATION_SEC);
+  state.styleRef.preparedKey = "";
+  syncRefControlsUI();
+});
+$("btn-style-clip-auto")?.addEventListener("click", () => {
+  if (!state.styleRef) return;
+  state.styleRef.clipStart = null;
+  state.styleRef.preparedKey = "";
+  if (_refPreview.key === "style") stopRefClipPreview();
+  syncRefControlsUI();
+});
+$("btn-style-clip-preview")?.addEventListener("click", (e) => {
+  if (!state.styleRef?.id) return;
+  toggleRefClipPreview("style", state.styleRef.id, state.styleRef.clipStart, state.styleRef.seconds, e.currentTarget);
+});
+$("style-slot-check")?.addEventListener("change", (e) => {
+  if (state.styleRef) state.styleRef.styleSlot = e.target.checked;
+});
+$("style-turn-check")?.addEventListener("change", (e) => {
+  if (state.styleRef) state.styleRef.styleTurn = e.target.checked;
+});
+
 // --- LED Level Meter Helper ---
 
-onModalClose(stopPickPreview);
+onModalClose(() => {
+  stopPickPreview();
+  stopRefClipPreview();
+});
+
+// --- Composer Draft Persistence ---
+let _draftSaveTimer = null;
+
+function collectComposerDraft() {
+  const sampling = {};
+  document.querySelectorAll("[data-samp]").forEach((el) => {
+    const key = el.dataset.samp;
+    if (key && el.value !== "") sampling[key] = el.value;
+  });
+  const activeDur = document.querySelector("[data-dur-mode].on")?.dataset.durMode || "auto";
+  const outRadio = document.querySelector('input[name="output_mode"]:checked');
+  const cotRadio = document.querySelector('input[name="yue2_cot"]:checked');
+  return {
+    inspirePrompt: $("inspire-prompt")?.value || "",
+    inspireInst: Boolean(state.inspireInst),
+    lyrics: $("lyrics")?.value || "",
+    caption: $("caption")?.value || "",
+    planCaption: $("plan_caption")?.value || "",
+    planCaptionPrompt: Boolean($("plan_caption_prompt")?.checked),
+    language: $("language")?.value || "",
+    timesignature: $("timesignature")?.value || "",
+    durMode: activeDur,
+    duration: $("duration")?.value || "",
+    maxDuration: $("max_duration")?.value || "",
+    bpm: $("bpm")?.value || "",
+    keyscale: $("keyscale")?.value || "",
+    seed: $("seed")?.value || "",
+    concurrency: $("concurrency")?.value || "",
+    sampler: $("sampler")?.value || "",
+    steps: $("steps")?.value || "",
+    cfgScale: $("cfg_scale")?.value || "",
+    redo: $("redo")?.value || "",
+    scoreBatch: $("score_batch")?.value || "",
+    hissyfilter: $("hissyfilter")?.value || "",
+    sampling,
+    outputMode: outRadio?.value || "both",
+    yue2Cot: cotRadio?.value || "flash_lm",
+    streaming: $("streaming") ? Boolean($("streaming").checked) : true,
+    batch: $("batch")?.value || "1",
+    reference: state.reference?.id ? {
+      id: state.reference.id,
+      title: state.reference.title || "",
+      seconds: state.reference.seconds || 0,
+      clipStart: state.reference.clipStart ?? null,
+      shift: $("ref-shift")?.value || "0",
+      instrumental: Boolean($("ref-score-instrumental")?.checked),
+      chords: $("ref-score-chords") ? Boolean($("ref-score-chords").checked) : true,
+      speed: $("ref-score-speed")?.value || "100",
+    } : null,
+    singerRef: state.singerRef?.id ? {
+      id: state.singerRef.id,
+      title: state.singerRef.title || "",
+      seconds: state.singerRef.seconds || 0,
+      clipStart: state.singerRef.clipStart ?? null,
+      lyrics: state.singerRef.lyrics || "",
+    } : null,
+    styleRef: state.styleRef?.id ? {
+      id: state.styleRef.id,
+      title: state.styleRef.title || "",
+      seconds: state.styleRef.seconds || 0,
+      clipStart: state.styleRef.clipStart ?? null,
+      styleSlot: state.styleRef.styleSlot !== false,
+      styleTurn: Boolean(state.styleRef.styleTurn),
+    } : null,
+  };
+}
+
+export function saveComposerDraft() {
+  clearTimeout(_draftSaveTimer);
+  _draftSaveTimer = null;
+  writeComposerDraft(collectComposerDraft());
+}
+
+function scheduleSaveDraft() {
+  clearTimeout(_draftSaveTimer);
+  _draftSaveTimer = setTimeout(saveComposerDraft, 250);
+}
+
+async function verifyExtraRef(kind, id) {
+  const detail = await api(`/api/sessions/${encodeURIComponent(id)}`).catch(() => null);
+  if (detail) return;
+  if (kind === "singer" && state.singerRef?.id === id) {
+    state.singerRef = null;
+    syncRefControlsUI();
+    saveComposerDraft();
+  } else if (kind === "style" && state.styleRef?.id === id) {
+    state.styleRef = null;
+    syncRefControlsUI();
+    saveComposerDraft();
+  }
+}
+
+export function restoreComposerDraft() {
+  const draft = readComposerDraft();
+  if (!draft) return;
+
+  const setVal = (id, val) => {
+    const el = $(id);
+    if (el && typeof val === "string") el.value = val;
+  };
+  const setNonEmpty = (id, val) => {
+    const el = $(id);
+    if (el && typeof val === "string" && val !== "") el.value = val;
+  };
+
+  setVal("inspire-prompt", draft.inspirePrompt);
+  state.inspireInst = draft.inspireInst;
+  syncInspireHint();
+  syncInspireLangUI();
+  setVal("lyrics", draft.lyrics);
+  setVal("caption", draft.caption);
+  setVal("plan_caption", draft.planCaption);
+  if ($("plan_caption_prompt")) $("plan_caption_prompt").checked = draft.planCaptionPrompt;
+  setVal("language", draft.language);
+  setVal("timesignature", draft.timesignature);
+  setVal("duration", draft.duration);
+  setVal("max_duration", draft.maxDuration);
+  setDurationMode(draft.durMode, { preserveValue: true });
+  setVal("bpm", draft.bpm);
+  setVal("keyscale", draft.keyscale);
+
+  setVal("seed", draft.seed);
+  setSeedMode(state.seedMode, { preserveInput: true });
+  setNonEmpty("concurrency", draft.concurrency);
+  setNonEmpty("sampler", draft.sampler);
+  setNonEmpty("steps", draft.steps);
+  setNonEmpty("cfg_scale", draft.cfgScale);
+  setNonEmpty("redo", draft.redo);
+  setNonEmpty("score_batch", draft.scoreBatch);
+  if ($("hissyfilter") && draft.hissyfilter !== "") {
+    $("hissyfilter").value = draft.hissyfilter;
+    $("hissyfilter").dispatchEvent(new Event("input"));
+  }
+  document.querySelectorAll("[data-samp]").forEach((el) => {
+    const key = el.dataset.samp;
+    if (key && Object.prototype.hasOwnProperty.call(draft.sampling, key)) {
+      el.value = draft.sampling[key];
+    }
+  });
+  syncSamplingPresetUI();
+
+  const outRadio = document.querySelector(`input[name="output_mode"][value="${draft.outputMode}"]`);
+  if (outRadio) outRadio.checked = true;
+  const cotRadio = document.querySelector(`input[name="yue2_cot"][value="${draft.yue2Cot}"]`);
+  if (cotRadio) cotRadio.checked = true;
+  if ($("streaming")) $("streaming").checked = draft.streaming;
+  setVal("batch", draft.batch);
+
+  if (draft.singerRef) {
+    state.singerRef = {
+      id: draft.singerRef.id,
+      title: draft.singerRef.title || "未命名音频",
+      seconds: draft.singerRef.seconds || 0,
+      clipStart: draft.singerRef.clipStart ?? null,
+      lyrics: draft.singerRef.lyrics || "",
+      preparedKey: "",
+    };
+    if ($("singer-clip-lyrics")) $("singer-clip-lyrics").value = state.singerRef.lyrics;
+    verifyExtraRef("singer", state.singerRef.id);
+  }
+  if (draft.styleRef) {
+    state.styleRef = {
+      id: draft.styleRef.id,
+      title: draft.styleRef.title || "未命名音频",
+      seconds: draft.styleRef.seconds || 0,
+      clipStart: draft.styleRef.clipStart ?? null,
+      styleSlot: draft.styleRef.styleSlot !== false,
+      styleTurn: Boolean(draft.styleRef.styleTurn),
+      preparedKey: "",
+    };
+    if ($("style-slot-check")) $("style-slot-check").checked = state.styleRef.styleSlot;
+    if ($("style-turn-check")) $("style-turn-check").checked = state.styleRef.styleTurn;
+    verifyExtraRef("style", state.styleRef.id);
+  }
+  if (draft.reference) {
+    const refMode = state.mode === "create" ? "create" : "cover";
+    setReference(
+      { id: draft.reference.id, title: draft.reference.title, seconds: draft.reference.seconds },
+      refMode,
+      {
+        preserveForm: true,
+        clipStart: draft.reference.clipStart ?? null,
+        refOpts: {
+          shift: draft.reference.shift,
+          instrumental: draft.reference.instrumental,
+          chords: draft.reference.chords,
+          speed: draft.reference.speed,
+        },
+      }
+    );
+  } else {
+    syncRefControlsUI();
+  }
+  syncStyleChips();
+}
+
+const _createPanel = document.querySelector(".create-panel");
+if (_createPanel) {
+  _createPanel.addEventListener("input", scheduleSaveDraft);
+  _createPanel.addEventListener("change", scheduleSaveDraft);
+  _createPanel.addEventListener("click", (e) => {
+    if (e.target?.closest?.("button")) scheduleSaveDraft();
+  });
+}
+window.addEventListener("pagehide", saveComposerDraft);
+window.addEventListener("beforeunload", saveComposerDraft);
